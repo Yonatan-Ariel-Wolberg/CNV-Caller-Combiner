@@ -114,6 +114,10 @@ run_suite() {
         python3 /home/ywolberg/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py \
           --results-dir "${BASE_OUTDIR}/${out_subdir}" || true
     fi
+    # Ingest empirical metrics live into SQLite database
+    if [ -f "/home/ywolberg/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py" ]; then
+        python3 /home/ywolberg/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py           --suite-dir "${BASE_OUTDIR}/${out_subdir}"           --suite-code "${phase_name%%:*}"           --qc-mode "Cohort QC Penalised"           --db "/home/ywolberg/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite" || true
+    fi
 }
 
 # =============================================================================
