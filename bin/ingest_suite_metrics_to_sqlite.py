@@ -112,9 +112,11 @@ def sync_from_tsv(tsv_path, db_path):
         tpr = rec
         tnr = spec
 
+        tot_probes = (tp + fp + fn + tn) if (tp is not None) else None
         cursor.execute("""
             UPDATE evaluation_grid
             SET TP = ?, FP = ?, FN = ?, TN = ?,
+                TP_Probes = ?, FP_Probes = ?, FN_Probes = ?, TN_Probes = ?, Total_Probes = ?,
                 Recall = ?, Precision = ?, F2_Score = ?, MCC = ?, Specificity = ?, TPR = ?, TNR = ?
             WHERE Thesis_Suite_Code = ?
               AND Cohort_QC_Mode = ?
@@ -122,7 +124,7 @@ def sync_from_tsv(tsv_path, db_path):
               AND Min_K = ?
               AND Size_Stratum = ?
               AND CNV_Type = ?
-        """, (tp, fp, fn, tn, rec, prec, f2, mcc, spec, tpr, tnr,
+        """, (tp, fp, fn, tn, tp, fp, fn, tn, tot_probes, rec, prec, f2, mcc, spec, tpr, tnr,
               suite_code, qc_mode, callers, min_k, size_stratum, cnv_type))
         updates += cursor.rowcount
 

@@ -130,6 +130,10 @@ def main():
     cols = ["Evaluation_ID", "Config_ID", "Cohort_QC_Mode", "Suite_ID", "Thesis_Suite_Code",
             "Target_BED", "Filtering_Profile", "Merger", "Combo_ID", "Caller_Type",
             "Callers", "Subset_Size", "Min_K", "CNV_Type", "Size_Stratum", "Stratum_Code"]
+    for p_col in ["TP_Probes", "FP_Probes", "FN_Probes", "TN_Probes", "Total_Probes",
+                  "TP", "FP", "FN", "TN", "Recall", "Precision", "F2_Score", "MCC", "Specificity", "TPR", "TNR"]:
+        df_strat[p_col] = None
+        cols.append(p_col)
     df_strat = df_strat[cols]
     df_strat.to_csv(stratified_tsv, sep="\t", index=False)
     print(f"2. Wrote {len(df_strat)} stratified evaluation cells to: {stratified_tsv}")
