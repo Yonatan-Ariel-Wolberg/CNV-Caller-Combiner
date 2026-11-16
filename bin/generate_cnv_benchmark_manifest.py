@@ -5,18 +5,22 @@ generate_cnv_benchmark_manifest.py
 Generates the exhaustive combinatorial manifest of all CNV caller evaluation configurations
 across:
   - 3 Cohort QC Regimes: Cohort QC Enabled (N=63), Cohort QC Disabled (N=90), Cohort QC Penalised (N=90)
-  - 12 Factorial Benchmark Suites:
-      - Suites A1-A6 (Control Target BED)
-      - Suites B1-B6 (Mosdepth Consensus Target BED)
-      - Mergers: Truvari & SURVIVOR
-      - Filtering Profiles: Balanced, Max Sensitivity, High Precision
-  - 192 Ensemble Configurations: All subsets of size S in {k, ..., 6} across k in {1, ..., 6}
-  - 2 Standalone Callers: DRAGEN Germline Enrichment v4.4.6 & 6-Caller Union + CatBoost (Pathway B)
-  - 3 CNV Event Categories: DEL, DUP, Total CNVs
-  - 4 CNV Size Strata: Small (<10 kb), Mid-Size (10-100 kb), Large (>=100 kb), Total CNVs
+  - 12 Factorial Benchmark Suites: Suites A1-A6 (Control) & Suites B1-B6 (Mosdepth)
+  - 194 Caller Configurations: 192 Ensemble combinations + DRAGEN + 6-Caller Union + CatBoost
+  - 3 Event Categories: DEL, DUP, Total CNVs
+  - 4 Size Sub-categories: Small (<10 kb), Mid-Size (10-100 kb), Large (>=100 kb), Total CNVs
+  - 5 Probe Metrics per sub-category:
+      1) TP Probes
+      2) FP Probes
+      3) FN Probes
+      4) TN Probes
+      5) Total Probes
 
-Total Configurations: 3 x 12 x 194 = 6,984 workflows.
-Total Stratified Evaluation Grid: 6,984 x (3 x 4) = 83,808 evaluation cells.
+Formats Generated:
+  1. data/cnv_benchmark_manifest.tsv (6,984 configuration workflows)
+  2. data/cnv_benchmark_manifest_stratified.tsv (83,808 tidy rows x 32 columns)
+  3. data/cnv_benchmark_manifest_wide_probes.tsv (6,984 wide rows x 72 columns, 60 probe metrics)
+  4. data/cnv_benchmark_manifest.sqlite (Tables: 'manifest', 'evaluation_grid', 'manifest_wide_probes')
 """
 
 import os
@@ -36,7 +40,6 @@ standalone_callers = [
     ("6-Caller Union + CatBoost", 6, 1, "ML-Prioritised")
 ]
 
-# Thesis Suite Mapping Dictionary
 THESIS_SUITE_MAP = {
     ("Control", "Balanced", "Truvari"): "Suite A1",
     ("Control", "Balanced", "SURVIVOR"): "Suite A2",
@@ -52,7 +55,6 @@ THESIS_SUITE_MAP = {
     ("Mosdepth", "High Precision", "SURVIVOR"): "Suite B6",
 }
 
-# 12 Suites in product order
 suites = [
     (suite_id, bed, profile, merger, THESIS_SUITE_MAP[(bed, profile, merger)])
     for suite_id, (bed, merger, profile) in enumerate(
@@ -60,7 +62,6 @@ suites = [
     )
 ]
 
-# 194 Caller combinations per suite
 caller_entries = []
 combo_id = 1
 for min_k in range(1, len(ensemble_callers) + 1):
@@ -73,19 +74,28 @@ for caller_name, subset_size, min_k, caller_type in standalone_callers:
     caller_entries.append((combo_id, caller_name, subset_size, min_k, caller_type))
     combo_id += 1
 
-# 3 Event Types x 4 Size Strata = 12 Strata Buckets
 cnv_types = ["DEL", "DUP", "Total CNVs"]
 size_strata = ["Small (<10 kb)", "Mid-Size (10-100 kb)", "Large (>=100 kb)", "Total CNVs"]
 strata_combinations = list(product(cnv_types, size_strata))
+
+def clean_prefix(c_type, s_stratum):
+    c = 'Total' if 'Total' in c_type else c_type
+    sz = s_stratum.split()[0].replace('-', '')
+    if 'Mid' in sz: sz = 'Mid'
+    if 'Small' in sz: sz = 'Small'
+    if 'Large' in sz: sz = 'Large'
+    if 'Total' in sz: sz = 'Total'
+    return f'{c}_{sz}'
 
 def main():
     data_dir = "/home/ywolberg/CNV-Caller-Combiner/data"
     manifest_tsv = os.path.join(data_dir, "cnv_benchmark_manifest.tsv")
     stratified_tsv = os.path.join(data_dir, "cnv_benchmark_manifest_stratified.tsv")
+    wide_tsv = os.path.join(data_dir, "cnv_benchmark_manifest_wide_probes.tsv")
     db_path = os.path.join(data_dir, "cnv_benchmark_manifest.sqlite")
     os.makedirs(data_dir, exist_ok=True)
 
-    # 1. Generate 6,984-row configuration manifest
+    # 1. 6,984-row configuration manifest
     config_rows = []
     config_id = 1
     for qc_mode in qc_modes:
@@ -116,54 +126,71 @@ def main():
     eval_id = 1
     for c_type, s_stratum in strata_combinations:
         s_code = f"{c_type}_{s_stratum.split()[0]}"
+        prefix = clean_prefix(c_type, s_stratum)
         for row in config_rows:
             r = dict(row)
             r["Evaluation_ID"] = eval_id
             r["CNV_Type"] = c_type
             r["Size_Stratum"] = s_stratum
             r["Stratum_Code"] = s_code
+            r["Prefix"] = prefix
             strat_rows.append(r)
             eval_id += 1
 
     df_strat = pd.DataFrame(strat_rows)
-    # Order columns
+    metric_cols = ["TP_Probes", "FP_Probes", "FN_Probes", "TN_Probes", "Total_Probes",
+                   "TP", "FP", "FN", "TN", "Recall", "Precision", "F2_Score", "MCC", "Specificity", "TPR", "TNR"]
+    for mc in metric_cols:
+        df_strat[mc] = None
+
     cols = ["Evaluation_ID", "Config_ID", "Cohort_QC_Mode", "Suite_ID", "Thesis_Suite_Code",
             "Target_BED", "Filtering_Profile", "Merger", "Combo_ID", "Caller_Type",
-            "Callers", "Subset_Size", "Min_K", "CNV_Type", "Size_Stratum", "Stratum_Code"]
-    for p_col in ["TP_Probes", "FP_Probes", "FN_Probes", "TN_Probes", "Total_Probes",
-                  "TP", "FP", "FN", "TN", "Recall", "Precision", "F2_Score", "MCC", "Specificity", "TPR", "TNR"]:
-        df_strat[p_col] = None
-        cols.append(p_col)
+            "Callers", "Subset_Size", "Min_K", "CNV_Type", "Size_Stratum", "Stratum_Code"] + metric_cols
     df_strat = df_strat[cols]
     df_strat.to_csv(stratified_tsv, sep="\t", index=False)
     print(f"2. Wrote {len(df_strat)} stratified evaluation cells to: {stratified_tsv}")
 
-    # 3. Save both tables into SQLite database with indexes
+    # 3. Create Wide Table (6,984 rows x 72 columns)
+    meta_cols = ["Config_ID", "Cohort_QC_Mode", "Suite_ID", "Thesis_Suite_Code",
+                 "Target_BED", "Filtering_Profile", "Merger", "Combo_ID",
+                 "Caller_Type", "Callers", "Subset_Size", "Min_K"]
+    df_meta = df_manifest[meta_cols].set_index("Config_ID")
+    
+    probe_metrics = ["TP_Probes", "FP_Probes", "FN_Probes", "TN_Probes", "Total_Probes"]
+    df_strat_sub = df_strat.copy()
+    df_strat_sub["Prefix"] = df_strat_sub.apply(lambda r: clean_prefix(r["CNV_Type"], r["Size_Stratum"]), axis=1)
+    
+    pivoted = df_strat_sub.pivot(index="Config_ID", columns="Prefix", values=probe_metrics)
+    pivoted.columns = [f"{col[1]}_{col[0]}" for col in pivoted.columns]
+    df_wide = df_meta.join(pivoted).reset_index()
+    df_wide.to_csv(wide_tsv, sep="\t", index=False)
+    print(f"3. Wrote wide manifest ({df_wide.shape[0]} rows x {df_wide.shape[1]} cols) to: {wide_tsv}")
+
+    # 4. Save into SQLite
     conn = sqlite3.connect(db_path)
     df_manifest.to_sql("manifest", conn, if_exists="replace", index=False)
     df_strat.to_sql("evaluation_grid", conn, if_exists="replace", index=False)
+    df_wide.to_sql("manifest_wide_probes", conn, if_exists="replace", index=False)
 
     cursor = conn.cursor()
-    # Indexes on manifest
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_config_id ON manifest(Config_ID);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_thesis_suite ON manifest(Thesis_Suite_Code);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_qc_mode ON manifest(Cohort_QC_Mode);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_min_k ON manifest(Min_K);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_caller_type ON manifest(Caller_Type);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_callers ON manifest(Callers);")
-
-    # Indexes on evaluation_grid
+    
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_id ON evaluation_grid(Evaluation_ID);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_config ON evaluation_grid(Config_ID);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_suite ON evaluation_grid(Thesis_Suite_Code);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_type ON evaluation_grid(CNV_Type);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_size ON evaluation_grid(Size_Stratum);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_stratum ON evaluation_grid(Stratum_Code);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_callers ON evaluation_grid(Callers);")
+
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_wide_config ON manifest_wide_probes(Config_ID);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_wide_suite ON manifest_wide_probes(Thesis_Suite_Code);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_wide_callers ON manifest_wide_probes(Callers);")
 
     conn.commit()
     conn.close()
-    print(f"3. Populated SQLite database at: {db_path} (tables: 'manifest', 'evaluation_grid')")
+    print(f"4. Successfully updated SQLite database at: {db_path}")
 
 if __name__ == "__main__":
     main()
