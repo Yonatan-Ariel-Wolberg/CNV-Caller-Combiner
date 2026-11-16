@@ -12,13 +12,18 @@ across:
       - Filtering Profiles: Balanced, Max Sensitivity, High Precision
   - 192 Ensemble Configurations: All subsets of size S in {k, ..., 6} across k in {1, ..., 6}
   - 2 Standalone Callers: DRAGEN Germline Enrichment v4.4.6 & 6-Caller Union + CatBoost (Pathway B)
+  - 3 CNV Event Categories: DEL, DUP, Total CNVs
+  - 4 CNV Size Strata: Small (<10 kb), Mid-Size (10-100 kb), Large (>=100 kb), Total CNVs
 
-Total configurations: 3 x 12 x 194 = 6,984 rows.
+Total Configurations: 3 x 12 x 194 = 6,984 workflows.
+Total Stratified Evaluation Grid: 6,984 x (3 x 4) = 83,808 evaluation cells.
 """
 
 import os
 import sys
 import csv
+import sqlite3
+import pandas as pd
 from itertools import combinations, product
 
 qc_modes = ["Cohort QC Enabled", "Cohort QC Disabled", "Cohort QC Penalised"]
@@ -47,7 +52,7 @@ THESIS_SUITE_MAP = {
     ("Mosdepth", "High Precision", "SURVIVOR"): "Suite B6",
 }
 
-# Generate the 12 suites in exact order (1-12)
+# 12 Suites in product order
 suites = [
     (suite_id, bed, profile, merger, THESIS_SUITE_MAP[(bed, profile, merger)])
     for suite_id, (bed, merger, profile) in enumerate(
@@ -55,7 +60,7 @@ suites = [
     )
 ]
 
-# Generate the 192 ensemble combinations + 2 standalone callers = 194 per suite
+# 194 Caller combinations per suite
 caller_entries = []
 combo_id = 1
 for min_k in range(1, len(ensemble_callers) + 1):
@@ -68,48 +73,93 @@ for caller_name, subset_size, min_k, caller_type in standalone_callers:
     caller_entries.append((combo_id, caller_name, subset_size, min_k, caller_type))
     combo_id += 1
 
+# 3 Event Types x 4 Size Strata = 12 Strata Buckets
+cnv_types = ["DEL", "DUP", "Total CNVs"]
+size_strata = ["Small (<10 kb)", "Mid-Size (10-100 kb)", "Large (>=100 kb)", "Total CNVs"]
+strata_combinations = list(product(cnv_types, size_strata))
+
 def main():
-    output_file = sys.argv[1] if len(sys.argv) > 1 else "/home/ywolberg/CNV-Caller-Combiner/data/cnv_benchmark_manifest.tsv"
-    os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
+    data_dir = "/home/ywolberg/CNV-Caller-Combiner/data"
+    manifest_tsv = os.path.join(data_dir, "cnv_benchmark_manifest.tsv")
+    stratified_tsv = os.path.join(data_dir, "cnv_benchmark_manifest_stratified.tsv")
+    db_path = os.path.join(data_dir, "cnv_benchmark_manifest.sqlite")
+    os.makedirs(data_dir, exist_ok=True)
 
-    with open(output_file, "w", newline="") as f:
-        writer = csv.writer(f, delimiter="\t")
-        writer.writerow([
-            "Config_ID",
-            "Cohort_QC_Mode",
-            "Suite_ID",
-            "Thesis_Suite_Code",
-            "Target_BED",
-            "Filtering_Profile",
-            "Merger",
-            "Combo_ID",
-            "Caller_Type",
-            "Callers",
-            "Subset_Size",
-            "Min_K",
-        ])
+    # 1. Generate 6,984-row configuration manifest
+    config_rows = []
+    config_id = 1
+    for qc_mode in qc_modes:
+        for suite_id, bed, profile, merger, thesis_code in suites:
+            for c_id, caller_str, subset_size, min_k, caller_type in caller_entries:
+                config_rows.append({
+                    "Config_ID": config_id,
+                    "Cohort_QC_Mode": qc_mode,
+                    "Suite_ID": suite_id,
+                    "Thesis_Suite_Code": thesis_code,
+                    "Target_BED": bed,
+                    "Filtering_Profile": profile,
+                    "Merger": merger,
+                    "Combo_ID": c_id,
+                    "Caller_Type": caller_type,
+                    "Callers": caller_str,
+                    "Subset_Size": subset_size,
+                    "Min_K": min_k,
+                })
+                config_id += 1
 
-        config_id = 1
-        for qc_mode in qc_modes:
-            for suite_id, bed, profile, merger, thesis_code in suites:
-                for c_id, caller_str, subset_size, min_k, caller_type in caller_entries:
-                    writer.writerow([
-                        config_id,
-                        qc_mode,
-                        suite_id,
-                        thesis_code,
-                        bed,
-                        profile,
-                        merger,
-                        c_id,
-                        caller_type,
-                        caller_str,
-                        subset_size,
-                        min_k,
-                    ])
-                    config_id += 1
+    df_manifest = pd.DataFrame(config_rows)
+    df_manifest.to_csv(manifest_tsv, sep="\t", index=False)
+    print(f"1. Wrote {len(df_manifest)} configurations to: {manifest_tsv}")
 
-    print(f"Successfully generated {config_id - 1} benchmark configurations in: {output_file}")
+    # 2. Expand across 12 Strata Buckets -> 83,808 rows
+    strat_rows = []
+    eval_id = 1
+    for c_type, s_stratum in strata_combinations:
+        s_code = f"{c_type}_{s_stratum.split()[0]}"
+        for row in config_rows:
+            r = dict(row)
+            r["Evaluation_ID"] = eval_id
+            r["CNV_Type"] = c_type
+            r["Size_Stratum"] = s_stratum
+            r["Stratum_Code"] = s_code
+            strat_rows.append(r)
+            eval_id += 1
+
+    df_strat = pd.DataFrame(strat_rows)
+    # Order columns
+    cols = ["Evaluation_ID", "Config_ID", "Cohort_QC_Mode", "Suite_ID", "Thesis_Suite_Code",
+            "Target_BED", "Filtering_Profile", "Merger", "Combo_ID", "Caller_Type",
+            "Callers", "Subset_Size", "Min_K", "CNV_Type", "Size_Stratum", "Stratum_Code"]
+    df_strat = df_strat[cols]
+    df_strat.to_csv(stratified_tsv, sep="\t", index=False)
+    print(f"2. Wrote {len(df_strat)} stratified evaluation cells to: {stratified_tsv}")
+
+    # 3. Save both tables into SQLite database with indexes
+    conn = sqlite3.connect(db_path)
+    df_manifest.to_sql("manifest", conn, if_exists="replace", index=False)
+    df_strat.to_sql("evaluation_grid", conn, if_exists="replace", index=False)
+
+    cursor = conn.cursor()
+    # Indexes on manifest
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_config_id ON manifest(Config_ID);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_thesis_suite ON manifest(Thesis_Suite_Code);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_qc_mode ON manifest(Cohort_QC_Mode);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_min_k ON manifest(Min_K);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_caller_type ON manifest(Caller_Type);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_callers ON manifest(Callers);")
+
+    # Indexes on evaluation_grid
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_id ON evaluation_grid(Evaluation_ID);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_config ON evaluation_grid(Config_ID);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_suite ON evaluation_grid(Thesis_Suite_Code);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_type ON evaluation_grid(CNV_Type);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_size ON evaluation_grid(Size_Stratum);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_stratum ON evaluation_grid(Stratum_Code);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_callers ON evaluation_grid(Callers);")
+
+    conn.commit()
+    conn.close()
+    print(f"3. Populated SQLite database at: {db_path} (tables: 'manifest', 'evaluation_grid')")
 
 if __name__ == "__main__":
     main()
