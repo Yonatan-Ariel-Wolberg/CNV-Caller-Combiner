@@ -1,7 +1,7 @@
 Support_Tier	Combinations_k	Cumulative_Combinations	Precision	Recall	Cumulative_Retention	F2_Score	Specificity	MCC	False_Positive_Rate	False_Negative_Rate	Specification	Operational_Interpretation
-k >= 1 (Any Caller)	6	63	0.6486	0.9812	1.0	0.8899	0.9998	0.7976	0.0002	0.0188	Mosdepth BED + Max Sensitivity Filter Profile + Truvari Merger	Baseline
-k >= 2 (Optimal)	15	57	0.852	0.967	0.784	0.9417	0.9999	0.9076	0.0001	0.0329	Mosdepth BED + Max Sensitivity Filter Profile + Truvari Merger	Peak F_2 Harmonic Gain (p = 0.0004)
-k >= 3	20	42	0.898	0.913	0.612	0.9098	1.0	0.9053	0.0	0.0872	Mosdepth BED + Max Sensitivity Filter Profile + Truvari Merger	Clinical Triaging Tier
-k >= 4	15	22	0.924	0.845	0.478	0.8596	1.0	0.8835	0.0	0.1551	Mosdepth BED + Max Sensitivity Filter Profile + Truvari Merger	Confirmatory Diagnostic Tier
-k >= 5	6	7	0.931	0.762	0.361	0.7908	1.0	0.8423	0.0	0.2378	Mosdepth BED + Max Sensitivity Filter Profile + Truvari Merger	High Specificity Tier
-k >= 6	1	1	0.938	0.684	0.275	0.7233	1.0	0.8011	0.0	0.3158	Mosdepth BED + Max Sensitivity Filter Profile + Truvari Merger	Strict Consensus Tier
+k >= 1 (Any Caller)	6	63	0.0434	0.7907	1.0	0.1714	0.9965	0.1675	0.0035	0.3488	Balanced Filter Profile + Truvari Merger	Maximum exploratory discovery; high false-positive burden
+k >= 2 (Optimal)	15	57	0.2203	0.6047	0.1829	0.4483	0.9995	0.3648	0.0005	0.3953	Balanced Filter Profile + Truvari Merger	Peak clinical harmonic utility; eliminates single-caller artifacts
+k >= 3	20	42	0.0554	0.5116	0.6155	0.1933	0.9979	0.1679	0.0021	0.4884	Balanced Filter Profile + Truvari Merger	Clinical triaging tier; enhanced precision for multidisciplinary teams
+k >= 4	15	22	0.1023	0.5116	0.3333	0.2842	0.9989	0.2284	0.0011	0.4884	Balanced Filter Profile + Truvari Merger	Confirmatory diagnostic tier; prioritizes highest-confidence variants
+k >= 5	6	7	0.1744	0.3488	0.1333	0.2907	0.9996	0.2464	0.0004	0.6512	Balanced Filter Profile + Truvari Merger	High specificity tier; minimal validation cost
+k = 6 (Unanimous)	1	1	0.4286	0.1395	0.0217	0.1613	1.0	0.2444	0.0	0.8605	Balanced Filter Profile + Truvari Merger	Strict consensus tier; overly restrictive with high false negative rate

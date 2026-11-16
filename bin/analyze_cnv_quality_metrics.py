@@ -10,6 +10,7 @@
 import os
 import argparse
 import glob
+import gzip
 import pandas as pd
 import numpy as np
 from bisect import bisect_left
@@ -46,8 +47,9 @@ def parse_vcf(vcf_path):
         return records_by_chrom
         
     parsed_records = []
+    opener = gzip.open if vcf_path.endswith('.gz') else open
     
-    with open(vcf_path, 'r') as f:
+    with opener(vcf_path, 'rt', encoding='utf-8', errors='replace') as f:
         for line in f:
             if line.startswith('#'):
                 continue
@@ -109,7 +111,11 @@ def parse_vcf(vcf_path):
 def load_probes(probes_bed_path):
     if os.path.exists(probes_bed_path):
         try:
-            probes_df = pd.read_csv(probes_bed_path, sep='\t', header=None, names=['CHROM', 'START', 'END'], usecols=[0, 1, 2])
+            probes_df = pd.read_csv(probes_bed_path, sep='\t', header=None, comment='#', names=['CHROM', 'START', 'END'], usecols=[0, 1, 2])
+            probes_df = probes_df[pd.to_numeric(probes_df['START'], errors='coerce').notnull()]
+            probes_df = probes_df[pd.to_numeric(probes_df['END'], errors='coerce').notnull()]
+            probes_df['START'] = probes_df['START'].astype(int)
+            probes_df['END'] = probes_df['END'].astype(int)
             probes_df['CHROM_std'] = probes_df['CHROM'].apply(standardize_chrom)
             return probes_df
         except Exception as e:
@@ -128,15 +134,17 @@ def build_probe_counter(probes_df):
     probe_dict = {}
     probe_starts = {}
     for chrom, group in probes_df.groupby('CHROM_std'):
-        sorted_probes = sorted(list(zip(group['START'], group['END'])))
+        sorted_probes = sorted(list(zip(group['START'].astype(int), group['END'].astype(int))))
         probe_dict[chrom] = sorted_probes
-        probe_starts[chrom] = [p[0] for p in sorted_probes]
+        probe_starts[chrom] = [int(p[0]) for p in sorted_probes]
         
     def count_overlapping_probes(chrom_std, pos, end):
         if chrom_std not in probe_dict:
             return 0
         chrom_probes = probe_dict[chrom_std]
         starts = probe_starts[chrom_std]
+        pos = int(pos)
+        end = int(end)
         
         # Binary search for the first probe starting after or at the CNV end coordinate
         idx_end = bisect_left(starts, end)
@@ -199,15 +207,33 @@ def main():
     
     # Process each sample using fast itertuples loops
     for sample, sample_group in df.groupby('SAMPLE'):
-        vcf_path = os.path.join(args.vcf_dir, f"{sample}.md_filtered.cnv.vcf")
-        if not os.path.exists(vcf_path):
-            vcf_path = os.path.join(args.vcf_dir, f"{sample}_filtered.cnv.vcf")
-            
-        if not os.path.exists(vcf_path):
-            vcf_path_gz = vcf_path + ".gz"
-            if os.path.exists(vcf_path_gz):
-                vcf_path = vcf_path_gz
-                
+        candidate_patterns = [
+            f"{sample}.breakpoint-refined*.vcf*",
+            f"{sample}.intra-sample-merged*.vcf*",
+            f"{sample}.quality-normalised*.vcf*",
+            f"{sample}.quality-filtered*.vcf*",
+            f"{sample}.raw*.vcf*",
+            f"{sample}.refined.vcf*",
+            f"{sample}.intra-merge*.vcf*",
+            f"{sample}.md_filtered.cnv.vcf*",
+            f"{sample}_filtered.cnv.vcf*",
+            f"{sample}*.vcf*",
+        ]
+        vcf_path = None
+        for pat in candidate_patterns:
+            matches = glob.glob(os.path.join(args.vcf_dir, pat))
+            matches = [m for m in matches if not m.endswith(('.tbi', '.csi'))]
+            if matches:
+                vcf_path = matches[0]
+                break
+
+        if not vcf_path or not os.path.exists(vcf_path):
+            # Fallback: check if vcf_dir is actually a single VCF file
+            if os.path.isfile(args.vcf_dir):
+                vcf_path = args.vcf_dir
+            else:
+                continue
+
         if vcf_path not in vcf_cache:
             vcf_cache[vcf_path] = parse_vcf(vcf_path)
             

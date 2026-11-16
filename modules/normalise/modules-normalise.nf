@@ -45,11 +45,22 @@ process NORMALISE_CNV_QUALITY_SCORES {
     def base     = vcf.name.replaceAll(/(?i)\.(sorted\.)?vcf(\.gz)?$/, '')
     def norm_vcf = "${base}.normalised.vcf"
     def norm_gz  = "${norm_vcf}.gz"
+
+    // Target-Aware Probe-Length Harmonisation (Hybrid Capture Lander-Waterman):
+    // Integrates probe count (N_probes) and target footprint (L) onto universal [0, 1000] scale
+    def lw_flag = (params.get('enable_probe_length_harmonisation', false) || params.get('enable_lander_waterman', false))
+        ? "--enable_probe_length_harmonisation"
+        : ""
+    def penalties_flag = (params.get('sample_qc_penalties', null))
+        ? "--sample_qc_penalties ${params.sample_qc_penalties}"
+        : ""
     """
     normalise_cnv_caller_quality_scores.py \\
         --input_vcf  '${vcf}'      \\
         --output_vcf '${norm_vcf}' \\
-        --caller     '${caller}'
+        --caller     '${caller}'   \\
+        ${lw_flag} \\
+        ${penalties_flag}
     bgzip -c '${norm_vcf}' > '${norm_gz}'
     tabix -p vcf '${norm_gz}'
     """

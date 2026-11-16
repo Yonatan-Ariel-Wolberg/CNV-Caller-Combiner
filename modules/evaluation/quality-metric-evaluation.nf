@@ -93,11 +93,19 @@ process COMPILE_ALL_STAGES_QUALITY_REPORT {
     output:
     path "all_stages_quality_metrics_summary.md", emit: markdown_table
     path "all_stages_quality_metrics_summary.tsv", emit: tsv_table
+    path "quality_metrics_comprehensive_report.md", emit: comprehensive_quality_report, optional: true
+    path "performance_metrics_comprehensive_report.md", emit: comprehensive_performance_report, optional: true
 
     script:
     """
     python3 "${projectDir}/bin/compile_quality_summary.py" \\
         --output-md all_stages_quality_metrics_summary.md \\
         --output-tsv all_stages_quality_metrics_summary.tsv
+
+    if [ -f "${projectDir}/bin/render_quality_and_performance_reports.py" ]; then
+        python3 "${projectDir}/bin/render_quality_and_performance_reports.py" \\
+            --results-dir "${params.outdir}" \\
+            --output-dir . || true
+    fi
     """
 }

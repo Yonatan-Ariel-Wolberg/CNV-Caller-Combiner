@@ -1,19 +1,36 @@
 #!/usr/bin/env python3
 """
-build_cohort_feature_database.py
+=================================================================================================
+MODULE: build_cohort_feature_database.py
+REPOSITORY: CNV-Caller-Combiner
+PURPOSE: Compilation of Multidimensional SQL, Parquet, and DuckDB Cohort Feature Databases
+=================================================================================================
 
-Constructs a unified, queryable Cohort Genomic Feature Database by synthesizing:
-  1. Key cohort-level attributes from the cohort-merged VCF (AF, AC, AN, carrier spectrum,
-     split-read breakpoint resolution status, SV refinement).
-  2. Caller/merger-independent biophysical features (interval & flanking GC content,
-     target probe count & density, sequence mappability, segmental duplication overlap).
-  3. Per-sample carrier event details (sample ID, genotype, supporting callers, concordance,
-     tool-specific normalized quality scores, raw scores, read-depth ratio, probe log2 ratio).
+SCIENTIFIC RATIONALE & HIGH-PERFORMANCE DATA WAREHOUSING:
+-------------------------------------------------------------------------------------------------
+Downstream machine learning model training (CatBoost GBDT), cohort-wide allele frequency auditing,
+and population genetics research require rapid tabular querying across thousands of genomic events
+and millions of probe observations. Parsing flat VCF files iteratively introduces extreme I/O
+bottlenecks on cluster filesystems.
 
-Outputs:
-  - SQLite database (.db) with normalized tables and a denormalized carrier matrix view.
-  - Compressed, tabix-indexed TSVs (.tsv.gz) for variants and carrier calls.
-  - Apache Parquet (.parquet) and DuckDB (.duckdb) when pyarrow/duckdb are installed.
+This module synthesizes all pipeline evidence into structured, performant analytical stores:
+  1. Cohort-Level Genomic Attributes:
+     AF, AC, AN, carrier spectrum, breakpoint refinement status (PRECISE vs IMPRECISE), and SV match ID.
+  2. Biophysical & Capture Context:
+     Target interval and flanking GC percentage, probe density, GEM sequence mappability, and segmental
+     duplication overlap.
+  3. Per-Sample Carrier Event Details:
+     Genotypes, multi-caller concordance, caller-specific normalized quality scores (QUAL_norm),
+     raw caller scores (FORMAT/OQ), read-depth ratios, and probe-level log2 ratios (L2R).
+
+OUTPUT ARCHITECTURES GENERATED:
+-------------------------------------------------------------------------------------------------
+  - SQLite Database (.db): Fully relational schema with indexes on chrom, start, end, and sample_id,
+    plus a denormalized carrier matrix view for zero-overhead SQL queries.
+  - Apache Parquet (.parquet): Columnar storage optimized for zero-copy vectorized analytics via Polars/Pandas.
+  - DuckDB Database (.duckdb): In-process OLAP database enabling analytical SQL queries directly on cluster nodes.
+  - Compressed Tabix TSVs (.tsv.gz): Standard genomic files for command-line tabix range queries.
+=================================================================================================
 """
 
 import argparse
@@ -517,6 +534,7 @@ def main():
                 "is_low_mappability": int(is_low_mappability) if (is_low_mappability is not None and not math.isnan(float(is_low_mappability))) else np.nan,
                 "probe_density": round(float(p_density), 4) if (p_density is not None and not math.isnan(float(p_density))) else np.nan,
                 "overhang_ratio": round(float(overhang_ratio), 4) if (overhang_ratio is not None and not math.isnan(float(overhang_ratio))) else np.nan,
+                "strvctvre_score": round(float(feat_row.get("strvctvre_score")), 4) if (feat_row.get("strvctvre_score") is not None and not math.isnan(float(feat_row.get("strvctvre_score", np.nan)))) else np.nan,
             }
 
             # 3. Add tool-specific normalized quality scores and raw metrics

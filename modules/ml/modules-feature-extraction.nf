@@ -1,8 +1,47 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: modules-feature-extraction.nf (Multidimensional Genomic Feature Extraction Engine)
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & MULTIDIMENSIONAL FEATURE DESIGN:
+ * -------------------------------------------------------------------------------------------------
+ * Structural variant consensus merging provides spatial clustering, but simple majority voting
+ * treats all callers and all genomic regions identically. To enable supervised machine learning
+ * classification, candidate variants must be characterized across orthogonal biophysical, coverage,
+ * and concordance dimensions.
+ *
+ * This module extracts 27 multidimensional features informed by CN-Learn (Pounraja et al., 2019)
+ * and pd3/cnv-paper-2020 (Danecek et al., 2020):
+ *   1. Structural & Genomic Properties:
+ *      - chrom_encoded: Factorized chromosome category.
+ *      - cnv_size: Variant span in base-pairs.
+ *      - gc_content: Exact GC fraction of the target intervals from reference FASTA.
+ *      - mappability: Mean GEM mappability score across the variant coordinates.
+ *   2. Probe-Level Coverage & Log2 Ratios (L2R):
+ *      - n_probes: Count of capture intervals intersecting the variant.
+ *      - n_probes_flank: Count of flanking probes within 50 kb.
+ *      - rd_ratio: Observed read depth relative to sample diploid baseline.
+ *      - l2r_mean: Mean log2 copy ratio across supporting probes.
+ *      - l2r_dev: Deviation of log2 ratio from expected copy state.
+ *      - l2r_flank_diff: Contrast between intra-variant log2 ratio and flanking diploid baselines.
+ *   3. Caller Support & Quality Evidence:
+ *      - num_callers: Total count of concordant algorithms supporting the event.
+ *      - is_{caller}: One-hot binary indicators for CANOES, CLAMMS, XHMM, CNVkit, GATK, DRAGEN, ExomeDepth.
+ *      - qual_norm_{caller}: Unified Phred quality scores from each contributing caller.
+ *
+ * GRACEFUL DEGRADATION:
+ * -------------------------------------------------------------------------------------------------
+ * The engine operates non-parametrically: if a caller or auxiliary track (e.g. mappability or BAM)
+ * is omitted, corresponding features evaluate to NaN, which downstream CatBoost decision trees
+ * handle natively via `nan_mode='Min'` without artificial imputation bias.
+ * =================================================================================================
+ */
+
 // =====================================================================================
-// GLOBAL FILE INSTANTIATION
+// GLOBAL FILE INSTANTIATION & PARAMETERS
 // =====================================================================================
 outdir = file(params.outdir, type: 'dir')
 

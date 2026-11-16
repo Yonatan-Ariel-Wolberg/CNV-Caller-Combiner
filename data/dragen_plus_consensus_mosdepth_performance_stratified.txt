@@ -1,0 +1,69 @@
+Confusion Matrix:
+  TP: 6041
+  FP: 50221
+  FN: 957
+  TN: 189980
+Sensitivity: 0.8632
+Precision: 0.1074
+Specificity: 0.7909
+False Positive Rate: 0.2091
+False Negative Rate: 0.1368
+F_beta (beta=2): 0.3585
+Matthews Correlation Coefficient: 0.2588
+True Negatives: 189980
+
+# ===================================================================
+# SIZE STRATIFICATION BREAKDOWN ACROSS 4 GROUPS (SCALE 0 TO 1)
+# 1) Small (<10 kb), 2) Mid-size (10-100 kb), 3) Large (>=100 kb), 4) Total
+# ===================================================================
+[SMALL_CNVS]
+  TP: 1
+  FP: 35348
+  FN: 2
+  TN: 211848
+  Sensitivity: 0.3333
+  Precision: 0.0000
+  Specificity: 0.8570
+  FPR: 0.1430
+  FNR: 0.6667
+  F2: 0.0001
+  MCC: 0.0019
+
+[MID_SIZE_CNVS]
+  TP: 58
+  FP: 6097
+  FN: 26
+  TN: 241018
+  Sensitivity: 0.6905
+  Precision: 0.0094
+  Specificity: 0.9753
+  FPR: 0.0247
+  FNR: 0.3095
+  F2: 0.0447
+  MCC: 0.0788
+
+[LARGE_CNVS]
+  TP: 5683
+  FP: 14516
+  FN: 1265
+  TN: 225735
+  Sensitivity: 0.8179
+  Precision: 0.2814
+  Specificity: 0.9396
+  FPR: 0.0604
+  FNR: 0.1821
+  F2: 0.5921
+  MCC: 0.4571
+
+[TOTAL_CNVS]
+  TP: 6041
+  FP: 50221
+  FN: 957
+  TN: 189980
+  Sensitivity: 0.8632
+  Precision: 0.1074
+  Specificity: 0.7909
+  FPR: 0.2091
+  FNR: 0.1368
+  F2: 0.3585
+  MCC: 0.2588

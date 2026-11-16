@@ -100,11 +100,19 @@ process NORMALISE_CNV_QUALITY_SCORES {
         ? "${base_id}.${caller}.normalised.qs-filtered.cnv"
         : "${base_id}.${caller}.normalised.cnv"
     def normalised_gz   = "${normalised_base}.vcf.gz"
+    def lw_flag = (params.get('enable_probe_length_harmonisation', false) || params.get('enable_lander_waterman', false))
+        ? "--enable_probe_length_harmonisation"
+        : ""
+    def penalties_flag = (params.get('sample_qc_penalties', null))
+        ? "--sample_qc_penalties ${params.sample_qc_penalties}"
+        : ""
     """
     normalise_cnv_caller_quality_scores.py \\
         --input_vcf ${vcf} \\
         --output_vcf ${normalised_base}.vcf \\
-        --caller ${caller_name}
+        --caller ${caller_name} \\
+        ${lw_flag} \\
+        ${penalties_flag}
     python3 -c "import pysam; pysam.tabix_index('${normalised_base}.vcf', preset='vcf', force=True)"
     rm -f ${normalised_base}.vcf
     """

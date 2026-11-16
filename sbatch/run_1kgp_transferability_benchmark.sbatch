@@ -1,0 +1,141 @@
+#!/bin/bash
+#SBATCH --job-name=1kgp-transferability-benchmark
+#SBATCH --partition=batch
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --time=48:00:00
+#SBATCH --exclude=n05,n06,n18,n26,n28,n31
+#SBATCH --output=/spaces/ywolberg/1kgp_transferability_%j.out
+#SBATCH --error=/spaces/ywolberg/1kgp_transferability_%j.err
+
+# ==============================================================================
+# 1000 Genomes Project (1KGP) African Transferability Benchmark
+# Workflows:
+#   1. Optimal Local Quadrumvirate Consensus Ensemble (k >= 2: CANOES + ExomeDepth + CNVkit + GATK-gCNV)
+#   2. 6-Caller Union + CatBoost Classifier (Pathway B In Silico Prioritization)
+# Cohort: 100 African Reference Exomes (20 each: YRI, ESN, LWK, GWD, MSL)
+# Truthset: 1KGP Phase 3 SV Gold Standard (ALL.wgs.mergedSV.v8.20130502.svs.genotypes.vcf.gz)
+# ==============================================================================
+
+set -euo pipefail
+
+WORKSPACE_DIR="/home/ywolberg/CNV-Caller-Combiner"
+DATA_DIR="/spaces/ywolberg/1kgp_exomes_fastq"
+OUTPUT_DIR="/spaces/ywolberg/1kgp_transferability_results"
+TRUTHSET_VCF="${DATA_DIR}/truthset/ALL.wgs.mergedSV.v8.20130502.svs.genotypes.vcf.gz"
+TRUTHSET_BED="${DATA_DIR}/truthset/1kgp-100-exome-cnv-truthset.hg38.bed"
+TARGET_BED="${DATA_DIR}/20130108.exome.targets.hg38.merged.bed"
+MANIFEST="${DATA_DIR}/sample_fastq_manifest.tsv"
+WORKDIR="/spaces/ywolberg/1kgp_work"
+PARAMS_FILE="${WORKSPACE_DIR}/params/1kgp/params-1kgp-transferability.json"
+
+echo "========================================================================"
+echo "Starting 1KGP African Exome Transferability Benchmark at $(date)"
+echo "Executing on host: $(hostname)"
+echo "Target capture footprint: ${TARGET_BED}"
+echo "Truthset SV catalog: ${TRUTHSET_VCF}"
+echo "Truthset BED: ${TRUTHSET_BED}"
+echo "Output Directory: ${OUTPUT_DIR}"
+echo "========================================================================"
+
+mkdir -p "${OUTPUT_DIR}" "${OUTPUT_DIR}/aligned_bams" "${OUTPUT_DIR}/cnv_calling" "${WORKDIR}"
+cd "${WORKSPACE_DIR}"
+
+# 1. HPC Environment Modules & Virtual Environment
+module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
+if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
+    source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+fi
+
+export NXF_OPTS="-Xms4g -Xmx16g"
+export NXF_APPTAINER_CACHEDIR="/spaces/ywolberg/nxf_cache"
+export NXF_SINGULARITY_CACHEDIR="/spaces/ywolberg/nxf_cache"
+export NXF_ANSI_LOG=false
+
+# Clean any stale locks
+python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --force || true
+
+# 2. Check and synchronize FASTQ files
+TOTAL_SAMPLES=$(tail -n +2 "${MANIFEST}" | wc -l)
+echo "Identified ${TOTAL_SAMPLES} African reference samples across YRI, ESN, LWK, GWD, MSL in manifest."
+
+DOWNLOADED_FASTQS=$(ls -1 "${DATA_DIR}"/*_1.fastq.gz 2>/dev/null | wc -l || echo 0)
+echo "Currently downloaded FASTQ pairs: ${DOWNLOADED_FASTQS}/${TOTAL_SAMPLES}"
+
+if [ "${DOWNLOADED_FASTQS}" -lt "${TOTAL_SAMPLES}" ]; then
+    echo "Resuming acquisition of missing FASTQs via download_1kgp_50_exomes.sh..."
+    bash "${WORKSPACE_DIR}/bin/download_1kgp_50_exomes.sh" "${DATA_DIR}"
+fi
+
+DOWNLOADED_FASTQS=$(ls -1 "${DATA_DIR}"/*_1.fastq.gz 2>/dev/null | wc -l || echo 0)
+echo "Verified downloaded FASTQ pairs: ${DOWNLOADED_FASTQS}/${TOTAL_SAMPLES}"
+
+# Synchronize clean FASTQs from AWS S3 mirror for any unaligned/corrupted samples
+echo "Running AWS S3 high-speed sync for missing/corrupted alignment targets..."
+bash "${WORKSPACE_DIR}/bin/sync_missing_1kgp_fastqs_s3.sh"
+
+# 3. Align FASTQs to GRCh38 BAMs if needed
+BAM_SAMPLESHEET="${OUTPUT_DIR}/samplesheet_bams.tsv"
+EXISTING_BAMS=$(find "${OUTPUT_DIR}/aligned_bams" -name "*.bam" 2>/dev/null | wc -l || echo 0)
+
+if [ "${EXISTING_BAMS}" -lt "${DOWNLOADED_FASTQS}" ]; then
+    echo "Aligning FASTQs to GRCh38 BAMs via Nextflow fastq_to_bam..."
+    nextflow run main.nf \
+        -profile "wits,medium" \
+        --workflow fastq_to_bam \
+        --input_dir "${DATA_DIR}" \
+        --ref "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa" \
+        --probes "${TARGET_BED}" \
+        --outdir "${OUTPUT_DIR}" \
+        -w "${WORKDIR}/align" \
+        -resume
+fi
+
+# Compile BAM Samplesheet
+echo -e "SampleID\tBAM\tBAI" > "${BAM_SAMPLESHEET}"
+find "${OUTPUT_DIR}/aligned_bams" -name "*.bam" | sort | while read -r bam; do
+    sname=$(basename "${bam}" .bam)
+    bai="${bam}.bai"
+    [ ! -f "${bai}" ] && bai="${bam%.bam}.bai"
+    echo -e "${sname}\t${bam}\t${bai}" >> "${BAM_SAMPLESHEET}"
+done
+
+BAM_COUNT=$(($(wc -l < "${BAM_SAMPLESHEET}") - 1))
+echo "Compiled BAM samplesheet with ${BAM_COUNT} certified alignments: ${BAM_SAMPLESHEET}"
+
+# 4. Formulate execution parameters for Optimal Quadrumvirate and 6-Caller + CatBoost
+echo "Launching Nextflow CNV-Caller-Combiner for 1KGP transferability..."
+echo "Executing: Optimal Consensus Quadrumvirate (k >= 2) + 6-Caller Union + CatBoost Classifier"
+
+nextflow run main.nf \
+    -profile "wits,medium,balanced" \
+    -params-file "${PARAMS_FILE}" \
+    --workflow local \
+    --merger_mode truvari \
+    --samplesheet_bams "${BAM_SAMPLESHEET}" \
+    --target_bed "${TARGET_BED}" \
+    --probes "${TARGET_BED}" \
+    --probes_bed "${TARGET_BED}" \
+    --targets "${TARGET_BED}" \
+    --exome_targets "${TARGET_BED}" \
+    --truth_bed "${TRUTHSET_BED}" \
+    --interval_list "${DATA_DIR}/20130108.exome.targets.hg38.merged.interval_list" \
+    --enable_probe_length_harmonisation \
+    --min_caller_support 2 \
+    --outdir "${OUTPUT_DIR}/cnv_calling" \
+    -w "${WORKDIR}/cnv" \
+    -resume
+
+# 5. Dynamically compile quality and performance reports
+if [ -f "${WORKSPACE_DIR}/bin/render_quality_and_performance_reports.py" ]; then
+    echo "Rendering empirical quality and performance metric reports..."
+    python3 "${WORKSPACE_DIR}/bin/render_quality_and_performance_reports.py" \
+        --results-dir "${OUTPUT_DIR}/cnv_calling" || true
+fi
+
+echo "========================================================================"
+echo "1KGP African Transferability Benchmark execution completed at $(date)"
+echo "Results stored in: ${OUTPUT_DIR}/cnv_calling"
+echo "========================================================================"

@@ -821,6 +821,7 @@ def extract_normalized_features(
     mappability_file=None,
     rd_flank=500,
     coverage_file=None,
+    strvctvre_file=None,
 ):
     """Extract a feature matrix from a merged SV VCF for ML model training/scoring.
 
@@ -887,6 +888,13 @@ def extract_normalized_features(
 
     fasta = pysam.FastaFile(reference_fasta) if reference_fasta else None
 
+    strvctvre_tabix = None
+    if strvctvre_file and os.path.exists(strvctvre_file):
+        try:
+            strvctvre_tabix = pysam.TabixFile(strvctvre_file)
+        except Exception:
+            strvctvre_tabix = None
+
     # ── open VCFs ─────────────────────────────────────────────────────────
     vcf_in = pysam.VariantFile(merged_vcf)
     tools = {k: pysam.VariantFile(v) for k, v in tool_vcfs.items()}
@@ -912,28 +920,64 @@ def extract_normalized_features(
     all_records = []
 
     for record in vcf_in:
+        # Robustly determine true genomic endpoint from record.stop, INFO/END, or INFO/SVLEN
+        rec_stop = record.stop
+        if 'END' in record.info:
+            try:
+                rec_stop = int(record.info['END'])
+            except Exception:
+                pass
+        if rec_stop <= record.pos and 'SVLEN' in record.info:
+            try:
+                svlen_val = record.info['SVLEN']
+                if isinstance(svlen_val, (list, tuple)):
+                    svlen_val = svlen_val[0]
+                rec_stop = record.pos + abs(int(svlen_val))
+            except Exception:
+                pass
+        rec_stop = max(record.pos + 1, rec_stop)
+
         v_data = {
             'chrom':         record.chrom,
             'start':         record.pos,
-            'end':           record.stop,
+            'end':           rec_stop,
             'chrom_encoded': _encode_chrom(record.chrom),
-            'cnv_size':      record.stop - record.pos,
-            'size_label':    _cnv_size_label(record.stop - record.pos),
+            'cnv_size':      rec_stop - record.pos,
+            'size_label':    _cnv_size_label(rec_stop - record.pos),
             'cnv_type':      1 if (('SVTYPE' in record.header.info and 'DUP' in str(record.info.get('SVTYPE', ''))) or (record.alts and any('DUP' in alt for alt in record.alts))) else 0,
             'is_precise':    1 if ('PRECISE' in record.header.info and record.info.get('PRECISE', False)) else 0,
             'is_sv_refined': 1 if ('SV_REFINED' in record.header.info and bool(record.info.get('SV_REFINED', ''))) else 0,
         }
 
+        # Extract sample QC penalty factor and diagnostic quality tier from record sample format
+        omega_cand = 1.0
+        tier_cand = 1
+        if record.samples:
+            s_first = next(iter(record.samples.values()), None)
+            if s_first is not None:
+                if "OMEGA" in s_first and s_first["OMEGA"] is not None:
+                    try:
+                        omega_cand = float(s_first["OMEGA"])
+                    except (ValueError, TypeError):
+                        pass
+                if "QC_TIER" in s_first and s_first["QC_TIER"] is not None:
+                    try:
+                        tier_cand = int(s_first["QC_TIER"])
+                    except (ValueError, TypeError):
+                        pass
+        v_data['sample_penalty_omega'] = omega_cand
+        v_data['sample_qc_tier'] = tier_cand
+
         # ── Precomputed target coverage (CNVkit .cnn/.cnr or Mosdepth BED) ──
         c_log2, c_dev, c_flank_diff, c_rd, c_np, c_np_flank, c_wt = (
-            _query_coverage_metrics(cov_data, record.chrom, record.pos, record.stop)
+            _query_coverage_metrics(cov_data, record.chrom, record.pos, rec_stop)
             if cov_data
             else (np.nan, np.nan, np.nan, np.nan, 0, 0, np.nan)
         )
 
         # ── GC content ────────────────────────────────────────────────────
         v_data['gc_content'] = (
-            _gc_content(fasta, record.chrom, record.pos, record.stop)
+            _gc_content(fasta, record.chrom, record.pos, rec_stop)
             if fasta is not None
             else np.nan
         )
@@ -942,7 +986,7 @@ def extract_normalized_features(
         if c_np > 0:
             v_data['n_probes'] = c_np
         elif bed_intervals:
-            v_data['n_probes'] = _count_probes(record.chrom, record.pos, record.stop, bed_intervals)
+            v_data['n_probes'] = _count_probes(record.chrom, record.pos, rec_stop, bed_intervals)
         else:
             v_data['n_probes'] = np.nan
 
@@ -950,20 +994,20 @@ def extract_normalized_features(
         if c_np_flank > 0:
             v_data['n_probes_flank'] = c_np_flank
         elif bed_intervals:
-            v_data['n_probes_flank'] = _count_probes_flank(record.chrom, record.pos, record.stop, bed_intervals)
+            v_data['n_probes_flank'] = _count_probes_flank(record.chrom, record.pos, rec_stop, bed_intervals)
         else:
             v_data['n_probes_flank'] = np.nan
 
         # ── mappability ───────────────────────────────────────────────────
         v_data['mappability'] = _mean_mappability(
-            record.chrom, record.pos, record.stop, mappability_intervals
+            record.chrom, record.pos, rec_stop, mappability_intervals
         )
 
         # ── RD ratio ──────────────────────────────────────────────────────
         if not np.isnan(c_rd):
             v_data['rd_ratio'] = c_rd
         elif bam is not None:
-            v_data['rd_ratio'] = _rd_ratio(bam, record.chrom, record.pos, record.stop, rd_flank)
+            v_data['rd_ratio'] = _rd_ratio(bam, record.chrom, record.pos, rec_stop, rd_flank)
         else:
             v_data['rd_ratio'] = np.nan
 
@@ -972,7 +1016,7 @@ def extract_normalized_features(
             l2r_mean, l2r_dev, l2r_flank_diff = c_log2, c_dev, c_flank_diff
         elif bam is not None and bed_intervals:
             l2r_mean, l2r_dev, l2r_flank_diff = _l2r_stats(
-                bam, record.chrom, record.pos, record.stop, bed_intervals
+                bam, record.chrom, record.pos, rec_stop, bed_intervals
             )
         else:
             l2r_mean, l2r_dev, l2r_flank_diff = np.nan, np.nan, np.nan
@@ -1206,6 +1250,30 @@ def extract_normalized_features(
         else:
             v_data['overhang_ratio'] = np.nan
 
+        # StrVCTVRE deleteriousness scoring (catalog feature)
+        strvctvre_val = np.nan
+        if strvctvre_tabix is not None:
+            chrom_str = str(record.chrom)
+            sv_type_str = str(record.info.get('SVTYPE', '')).upper()
+            is_del = 'DEL' in sv_type_str
+            is_dup = 'DUP' in sv_type_str
+            q_chrs = [chrom_str, f"chr{chrom_str}" if not chrom_str.startswith("chr") else chrom_str.replace("chr", "")]
+            for q_chr in q_chrs:
+                try:
+                    for row in strvctvre_tabix.fetch(q_chr, max(0, record.pos - 1), record.stop):
+                        fields = row.strip().split('\t')
+                        if len(fields) >= 4:
+                            rec_type = fields[3].upper()
+                            if (is_del and 'DEL' in rec_type) or (is_dup and 'DUP' in rec_type) or rec_type in ['CNV', 'SV']:
+                                score = float(fields[4] if len(fields) > 4 else fields[3])
+                                if np.isnan(strvctvre_val) or score > strvctvre_val:
+                                    strvctvre_val = score
+                    if not np.isnan(strvctvre_val):
+                        break
+                except (ValueError, KeyError):
+                    continue
+        v_data['strvctvre_score'] = strvctvre_val
+
         all_records.append(v_data)
 
     # ── cleanup ───────────────────────────────────────────────────────────
@@ -1213,6 +1281,8 @@ def extract_normalized_features(
         bam.close()
     if fasta is not None:
         fasta.close()
+    if strvctvre_tabix is not None:
+        strvctvre_tabix.close()
 
     return pd.DataFrame(all_records)
 
@@ -1268,6 +1338,8 @@ def _build_cli_parser():
     p.add_argument('--coverage_file',     default=None,
                    help='Precomputed target coverage file (e.g. CNVkit .cnn/.cnr or Mosdepth BED) '
                         'providing caller-independent probe-level depth and log2 metrics.')
+    p.add_argument('--strvctvre_file',    default=None,
+                   help='Optional precomputed StrVCTVRE tabix file (.tsv.gz) for exonic CNV deleteriousness scoring.')
     return p
 def sanitize_vcf(vcf_path):
     """
@@ -1356,6 +1428,7 @@ if __name__ == '__main__':
         mappability_file=args.mappability_file,
         rd_flank=args.rd_flank,
         coverage_file=args.coverage_file,
+        strvctvre_file=args.strvctvre_file,
     )
 
     if args.sample_id:

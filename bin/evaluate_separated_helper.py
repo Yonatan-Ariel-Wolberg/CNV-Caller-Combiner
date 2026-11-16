@@ -107,10 +107,12 @@ def find_overlapping_probe_indices(probes, cnvs):
     return overlapping_indices
 
 def compute_metrics(tp, fn, fp, tn, beta=2):
-    """Compute sensitivity, precision, specificity, F_beta, and MCC."""
+    """Compute sensitivity, precision, specificity, F_beta, MCC, FPR, and FNR strictly on decimal scale 0 to 1."""
     sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0.0
     precision   = tp / (tp + fp) if (tp + fp) > 0 else 0.0
     specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+    fpr         = fp / (tn + fp) if (tn + fp) > 0 else 0.0
+    fnr         = fn / (tp + fn) if (tp + fn) > 0 else 0.0
 
     f_beta_denom = (beta ** 2 * precision) + sensitivity
     f_beta = (1 + beta ** 2) * (precision * sensitivity) / f_beta_denom if f_beta_denom > 0 else 0.0
@@ -118,7 +120,67 @@ def compute_metrics(tp, fn, fp, tn, beta=2):
     mcc_denom = math.sqrt(float(tp + fp) * float(tp + fn) * float(tn + fp) * float(tn + fn))
     mcc = ((tp * tn) - (fp * fn)) / mcc_denom if mcc_denom > 0 else 0.0
 
-    return sensitivity, precision, specificity, f_beta, mcc
+    return sensitivity, precision, specificity, f_beta, mcc, fpr, fnr
+
+def filter_by_size(df, min_bp=0, max_bp=float('inf')):
+    """Filter CNVs by genomic length in base pairs."""
+    if df is None or df.empty:
+        return df
+    lens = df['end'] - df['start']
+    return df[(lens >= min_bp) & (lens < max_bp)]
+
+def evaluate_probes_for_cohort(probes, truth_cnvs, callset_cnvs, cohort_samples):
+    """Evaluate probe-level overlap across all cohort samples."""
+    sample_tp = 0
+    sample_fn = 0
+    sample_fp = 0
+    sample_tn = 0
+
+    truth_by_sample = {s: grp for s, grp in truth_cnvs.groupby('sample')} if not truth_cnvs.empty else {}
+    callset_by_sample = {s: grp for s, grp in callset_cnvs.groupby('sample')} if not callset_cnvs.empty else {}
+
+    for sample_id in cohort_samples:
+        truth_s = truth_by_sample.get(sample_id, pd.DataFrame(columns=['chr', 'start', 'end']))
+        callset_s = callset_by_sample.get(sample_id, pd.DataFrame(columns=['chr', 'start', 'end']))
+
+        truth_overlaps = find_overlapping_probe_indices(probes, truth_s)
+        callset_overlaps = find_overlapping_probe_indices(probes, callset_s)
+
+        tp = len(truth_overlaps & callset_overlaps)
+        fn = len(truth_overlaps - callset_overlaps)
+        fp = len(callset_overlaps - truth_overlaps)
+        tn = len(probes) - (tp + fn + fp)
+
+        sample_tp += tp
+        sample_fn += fn
+        sample_fp += fp
+        sample_tn += tn
+
+    sens, prec, spec, f2, mcc, fpr, fnr = compute_metrics(sample_tp, sample_fn, sample_fp, sample_tn, beta=2)
+    return {
+        'tp': sample_tp, 'fp': sample_fp, 'fn': sample_fn, 'tn': sample_tn,
+        'sens': sens, 'prec': prec, 'spec': spec, 'f2': f2, 'mcc': mcc,
+        'fpr': fpr, 'fnr': fnr
+    }
+
+def format_metric_section(name, m):
+    """Format an evaluation metric block on a 0 to 1 scale."""
+    lines = [
+        f"[{name}]",
+        f"  TP: {m['tp']}",
+        f"  FP: {m['fp']}",
+        f"  FN: {m['fn']}",
+        f"  TN: {m['tn']}",
+        f"  Sensitivity (Recall): {m['sens']:.4f}",
+        f"  Precision (PPV): {m['prec']:.4f}",
+        f"  Specificity: {m['spec']:.4f}",
+        f"  False Positive Rate: {m['fpr']:.4f}",
+        f"  False Negative Rate: {m['fnr']:.4f}",
+        f"  F_beta (beta=2): {m['f2']:.4f}",
+        f"  Matthews Corr Coeff: {m['mcc']:.4f}",
+        ""
+    ]
+    return "\n".join(lines)
 
 def main():
     args = parse_args()
@@ -136,6 +198,7 @@ def main():
         
     if callset_csv.empty:
         # Generate an empty report if there are no calls, matching the standard format
+        empty_m = {'tp': 0, 'fp': 0, 'fn': 0, 'tn': 0, 'sens': 0.0, 'prec': 0.0, 'spec': 0.0, 'f2': 0.0, 'mcc': 0.0, 'fpr': 0.0, 'fnr': 0.0}
         with open(args.output, 'w') as fh:
             fh.write("========================================================================\n")
             fh.write(f" CNV Caller Performance Evaluation Report - {args.workflow_type}\n")
@@ -148,17 +211,18 @@ def main():
             fh.write("Called Rare CNVs    : 0 (inside this class)\n")
             fh.write("Truth set rare CNVs : 0 (within cohort)\n")
             fh.write("------------------------------------------------------------------------\n\n")
-            fh.write("RIGOROUS SAMPLE-AWARE CNV CALLER EVALUATION METRICS\n")
-            fh.write("------------------------------------------------------------------------\n")
-            fh.write("  True Positives (TP)  : 0\n")
-            fh.write("  False Positives (FP) : 0\n")
-            fh.write("  False Negatives (FN) : 0\n")
-            fh.write("  True Negatives (TN)  : 0\n\n")
-            fh.write("  Sensitivity (Recall) : 0.000000 (0.00%)\n")
-            fh.write("  Precision (PPV)      : 0.000000 (0.00%)\n")
-            fh.write("  Specificity          : 0.000000 (0.00%)\n")
-            fh.write("  F-beta (beta=2)      : 0.000000\n")
-            fh.write("  Matthews Corr Coeff  : 0.000000\n")
+            fh.write("Confusion Matrix:\n")
+            fh.write("  TP: 0\n  FP: 0\n  FN: 0\n  TN: 0\n")
+            fh.write("Sensitivity: 0.0000\nPrecision: 0.0000\nSpecificity: 0.0000\n")
+            fh.write("False Positive Rate: 0.0000\nFalse Negative Rate: 0.0000\n")
+            fh.write("F_beta (beta=2): 0.0000\nMatthews Correlation Coefficient: 0.0000\n\n")
+            fh.write("# ===================================================================\n")
+            fh.write("# SIZE STRATIFICATION BREAKDOWN ACROSS 4 GROUPS (SCALE 0 TO 1)\n")
+            fh.write("# ===================================================================\n\n")
+            fh.write(format_metric_section("TOTAL_CNVS", empty_m))
+            fh.write(format_metric_section("SMALL_CNVS", empty_m))
+            fh.write(format_metric_section("MID_SIZE_CNVS", empty_m))
+            fh.write(format_metric_section("LARGE_CNVS", empty_m))
             fh.write("========================================================================\n")
         logging.warning("Input CSV is empty. Wrote standard formatted empty report.")
         sys.exit(0)
@@ -186,37 +250,27 @@ def main():
     probes = load_probes_bed(args.probes_bed)
 
     # ==========================================
-    # EVALUATION MODE A: Rigorous Sample-Aware
+    # EVALUATION MODE: Rigorous Sample-Aware Across 4 Size Groups
+    # 1) Small CNVs (< 10 kb)
+    # 2) Mid-Size CNVs (10 kb - 100 kb)
+    # 3) Large CNVs (>= 100 kb)
+    # 4) Total CNVs
     # ==========================================
-    sample_tp = 0
-    sample_fn = 0
-    sample_fp = 0
-    sample_tn = 0
+    res_tot = evaluate_probes_for_cohort(probes, truth_cnvs, callset_cnvs, cohort_samples)
 
-    # Pre-group by sample for performance
-    truth_by_sample = {s: grp for s, grp in truth_cnvs.groupby('sample')}
-    callset_by_sample = {s: grp for s, grp in callset_cnvs.groupby('sample')}
+    truth_small = filter_by_size(truth_cnvs, 0, 10000)
+    call_small  = filter_by_size(callset_cnvs, 0, 10000)
+    res_s = evaluate_probes_for_cohort(probes, truth_small, call_small, cohort_samples)
 
-    for sample_id in cohort_samples:
-        truth_s = truth_by_sample.get(sample_id, pd.DataFrame(columns=['chr', 'start', 'end']))
-        callset_s = callset_by_sample.get(sample_id, pd.DataFrame(columns=['chr', 'start', 'end']))
-        
-        truth_overlaps = find_overlapping_probe_indices(probes, truth_s)
-        callset_overlaps = find_overlapping_probe_indices(probes, callset_s)
-        
-        tp = len(truth_overlaps & callset_overlaps)
-        fn = len(truth_overlaps - callset_overlaps)
-        fp = len(callset_overlaps - truth_overlaps)
-        tn = len(probes) - (tp + fn + fp)
-        
-        sample_tp += tp
-        sample_fn += fn
-        sample_fp += fp
-        sample_tn += tn
+    truth_mid = filter_by_size(truth_cnvs, 10000, 100000)
+    call_mid  = filter_by_size(callset_cnvs, 10000, 100000)
+    res_m = evaluate_probes_for_cohort(probes, truth_mid, call_mid, cohort_samples)
 
-    sens_s, prec_s, spec_s, f2_s, mcc_s = compute_metrics(sample_tp, sample_fn, sample_fp, sample_tn, beta=2)
+    truth_large = filter_by_size(truth_cnvs, 100000, float('inf'))
+    call_large  = filter_by_size(callset_cnvs, 100000, float('inf'))
+    res_l = evaluate_probes_for_cohort(probes, truth_large, call_large, cohort_samples)
 
-    # 5. Write beautiful performance report
+    # 5. Write standard performance report on decimal scale 0 to 1
     with open(args.output, 'w') as fh:
         fh.write("========================================================================\n")
         fh.write(f" CNV Caller Performance Evaluation Report - {args.workflow_type}\n")
@@ -230,21 +284,30 @@ def main():
         fh.write(f"Truth set rare CNVs : {len(truth_cnvs)} (within cohort)\n")
         fh.write("------------------------------------------------------------------------\n\n")
 
-        fh.write("RIGOROUS SAMPLE-AWARE CNV CALLER EVALUATION METRICS\n")
-        fh.write("------------------------------------------------------------------------\n")
-        fh.write("This evaluation assesses each sample individually at the probe level and\n")
-        fh.write("sums the confusion matrix counts across the cohort, preventing false\n")
-        fh.write("positives and false negatives from collapsing across different samples.\n\n")
-        fh.write(f"  True Positives (TP)  : {sample_tp}\n")
-        fh.write(f"  False Positives (FP) : {sample_fp}\n")
-        fh.write(f"  False Negatives (FN) : {sample_fn}\n")
-        fh.write(f"  True Negatives (TN)  : {sample_tn}\n\n")
-        fh.write(f"  Sensitivity (Recall) : {sens_s:.6f} ({sens_s*100:.2f}%)\n")
-        fh.write(f"  Precision (PPV)      : {prec_s:.6f} ({prec_s*100:.2f}%)\n")
-        fh.write(f"  Specificity          : {spec_s:.6f} ({spec_s*100:.2f}%)\n")
-        fh.write(f"  F-beta (beta=2)      : {f2_s:.6f}\n")
-        fh.write(f"  Matthews Corr Coeff  : {mcc_s:.6f}\n")
+        fh.write("Confusion Matrix:\n")
+        fh.write(f"  TP: {res_tot['tp']}\n")
+        fh.write(f"  FP: {res_tot['fp']}\n")
+        fh.write(f"  FN: {res_tot['fn']}\n")
+        fh.write(f"  TN: {res_tot['tn']}\n")
+        fh.write(f"Sensitivity: {res_tot['sens']:.4f}\n")
+        fh.write(f"Precision: {res_tot['prec']:.4f}\n")
+        fh.write(f"Specificity: {res_tot['spec']:.4f}\n")
+        fh.write(f"False Positive Rate: {res_tot['fpr']:.4f}\n")
+        fh.write(f"False Negative Rate: {res_tot['fnr']:.4f}\n")
+        fh.write(f"F_beta (beta=2): {res_tot['f2']:.4f}\n")
+        fh.write(f"Matthews Correlation Coefficient: {res_tot['mcc']:.4f}\n")
+        fh.write(f"True Negatives: {res_tot['tn']}\n\n")
+
+        fh.write("# ===================================================================\n")
+        fh.write("# SIZE STRATIFICATION BREAKDOWN ACROSS 4 GROUPS (SCALE 0 TO 1)\n")
+        fh.write("# ===================================================================\n\n")
+        fh.write(format_metric_section("TOTAL_CNVS", res_tot))
+        fh.write(format_metric_section("SMALL_CNVS", res_s))
+        fh.write(format_metric_section("MID_SIZE_CNVS", res_m))
+        fh.write(format_metric_section("LARGE_CNVS", res_l))
         fh.write("========================================================================\n")
+
+    logging.info(f"Successfully wrote performance report to {args.output}")
 
     logging.info(f"Successfully wrote performance report to {args.output}")
 

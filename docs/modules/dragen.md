@@ -21,21 +21,69 @@ The DRAGEN ICAv2 module is encapsulated in `modules/callers/modules-icav2-dragen
 
 ---
 
-## 3. Inputs and Reference Requirements
+## 3. Inputs, Credentials and Reference Requirements
 * **Alignments**: Coordinate-sorted, indexed BAM or CRAM files.
 * **Target Intervals**: Target BED file defining captured exons.
-* **ICAv2 Credentials**: `ICAV2_API_KEY` exported in the execution environment.
-* **Cloud Project**: Pre-configured ICAv2 project ID and storage container.
+* **Credentials Directory (`params.icav2_creds_dir`)**: Host path containing valid ICAv2 CLI configuration and tokens (default: `~/.icav2`).
+* **Cloud Project**: Pre-configured ICAv2 project identifier (`params.projectId`) and pipeline UUID (`params.pipelineId`).
 
 ---
 
-## 4. Key Parameters & Quality Thresholds
-* `params.icav2_project_id`: Cloud project identifier.
-* `params.filter_dragen_qscore`: Quality score threshold (default: `>= 30`).
-* `params.filter_dragen_min_size`: Minimum CNV event length in base pairs (default: `1000 bp`).
+## 4. Key Parameters & Credential Architecture
+
+### A. Credential Mount (`icav2_creds_dir`)
+To preserve portability across rootless HPC environments and maintain strict least-privilege standards, Nextflow mounts the host's credentials folder into the container directly at the user's home path (`~/.icav2`) without forcing root escalation:
+- **Host Parameter**: `params.icav2_creds_dir` (defaults to `~/.icav2` or `${System.getProperty('user.home')}/.icav2`).
+- **Container Destination**: `${params.icav2_creds_dir}` (mounted seamlessly to the executing user's `$HOME/.icav2`).
+- **Process Binding**: Handled dynamically in `nextflow.config` under `withLabel: 'icav2_dragen'`:
+  ```groovy
+  containerOptions = "--cleanenv${bindMountFlags(params.bind_paths)}${params.runOptions ? ' ' + params.runOptions : ''} -B ${params.get('icav2_creds_dir', System.getProperty('user.home') + '/.icav2')}"
+  ```
+
+### B. What is Stored in `icav2_creds_dir`
+1. `config.yaml`: Contains the server endpoint URL (`https://ica.illumina.com`), CLI output formatting (`table`, `json`), and preferences.
+2. `.session.ica.yaml`: Contains the authenticated session JWT, tenant info, and refresh tokens.
+
+### C. Related Parameters
+| Parameter | Default | Description |
+| :--- | :--- | :--- |
+| `params.icav2_container` | `docker://ywolberg/cnv-caller-combiner:icav2-cli-2.43.0` | Container image running the Illumina `icav2` CLI. |
+| `params.icav2_creds_dir` | `~/.icav2` | Host directory containing ICA credentials. |
+| `params.maxUploadForks` | `4` | Concurrency limit for parallel sample uploads to ICAv2. |
+| `params.uploadRetries` | `5` | Maximum retry attempts for cloud transfers. |
+| `params.projectId` | (Required) | ICAv2 target project UUID. |
+| `params.pipelineId` | (Required) | ICAv2 pipeline UUID for DRAGEN Germline Enrichment. |
+| `params.localDownloadPath`| (Optional) | Local destination directory for raw DRAGEN output archives. |
 
 ---
 
-## 5. Output Files
+## 5. Initializing `icav2_creds_dir`
+
+### Method 1: Using the Utility Workflow
+`icav2_container` and `icav2_creds_dir` are automatically read from `nextflow.config`:
+```bash
+nextflow run workflows/utilities/icav2_config_set.nf \
+  --server_url "https://ica.illumina.com" \
+  --x_api_key "$ICA_ACCESS_TOKEN"
+```
+*(Optionally pass `--icav2_creds_dir "/custom/path"` or `--icav2_container "docker://..."` only if you need to override the repository defaults).*
+
+### Method 2: Manual / Interactive Setup
+```bash
+apptainer exec -B ~/.icav2:/root/.icav2 \
+  docker://ywolberg/cnv-caller-combiner:icav2-cli-2.43.0 \
+  icav2 config set
+```
+
+Verify your active configuration:
+```bash
+apptainer exec -B ~/.icav2:/root/.icav2 \
+  docker://ywolberg/cnv-caller-combiner:icav2-cli-2.43.0 \
+  icav2 config get
+```
+
+---
+
+## 6. Output Files
 * `out_DRAGEN/raw/<SAMPLE_ID>.dragen.raw.vcf.gz`: Raw output CNV VCF downloaded from ICAv2.
 * `out_DRAGEN/filtered/<SAMPLE_ID>.dragen.filtered.vcf.gz`: Quality-filtered and normalized callset.

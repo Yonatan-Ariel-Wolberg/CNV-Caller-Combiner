@@ -1,10 +1,26 @@
 #!/usr/bin/env python3
 """
-make_samplesheet.py
+=================================================================================================
+MODULE: make_samplesheet.py
+REPOSITORY: CNV-Caller-Combiner
+PURPOSE: Automated Cohort Alignment Discovery & Samplesheet Generator
+=================================================================================================
 
-Automated, beginner-friendly samplesheet generator for CNV-Caller-Combiner.
-Scans directories for BAM or CRAM alignment files, validates index presence,
-sanitizes sample identifiers, and outputs a formatted TSV samplesheet.
+PURPOSE & AUTOMATED PRE-FLIGHT AUDITING:
+-------------------------------------------------------------------------------------------------
+To eliminate manual formatting errors and facilitate high-throughput clinical deployment, this utility
+scans user-specified input directories, detects whole-exome sequencing alignments (BAM or CRAM),
+verifies companion index files (.bai or .crai), sanitizes sample identifiers, and formats standardized
+two-column or three-column TSV samplesheets consumed by Nextflow.
+
+KEY FEATURES:
+-------------------------------------------------------------------------------------------------
+  1. Universal Alignment Support: Detects .bam/.bai pairs or .cram/.crai pairs automatically.
+  2. Index Validation: Verifies that indices exist in standard formats (.bam.bai or .bai; .cram.crai or .crai).
+  3. Identifier Sanitization: Strips technical suffixes (.sorted, .aligned, .dedup, .raw, .md) to ensure
+     sample IDs match clinical manifests and cohort metadata.
+  4. Header Formatting: Emits TSV with header columns: SampleID, BAM, BAI (or SampleID, CRAM, CRAI).
+=================================================================================================
 """
 
 from __future__ import annotations

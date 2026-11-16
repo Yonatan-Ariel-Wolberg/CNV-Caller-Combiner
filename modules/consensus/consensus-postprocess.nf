@@ -36,13 +36,17 @@ process BGZIP_INDEX_COHORT {
     path raw_vcf
 
     output:
-    path 'cohort.cnv.vcf.gz', emit: merged_vcf
-    path 'cohort.cnv.vcf.gz.tbi', emit: merged_tbi
+    path 'cohort.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz', emit: merged_vcf
+    path 'cohort.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz.tbi', emit: merged_tbi
+    path 'cohort.cnv.vcf.gz', emit: legacy_vcf, optional: true
     path 'cohort_merged.vcf'
 
     script:
+    def final_name = "cohort.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"
     """
-    bcftools sort -O z -o cohort.cnv.vcf.gz ${raw_vcf}
+    bcftools sort -O z -o ${final_name} ${raw_vcf}
+    tabix -f -p vcf ${final_name}
+    cp ${final_name} cohort.cnv.vcf.gz
     tabix -f -p vcf cohort.cnv.vcf.gz
     cp ${raw_vcf} cohort_merged.vcf
     """

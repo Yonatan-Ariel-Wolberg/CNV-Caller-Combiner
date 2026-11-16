@@ -1,0 +1,11 @@
+Workflow_Stage	Metric	Mean	CI_Lower	CI_Upper
+Without_CatBoost	Sensitivity	1.0000	1.0000	1.0000
+Without_CatBoost	Precision	0.0011	0.0005	0.0018
+Without_CatBoost	Specificity	0.0000	0.0000	0.0000
+Without_CatBoost	F2_Score	0.0055	0.0025	0.0088
+Without_CatBoost	MCC	0.0000	0.0000	0.0000
+With_CatBoost	Sensitivity	1.0000	1.0000	1.0000
+With_CatBoost	Precision	0.4451	0.2413	0.6429
+With_CatBoost	Specificity	0.9986	0.9978	0.9993
+With_CatBoost	F2_Score	0.7898	0.6140	0.9000
+With_CatBoost	MCC	0.6620	0.4907	0.8014

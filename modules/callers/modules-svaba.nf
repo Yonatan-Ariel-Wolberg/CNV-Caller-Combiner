@@ -6,12 +6,16 @@ include { BGZIP_SORT_INDEX_SV_TUPLE_VCF } from '../common/bgzip-sort-index.nf'
 /**
  * SVABA Structural Variant Caller Module
  *
- * Runs SvABA local de novo assembly on BAM alignments for exome target regions.
- * Standardizes output with BGZIP_SORT_INDEX_SV_TUPLE_VCF to produce (*.svaba.sv.vcf.gz).
+ * 1. SLICE_BAM_FOR_SVABA: Merges adjacent exome target probes (<= 1000 bp) to reduce
+ *    fragmented seek operations from 183k down to ~35k-50k regions, and slices the input
+ *    BAM/CRAM to a compact target-padded BAM (~1 GB), eliminating BeeGFS network seek latency.
+ * 2. RUN_SVABA_ASSEMBLY: Runs SvABA local de novo assembly on the compact target BAM using
+ *    merged intervals and multi-threading.
+ * 3. Standardizes output with BGZIP_SORT_INDEX_SV_TUPLE_VCF to produce (*.svaba.sv.vcf.gz).
  */
-process RUN_SVABA_ASSEMBLY {
+process SLICE_BAM_FOR_SVABA {
     tag "$sample_id"
-    label 'svaba'
+    label 'samtools'
 
     input:
     tuple val(sample_id), path(bam), path(bai)
@@ -20,11 +24,47 @@ process RUN_SVABA_ASSEMBLY {
     path target_bed
 
     output:
+    tuple val(sample_id), path("${sample_id}.svaba_target.bam"), path("${sample_id}.svaba_target.bam.bai"), emit: sliced_bam
+    path "targets_merged.bed", emit: merged_bed
+
+    script:
+    """
+    #!/bin/bash
+    set -euo pipefail
+
+    # 1. Merge adjacent targets (distance <= 1000 bp) to collapse fragmented exon baits
+    awk 'BEGIN {OFS="\\t"} {
+        if (NR==1) {chr=\$1; start=\$2; end=\$3; next}
+        if (\$1 == chr && \$2 <= end + 1000) {
+            if (\$3 > end) end = \$3
+        } else {
+            print chr, start, end;
+            chr = \$1; start = \$2; end = \$3;
+        }
+    } END { if (NR>0) print chr, start, end }' ${target_bed} > targets_merged.bed
+
+    # 2. Extract target reads (+ discordant/split mate pairs) into a compact BAM
+    echo "[INFO] Slicing BAM/CRAM for SvABA target assembly on sample ${sample_id}..."
+    samtools view -@ ${task.cpus} -b -T ${fasta} -L targets_merged.bed ${bam} -o ${sample_id}.svaba_target.bam
+    samtools index -@ ${task.cpus} -b ${sample_id}.svaba_target.bam
+    """
+}
+
+process RUN_SVABA_ASSEMBLY {
+    tag "$sample_id"
+    label 'svaba'
+
+    input:
+    tuple val(sample_id), path(target_bam), path(target_bai)
+    path fasta
+    path fasta_fai
+    path merged_target_bed
+
+    output:
     tuple val(sample_id), path("${sample_id}.svaba.raw.sv.vcf"), emit: raw_sv_vcf
     tuple val(sample_id), path("${sample_id}.svaba.indel.vcf"),  emit: indel_vcf, optional: true
 
     script:
-    def is_cram = bam.name.endsWith('.cram')
     """
     #!/bin/bash
     set -euo pipefail
@@ -42,29 +82,16 @@ process RUN_SVABA_ASSEMBLY {
         fi
     fi
 
-    # 2. Alignment Input Handling (BAM vs CRAM)
-    ALIGN_IN="${bam}"
-    if [ "${is_cram}" = "true" ]; then
-        echo "[INFO] Preparing CRAM target regions for SvABA..."
-        samtools view -@ ${task.cpus} -b -T ${fasta} -L ${target_bed} ${bam} -o ${sample_id}.target.bam
-        samtools index -b ${sample_id}.target.bam
-        ALIGN_IN="${sample_id}.target.bam"
-    fi
-
-    # 3. Execute SvABA de novo string graph assembly (target-restricted exome mode)
+    # 2. Execute SvABA de novo string graph assembly on sliced target BAM
     svaba run \\
-        -t \${ALIGN_IN} \\
+        -t ${target_bam} \\
         -G ${fasta} \\
-        -k ${target_bed} \\
+        -k ${merged_target_bed} \\
         --germline \\
         -a ${sample_id} \\
         -p ${task.cpus}
 
-    if [ "${is_cram}" = "true" ]; then
-        rm -f ${sample_id}.target.bam ${sample_id}.target.bam.bai
-    fi
-
-    # 4. Extract raw uncompressed SV VCF for standardization via bgzip-sort-index.nf
+    # 3. Extract raw uncompressed SV VCF for standardization via bgzip-sort-index.nf
     if [ -f ${sample_id}.sv.vcf.gz ]; then
         gzip -dc ${sample_id}.sv.vcf.gz > ${sample_id}.svaba.raw.sv.vcf
     elif [ -f ${sample_id}.svaba.sv.vcf.gz ]; then
@@ -93,7 +120,8 @@ workflow SVABA {
     target_bed
 
     main:
-    RUN_SVABA_ASSEMBLY(bams_ch, fasta, fasta_fai, target_bed)
+    SLICE_BAM_FOR_SVABA(bams_ch, fasta, fasta_fai, target_bed)
+    RUN_SVABA_ASSEMBLY(SLICE_BAM_FOR_SVABA.out.sliced_bam, fasta, fasta_fai, SLICE_BAM_FOR_SVABA.out.merged_bed)
     BGZIP_SORT_INDEX_SV_TUPLE_VCF(RUN_SVABA_ASSEMBLY.out.raw_sv_vcf, 'SvABA', 'out_SVABA')
 
     emit:

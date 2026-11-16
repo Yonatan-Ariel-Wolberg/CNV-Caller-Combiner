@@ -13,23 +13,21 @@ params.help = false
  *   --x_api_key    ICA API key
  *
  * Optional inputs:
- *   --colormode    CLI color mode (default: none)
- *   --table_format CLI output table format (default: table)
- *   --icav2_container   Path to ICAv2 CLI .sif (default: bin/icav2_cli_v2.43.0.sif)
+ *   --colormode         CLI color mode (default: none)
+ *   --table_format      CLI output table format (default: table)
+ *   --icav2_container   Path to ICAv2 CLI .sif or Docker URI (default: from nextflow.config)
  *   --icav2_creds_dir   Host credentials directory (default: ~/.icav2)
  */
 
 params.server_url      = System.getenv('ICA_BASE_URL') ?: null
-params.x_api_key       = System.getenv('ICA_ACCESS_TOKEN') ?: System.getenv('X_API_KEY') ?: null
+params.x_api_key       = System.getenv('ICA_ACCESS_TOKEN') ?: System.getenv('X_API_KEY') ?: System.getenv('ICAV2_API_KEY') ?: null
 params.colormode       = 'none'
 params.table_format    = 'table'
-params.icav2_container = "$projectDir/bin/icav2_cli_v2.43.0.sif"
-params.icav2_creds_dir = System.getProperty('user.home') + '/.icav2'
+params.icav2_container = params.icav2_container ?: 'docker://ywolberg/cnv-caller-combiner:icav2-cli-2.43.0'
+params.icav2_creds_dir = params.icav2_creds_dir ?: (System.getProperty('user.home') + '/.icav2')
 
 workflow {
-    def effective_container = params.icav2_container == '/path/to/icav2_cli.sif' \
-        ? "$projectDir/bin/icav2_cli_v2.43.0.sif" \
-        : params.icav2_container
+    def effective_container = params.icav2_container
 
     if (!params.server_url) {
         throw new IllegalArgumentException('Missing required parameter: --server_url')
@@ -40,12 +38,14 @@ workflow {
     if (!effective_container) {
         throw new IllegalArgumentException('Missing required parameter: --icav2_container')
     }
-    def container_file = file(effective_container)
-    if (!container_file.exists()) {
-        throw new IllegalArgumentException("ICAv2 container does not exist: ${effective_container}")
-    }
-    if (!container_file.name.toLowerCase().endsWith('.sif')) {
-        throw new IllegalArgumentException("ICAv2 container must be a .sif file: ${effective_container}")
+    if (!effective_container.startsWith('docker://') && !effective_container.startsWith('shub://') && !effective_container.startsWith('oras://')) {
+        def container_file = file(effective_container)
+        if (!container_file.exists()) {
+            throw new IllegalArgumentException("ICAv2 container does not exist: ${effective_container}")
+        }
+        if (!container_file.name.toLowerCase().endsWith('.sif')) {
+            throw new IllegalArgumentException("ICAv2 container must be a .sif file or remote container URI: ${effective_container}")
+        }
     }
 
     ICAV2_CONFIG_SET(
@@ -88,12 +88,11 @@ process ICAV2_CONFIG_SET {
       '${x_api_key}' \
       '${colormode}' \
       '${table_format}' | \
-      apptainer exec -B "${icav2_creds_dir}:/root/.icav2" "${icav2_container}" icav2 config set
+      apptainer exec -B "${icav2_creds_dir}" "${icav2_container}" icav2 config set
 
     echo
-    echo "ICAv2 config stored in container path: /root/.icav2"
-    echo "Host path bound to this location: ${icav2_creds_dir}"
-    apptainer exec -B "${icav2_creds_dir}:/root/.icav2" "${icav2_container}" icav2 config get
+    echo "ICAv2 config stored in: ${icav2_creds_dir}"
+    apptainer exec -B "${icav2_creds_dir}" "${icav2_container}" icav2 config get
     """
 
     stub:

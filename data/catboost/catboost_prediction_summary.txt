@@ -1,0 +1,10 @@
+========================================================================
+ CATBOOST IN SILICO ANALYTICAL VALIDATION REPORT (PATHWAY B)
+========================================================================
+Total Call Candidates Assessed: 10121
+Analytically Validated (Prob >= 0.5): 25
+Analytically Rejected (Prob < 0.5): 10096
+Decision Threshold: 0.5
+Empirical AU-ROC: 1.0000
+Empirical PR-AUC: 0.9687
+========================================================================

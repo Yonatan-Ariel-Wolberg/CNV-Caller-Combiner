@@ -127,6 +127,19 @@ def calculate_variant_score(row):
         score += 15.0
         reasons.append("Coding_Sequence_Disrupted")
 
+    # 7. StrVCTVRE Structural Variant Deleteriousness (Sharo et al. 2021)
+    strvctvre = get_numeric(row.get("StrVCTVRE_score", row.get("strvctvre_score", np.nan)), np.nan)
+    if not np.isnan(strvctvre):
+        if strvctvre >= 0.80:
+            score += 25.0
+            reasons.append(f"StrVCTVRE_HighDeleterious({strvctvre:.2f})")
+        elif strvctvre >= 0.58:
+            score += 20.0
+            reasons.append(f"StrVCTVRE_PathogenicThreshold({strvctvre:.2f})")
+        elif strvctvre >= 0.40:
+            score += 10.0
+            reasons.append(f"StrVCTVRE_Moderate({strvctvre:.2f})")
+
     # Cap score at 100
     final_score = min(100.0, score)
 

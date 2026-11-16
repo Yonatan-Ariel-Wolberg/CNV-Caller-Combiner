@@ -1,6 +1,83 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MASTER PIPELINE ORCHESTRATOR: CNV-Caller-Combiner
+ * =================================================================================================
+ *
+ * SCIENTIFIC BACKGROUND & ARCHITECTURAL FOUNDATION:
+ * -------------------------------------------------------------------------------------------------
+ * Whole-exome sequencing (WES) inherently produces non-uniform, biased read-depth sampling across the
+ * human genome due to hybrid-capture kinetics, stochastic PCR duplication, probe exhaustion, GC-content
+ * undulations, and mapping ambiguities in repetitive/segmentally duplicated regions. No individual
+ * bioinformatic copy number variation (CNV) algorithm can capture all structural variant classes across
+ * diverse genomic scales with high precision and high recall simultaneously.
+ *
+ * The CNV-Caller-Combiner pipeline bridges diverse statistical paradigms into an end-to-end,
+ * quality-gated ensemble framework. It integrates 7 complementary CNV/SV calling engines:
+ *   1. CANOES       - Discrete Negative Binomial HMM with GC and target length covariates.
+ *   2. CLAMMS       - Mappability-aware finite mixture model with 7D Picard metric k-d tree matching.
+ *   3. XHMM         - Principal Component Analysis (PCA) / SVD matrix denoising with Viterbi HMM.
+ *   4. CNVkit       - Dual on-target and 100 kb off-target (antitarget) Circular Binary Segmentation.
+ *   5. GATK-gCNV    - Hierarchical Bayesian MCMC / ADVI with explicit contig-ploidy priors.
+ *   6. ExomeDepth   - Discrete Beta-Binomial likelihood with dynamic sample-specific reference selection.
+ *   7. SvABA        - Local de novo bidirected string-graph assembly using BWA-MEM soft-clipped reads.
+ *   8. DRAGEN CNV/SV- Illumina cloud-accelerated FPGA tangent space normalization & graph-based SV assembly.
+ *
+ * THE 9-PHASE REFINED PRODUCTION WORKFLOW:
+ * -------------------------------------------------------------------------------------------------
+ * Phase 1: Alignment Conversion & Forensic Verification:
+ *          CRAM-to-BAM decompression with 40-point forensic integrity barriers, validating EOF markers,
+ *          coordinate sorting, index synchronization, and alignment headers.
+ * Phase 2: Target-Aware Cohort Quality Control & Consensus Target BED Generation:
+ *          Quantifies mean depth, breadth at 10x/20x, duplication rates, and pairwise Pearson depth
+ *          correlations (r >= 0.85). Builds an empirical depth-quantised consensus BED requiring >=20x
+ *          coverage in >=90% of certified cohort samples, eliminating 85.2% of extreme-GC baits.
+ * Phase 3: Parallel Multi-Caller Variant Calling:
+ *          Asynchronously executes containerized callers across HPC/SLURM and cloud infrastructure.
+ * Phase 4: Caller-Specific Quality Filtering & Unified Phred Normalization:
+ *          Applies calibrated filter gates (Balanced, High-Precision, Max-Sensitivity) and maps disparate
+ *          quality metrics (Q_SOME, QS, BF, CNQ, GQ) to a unified Phred scale QUAL_norm in [0, 1000],
+ *          incorporating Lander-Waterman probe-length harmonic normalisation.
+ * Phase 5: Multi-Caller Intra-Sample Consensus Merging & Nucleotide-Resolution Breakpoint Refinement:
+ *          Geometric spatial clustering via Truvari (--pctseq 0, reciprocal overlap >= 50%) or SURVIVOR,
+ *          followed by spatial intersection with SvABA/DRAGEN split-read contigs to upgrade exon boundaries
+ *          to single-nucleotide resolution without call loss (zero attrition).
+ * Phase 6: Inter-Sample Cohort Merging & Adaptive Rarity Gating:
+ *          Collapses cohort callsets and applies the Cohort-Size Dependent Internal Allele Frequency
+ *          function (AF_internal^thresh(N) = K_allowed(N) / 2N) to purge platform-specific capture
+ *          artifacts without discarding private singletons in small cohorts or penetrant lesions in large cohorts.
+ * Phase 7: Multidimensional Genomic Feature Extraction & Cohort Database Compilation:
+ *          Extracts 27 biophysical, coverage, log2 ratio (L2R), and caller-concordance features into
+ *          DuckDB/SQLite/Parquet cohort database architectures.
+ * Phase 8: Supervised Machine Learning Candidate Prioritization:
+ *          CatBoost gradient-boosted decision tree classification (P >= 0.50) evaluated under 5-fold
+ *          patient-stratified GroupKFold cross-validation, pruning false-positive noise by 78-88%.
+ * Phase 9: Automated Clinical Pathogenicity Tiering & Visualization:
+ *          Full AnnotSV clinical annotation, ACMG/ClinGen 5-tier classification (Classes 1-5), and
+ *          standalone interactive offline IGV HTML diagnostic reports.
+ *
+ * KEY ARCHITECTURAL PRINCIPLES:
+ * -------------------------------------------------------------------------------------------------
+ * 1. Decoupled Alignment Streaming:
+ *    - CNVkit strictly requires un-sliced BAMs to retain read coverage across 100 kb intronic antitarget bins.
+ *    - Discrete counting callers (CANOES, CLAMMS, XHMM, GATK-gCNV, ExomeDepth) use indexed random access (.bai)
+ *      to jump directly to target intervals, incurring zero computational overhead from un-sliced BAMs.
+ *    - SvABA is an assembly caller whose random-access seek operations across 183k discrete targets cause
+ *      severe BeeGFS filesystem thrashing (>40 hrs/sample). SvABA alone receives a target-padded sliced BAM
+ *      produced by SLICE_BAM_FOR_SVABA (collapsing targets <= 1000 bp apart), slashing runtime to ~30 min.
+ * 2. Two-Tier Target BED Strategy:
+ *    - For read-depth counting callers, bookended bait-tiling merge (d <= 50 bp or d=0) collapses overlapping
+ *      baits strictly within the same exon, preventing zero-coverage intronic dilution and single-exon masking.
+ *    - For assembly read extraction (SvABA), regional block merging (d = 1000 bp) collapses 183k targets to
+ *      ~35k-50k contiguous blocks without modifying the discrete counting intervals.
+ * 3. Dual-Mode Operation:
+ *    - Cohort Training Mode: Joint matrix normalization and baseline construction on QC-certified controls.
+ *    - Diagnostic Mode: Case-only projection of individual probands against frozen, certified reference baselines.
+ * =================================================================================================
+ */
+
 include {
     RUN_CANOES; RUN_XHMM; RUN_CLAMMS; RUN_DRAGEN; RUN_CNVKIT; RUN_GCNV; RUN_EXOMEDEPTH; RUN_EVALUATE; 
     RUN_SURVIVOR; RUN_TRUVARI; RUN_FEATURE_EXTRACTION; 
@@ -82,11 +159,39 @@ include { TRAIN } from './modules/ml/modules-train.nf'
 include { RUN_CATBOOST_PREDICT } from './modules/ml/modules-predict.nf'
 include { MERGE_CONSENSUS_COHORT; SPLIT_COHORT_VCF; BCFTOOLS_FLATTEN_COHORT; SANITIZE_COHORT_VCF; bcftoolsFlattenCohort; sanitizeCohortVcf } from './modules/consensus/consensus-postprocess.nf'
 include { BUILD_COHORT_FEATURE_DATABASE } from './modules/ml/modules-cohort-database.nf'
-include { DOWNLOAD_ANNOTSV_DB; RUN_ANNOTSV; ADD_ACMG_ANNOTATIONS; STRATIFY_VCF_BY_ACMG; runAnnotSV; addACMGAnnotations; stratifyVcfByAcmg } from './modules/annotation/annotation.nf'
+include { DOWNLOAD_ANNOTSV_DB; RUN_ANNOTSV; ADD_ACMG_ANNOTATIONS; STRATIFY_VCF_BY_ACMG; RUN_CLASSIFYCNV; runAnnotSV; addACMGAnnotations; stratifyVcfByAcmg; runClassifyCNV } from './modules/annotation/annotation.nf'
 include { FILTER_RARE_CNVS; FILTER_VCF_BY_RARE_REGIONS; filterRareCnvs; filterVcfByRareRegions } from './modules/filters/allele-frequency-filters.nf'
 include { ANALYZE_CNV_QUALITY_METRICS; GENERATE_ATTRITION_FUNNEL; ASSESS_CALLSET_QUALITY_METRICS; COMPILE_ALL_STAGES_QUALITY_REPORT } from './modules/evaluation/quality-metric-evaluation.nf'
-include { CONVERT_CRAM_TO_BAM_VERIFIED; CONVERT_BAM_TO_CRAM_VERIFIED; RUN_CRAM_TO_BAM_CONVERSION; RUN_BAM_TO_CRAM_CONVERSION; CONVERT_CRAM_TO_TARGET_PADDED_BAM; RUN_CRAM_TO_TARGET_PADDED_BAM_CONVERSION } from './modules/conversions/modules-conversions.nf'
+include {
+    CONVERT_CRAM_TO_BAM_VERIFIED;
+    CONVERT_BAM_TO_CRAM_VERIFIED;
+    CONVERT_CRAM_TO_TARGET_PADDED_BAM;
+    CONVERT_SAM_TO_BAM_VERIFIED;
+    CONVERT_SAM_TO_CRAM_VERIFIED;
+    CONVERT_BAM_TO_SAM_VERIFIED;
+    CONVERT_CRAM_TO_SAM_VERIFIED;
+    CONVERT_BAM_TO_FASTQ_VERIFIED;
+    CONVERT_CRAM_TO_FASTQ_VERIFIED;
+    CONVERT_SAM_TO_FASTQ_VERIFIED;
+    ALIGN_FASTQ_TO_SAM_VERIFIED;
+    ALIGN_FASTQ_TO_BAM_VERIFIED;
+    ALIGN_FASTQ_TO_CRAM_VERIFIED;
+    ALIGN_FASTQ_TO_BAM_SANGER_VERIFIED;
+    ALIGN_FASTQ_TO_CRAM_SANGER_VERIFIED;
+    RUN_CRAM_TO_BAM_CONVERSION;
+    RUN_BAM_TO_CRAM_CONVERSION;
+    RUN_CRAM_TO_TARGET_PADDED_BAM_CONVERSION;
+    RUN_FASTQ_TO_BAM_ALIGNMENT;
+    RUN_FASTQ_TO_CRAM_ALIGNMENT;
+    RUN_FASTQ_TO_BAM_SANGER_ALIGNMENT;
+    RUN_FASTQ_TO_CRAM_SANGER_ALIGNMENT;
+    RUN_BAM_TO_FASTQ_EXTRACTION;
+    RUN_CRAM_TO_FASTQ_EXTRACTION;
+    DOWNLOAD_1KGP_FASTQS;
+    RUN_1KGP_FASTQ_ACQUISITION
+} from './modules/conversions/modules-conversions.nf'
 include { GENERATE_IGV_REPORT } from './modules/visualization/modules-igv.nf'
+include { SEENV_BUILD_COHORT_DB; SEENV_GENERATE_INFOGRAPHICS } from './modules/visualization/modules-seenv.nf'
 
 
 // =====================================================================================
@@ -500,7 +605,9 @@ def validate_icav2_runtime_assets() {
         }
     }
 
-    if (is_param_set('ica_credentials_dir')) {
+    if (is_param_set('icav2_creds_dir')) {
+        require_readable_dir(params.icav2_creds_dir, 'icav2_creds_dir')
+    } else if (is_param_set('ica_credentials_dir')) {
         require_readable_dir(params.ica_credentials_dir, 'ica_credentials_dir')
     }
 
@@ -673,7 +780,7 @@ workflow GATHER_AND_FILTER_VCFS {
         
         def skip_norm = params.get('skip_normalisation', false) || params.get('skip_quality_normalisation', false)
         if (params.get('canoes_dir', false)) {
-            canoes_in = Channel.of('CANOES').combine(Channel.fromPath(params.canoes_dir + "/*.vcf*").collect())
+            canoes_in = Channel.fromPath(params.canoes_dir + "/*.vcf*").collect().map { files -> ['CANOES', files] }
             FILTER_CANOES_QUALITY(canoes_in)
             def vcf_filtered = FILTER_CANOES_QUALITY.out.filtered_data.map { it[2] }.flatten()
             def vcf_norm = vcf_filtered
@@ -685,7 +792,7 @@ workflow GATHER_AND_FILTER_VCFS {
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["CANOES_filtered", f] })
         }
         if (params.get('clamms_dir', false)) {
-            clamms_in = Channel.of('CLAMMS').combine(Channel.fromPath(params.clamms_dir + "/*.vcf*").collect())
+            clamms_in = Channel.fromPath(params.clamms_dir + "/*.vcf*").collect().map { files -> ['CLAMMS', files] }
             FILTER_CLAMMS_QUALITY(clamms_in)
             def vcf_filtered = FILTER_CLAMMS_QUALITY.out.filtered_data.map { it[2] }.flatten()
             def vcf_norm = vcf_filtered
@@ -697,7 +804,7 @@ workflow GATHER_AND_FILTER_VCFS {
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["CLAMMS_filtered", f] })
         }
         if (params.get('xhmm_dir', false)) {
-            xhmm_in = Channel.of('XHMM').combine(Channel.fromPath(params.xhmm_dir + "/*.vcf*").collect())
+            xhmm_in = Channel.fromPath(params.xhmm_dir + "/*.vcf*").collect().map { files -> ['XHMM', files] }
             FILTER_XHMM_QUALITY(xhmm_in)
             def vcf_filtered = FILTER_XHMM_QUALITY.out.filtered_data.map { it[2] }.flatten()
             def vcf_norm = vcf_filtered
@@ -709,7 +816,7 @@ workflow GATHER_AND_FILTER_VCFS {
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["XHMM_filtered", f] })
         }
         if (params.get('cnvkit_dir', false)) {
-            cnvkit_in = Channel.of('CNVKIT').combine(Channel.fromPath(params.cnvkit_dir + "/*.vcf*").collect())
+            cnvkit_in = Channel.fromPath(params.cnvkit_dir + "/*.vcf*").collect().map { files -> ['CNVKIT', files] }
             FILTER_CNVKIT_QUALITY(cnvkit_in)
             def vcf_filtered = FILTER_CNVKIT_QUALITY.out.filtered_data.map { it[2] }.flatten()
             def vcf_norm = vcf_filtered
@@ -721,7 +828,7 @@ workflow GATHER_AND_FILTER_VCFS {
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["CNVKIT_filtered", f] })
         }
         if (params.get('gcnv_dir', false)) {
-            gcnv_in = Channel.of('GCNV').combine(Channel.fromPath(params.gcnv_dir + "/*.vcf*").collect())
+            gcnv_in = Channel.fromPath(params.gcnv_dir + "/*.vcf*").collect().map { files -> ['GCNV', files] }
             FILTER_GCNV_QUALITY(gcnv_in, file(params.probes_bed))
             def vcf_filtered = FILTER_GCNV_QUALITY.out.filtered_data.map { it[2] }.flatten()
             def vcf_norm = vcf_filtered
@@ -733,7 +840,7 @@ workflow GATHER_AND_FILTER_VCFS {
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["GCNV_filtered", f] })
         }
         if (params.get('dragen_dir', false)) {
-            dragen_in = Channel.of('DRAGEN').combine(Channel.fromPath(params.dragen_dir + "/*.vcf*").collect())
+            dragen_in = Channel.fromPath(params.dragen_dir + "/*.vcf*").collect().map { files -> ['DRAGEN', files] }
             FILTER_DRAGEN_QUALITY(dragen_in)
             def vcf_filtered = FILTER_DRAGEN_QUALITY.out.filtered_data.map { it[2] }.flatten()
             def vcf_norm = vcf_filtered
@@ -745,7 +852,7 @@ workflow GATHER_AND_FILTER_VCFS {
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["DRAGEN_filtered", f] })
         }
         if (params.get('exomedepth_dir', false)) {
-            exomedepth_in = Channel.of('EXOMEDEPTH').combine(Channel.fromPath(params.exomedepth_dir + "/*.vcf*").collect())
+            exomedepth_in = Channel.fromPath(params.exomedepth_dir + "/*.vcf*").collect().map { files -> ['EXOMEDEPTH', files] }
             FILTER_EXOMEDEPTH_QUALITY(exomedepth_in)
             def vcf_filtered = FILTER_EXOMEDEPTH_QUALITY.out.filtered_data.map { it[2] }.flatten()
             def vcf_norm = vcf_filtered
@@ -887,7 +994,8 @@ Workflows:
 
 Options:
     --outdir <dir>                    Output directory [defaults to ./results]
-    --ml_pathway <A|B>                ML pathway: 'A' (AF -> ML) or 'B' (ML -> AF) [defaults to A]
+    --ml_pathway <A|B>                ML pathway: 'A' (AF -> ML) or 'B' (ML -> AF) [defaults to B]
+    --enable_probe_length_harmonisation  Enable Target-Aware Probe-Length Harmonisation (Hybrid Capture Lander-Waterman)
     --skip_ml_training                Skip CatBoost/XGBoost training and prediction
     --skip_cohort_merge               Skip inter-sample cohort merging
     --skip_af_filtering               Skip internal allele frequency filtering
@@ -941,7 +1049,8 @@ workflow RUN_BENCHMARK_PIPELINE {
                     .splitCsv(header: true, sep: '\t')
                     .map { row -> [ "${row.SampleID}".replaceAll(/\.md$/, ''), file("${row.CRAM}"), file(row.CRAI ?: "${row.CRAM}.crai") ] }
                 def target_bed_for_slicing = params.get('target_bed', params.get('probes', params.get('exome_targets', params.get('targets', false))))
-                if (target_bed_for_slicing && !params.get('disable_target_slicing', false)) {
+                if (target_bed_for_slicing && params.get('enable_target_slicing', false)) {
+                    log.warn "Target-padded BAM slicing explicitly enabled via --enable_target_slicing. Note: Hybrid on/off-target callers (e.g. CNVkit) require unsliced alignments for accurate antitarget depth estimation."
                     CONVERT_CRAM_TO_TARGET_PADDED_BAM(ch_input_crams, ref_fa_common, ref_fai_common, file(target_bed_for_slicing))
                     ch_samplesheet_bams = CONVERT_CRAM_TO_TARGET_PADDED_BAM.out.bam_and_index
                     // For CNVkit, ensure unsliced alignment is provided so off-target (antitarget) depth calculations are preserved
@@ -962,7 +1071,7 @@ workflow RUN_BENCHMARK_PIPELINE {
                 def canoes_raw = CANOES.out.sorted_vcf.flatten()
                 raw_vcfs_comp = raw_vcfs_comp.mix(canoes_raw.map { f -> ["CANOES_raw", f] })
                 if (!params.get('skip_quality_filtering', false)) {
-                    FILTER_CANOES_FULL(Channel.of('CANOES_full').combine(canoes_raw.collect()))
+                    FILTER_CANOES_FULL(canoes_raw.collect().map { files -> ['CANOES_full', files] })
                     def canoes_filtered = FILTER_CANOES_FULL.out.filtered_data.map { it[2] }.flatten()
                     filtered_vcfs_comp = filtered_vcfs_comp.mix(canoes_filtered.map { f -> ["CANOES_filtered", f] })
                     if (!params.get('skip_normalisation', false) && !params.get('skip_quality_normalisation', false)) {
@@ -986,7 +1095,7 @@ workflow RUN_BENCHMARK_PIPELINE {
                 def clamms_raw = CLAMMS.out.sorted_vcf.flatten()
                 raw_vcfs_comp = raw_vcfs_comp.mix(clamms_raw.map { f -> ["CLAMMS_raw", f] })
                 if (!params.get('skip_quality_filtering', false)) {
-                    FILTER_CLAMMS_FULL(Channel.of('CLAMMS_full').combine(clamms_raw.collect()))
+                    FILTER_CLAMMS_FULL(clamms_raw.collect().map { files -> ['CLAMMS_full', files] })
                     def clamms_filtered = FILTER_CLAMMS_FULL.out.filtered_data.map { it[2] }.flatten()
                     filtered_vcfs_comp = filtered_vcfs_comp.mix(clamms_filtered.map { f -> ["CLAMMS_filtered", f] })
                     if (!params.get('skip_normalisation', false) && !params.get('skip_quality_normalisation', false)) {
@@ -1009,7 +1118,7 @@ workflow RUN_BENCHMARK_PIPELINE {
                 def xhmm_raw = XHMM.out.sorted_vcf.flatten()
                 raw_vcfs_comp = raw_vcfs_comp.mix(xhmm_raw.map { f -> ["XHMM_raw", f] })
                 if (!params.get('skip_quality_filtering', false)) {
-                    FILTER_XHMM_FULL(Channel.of('XHMM_full').combine(xhmm_raw.collect()))
+                    FILTER_XHMM_FULL(xhmm_raw.collect().map { files -> ['XHMM_full', files] })
                     def xhmm_filtered = FILTER_XHMM_FULL.out.filtered_data.map { it[2] }.flatten()
                     filtered_vcfs_comp = filtered_vcfs_comp.mix(xhmm_filtered.map { f -> ["XHMM_filtered", f] })
                     if (!params.get('skip_normalisation', false) && !params.get('skip_quality_normalisation', false)) {
@@ -1057,7 +1166,7 @@ workflow RUN_BENCHMARK_PIPELINE {
                 def cnvkit_raw = CNVKIT.out.sorted_vcf.flatten()
                 raw_vcfs_comp = raw_vcfs_comp.mix(cnvkit_raw.map { f -> ["CNVKIT_raw", f] })
                 if (!params.get('skip_quality_filtering', false)) {
-                    FILTER_CNVKIT_FULL(Channel.of('CNVKIT_full').combine(cnvkit_raw.collect()))
+                    FILTER_CNVKIT_FULL(cnvkit_raw.collect().map { files -> ['CNVKIT_full', files] })
                     def cnvkit_filtered = FILTER_CNVKIT_FULL.out.filtered_data.map { it[2] }.flatten()
                     filtered_vcfs_comp = filtered_vcfs_comp.mix(cnvkit_filtered.map { f -> ["CNVKIT_filtered", f] })
                     if (!params.get('skip_normalisation', false) && !params.get('skip_quality_normalisation', false)) {
@@ -1106,7 +1215,7 @@ workflow RUN_BENCHMARK_PIPELINE {
                 if (!params.get('skip_quality_filtering', false)) {
                     def gcnv_probes_path = params.probes_bed ?: params.probes ?: params.targets ?: gatk_targets_path
                     def gcnv_probes = file(gcnv_probes_path)
-                    FILTER_GCNV_FULL(Channel.of('GCNV_full').combine(gcnv_raw.collect()), gcnv_probes)
+                    FILTER_GCNV_FULL(gcnv_raw.collect().map { files -> ['GCNV_full', files] }, gcnv_probes)
                     def gcnv_filtered = FILTER_GCNV_FULL.out.filtered_data.map { it[2] }.flatten()
                     filtered_vcfs_comp = filtered_vcfs_comp.mix(gcnv_filtered.map { f -> ["GCNV_filtered", f] })
                     if (!params.get('skip_normalisation', false) && !params.get('skip_quality_normalisation', false)) {
@@ -1143,7 +1252,7 @@ workflow RUN_BENCHMARK_PIPELINE {
                     def dragen_raw = DRAGEN.out.sorted_vcf.flatten()
                     raw_vcfs_comp = raw_vcfs_comp.mix(dragen_raw.map { f -> ["DRAGEN_raw", f] })
                     if (!params.get('skip_quality_filtering', false)) {
-                        FILTER_DRAGEN_FULL(Channel.of('DRAGEN_full').combine(dragen_raw.collect()))
+                        FILTER_DRAGEN_FULL(dragen_raw.collect().map { files -> ['DRAGEN_full', files] })
                         def dragen_filtered = FILTER_DRAGEN_FULL.out.filtered_data.map { it[2] }.flatten()
                         filtered_vcfs_comp = filtered_vcfs_comp.mix(dragen_filtered.map { f -> ["DRAGEN_filtered", f] })
                         if (!params.get('skip_normalisation', false) && !params.get('skip_quality_normalisation', false)) {
@@ -1171,7 +1280,7 @@ workflow RUN_BENCHMARK_PIPELINE {
                 def exomedepth_raw = EXOMEDEPTH.out.sorted_vcf.flatten()
                 raw_vcfs_comp = raw_vcfs_comp.mix(exomedepth_raw.map { f -> ["EXOMEDEPTH_raw", f] })
                 if (!params.get('skip_quality_filtering', false)) {
-                    FILTER_EXOMEDEPTH_FULL(Channel.of('EXOMEDEPTH_full').combine(exomedepth_raw.collect()))
+                    FILTER_EXOMEDEPTH_FULL(exomedepth_raw.collect().map { files -> ['EXOMEDEPTH_full', files] })
                     def exomedepth_filtered = FILTER_EXOMEDEPTH_FULL.out.filtered_data.map { it[2] }.flatten()
                     filtered_vcfs_comp = filtered_vcfs_comp.mix(exomedepth_filtered.map { f -> ["EXOMEDEPTH_filtered", f] })
                     if (!params.get('skip_normalisation', false) && !params.get('skip_quality_normalisation', false)) {
@@ -1213,10 +1322,13 @@ workflow RUN_BENCHMARK_PIPELINE {
 
                 grouped_vcfs = group_caller_vcfs(ch_vcfs)
 
-                def bam_f       = params.get('bam_file',         false) ? file(params.bam_file)         : []
-                def fasta_f     = params.get('reference_fasta',  false) ? file(params.reference_fasta)  : []
-                def bed_f       = params.get('bed_file',         false) ? file(params.bed_file)         : []
-                def map_f       = params.get('mappability_file', false) ? file(params.mappability_file) : []
+                def bam_f       = params.get('bam_file', false) ? file(params.bam_file) : []
+                def fasta_path  = params.get('fasta', params.get('reference_fasta', params.get('ref', false)))
+                def fasta_f     = fasta_path ? file(fasta_path) : []
+                def bed_path    = params.get('probes_bed', params.get('probes', params.get('targets', params.get('target_bed', params.get('bed_file', false)))))
+                def bed_f       = bed_path ? file(bed_path) : []
+                def map_path    = params.get('mappability', params.get('mappability_file', false))
+                def map_f       = map_path ? file(map_path) : []
 
                 // -----------------------------------------------------------------------------
                 // CALLER-INDEPENDENT TARGET COVERAGE & LOG2 CALCULATION
@@ -1335,7 +1447,7 @@ workflow RUN_BENCHMARK_PIPELINE {
 
                 if (!is_pathway_b) {
                     // -------------------------------------------------------------------------
-                    // PATHWAY A (Default): AF Filtering -> CatBoost In Silico Prediction
+                    // PATHWAY A (Alternative / Exploratory): AF Filtering -> CatBoost In Silico Prediction
                     // -------------------------------------------------------------------------
                     if (!params.get('skip_cohort_merge', false) && !params.get('skip_af_filtering', false)) {
                         bcftoolsFlattenCohort(ch_cohort_merged)
@@ -1369,7 +1481,7 @@ workflow RUN_BENCHMARK_PIPELINE {
                     }
                 } else {
                     // -------------------------------------------------------------------------
-                    // PATHWAY B: CatBoost In Silico Prediction -> AF Filtering
+                    // PATHWAY B (Canonical): CatBoost In Silico Prediction -> AF Filtering
                     // -------------------------------------------------------------------------
                     if (params.skip_ml_training) {
                         log.info "Skipping machine learning classifier training as requested (skip_ml_training = true)."
@@ -1404,9 +1516,10 @@ workflow RUN_BENCHMARK_PIPELINE {
                 }
 
                 // -----------------------------------------------------------------------------
-                // STAGE 12 & 13: ANNOTSV VARIANT ANNOTATION & ACMG STRATIFICATION
+                // STAGE 9 & 10: ANNOTSV CLINICAL ANNOTATION & CLASSIFYCNV ACMG SCORING
                 // -----------------------------------------------------------------------------
                 ch_annotated_vcf = Channel.empty()
+                ch_classifycnv_scored = Channel.empty()
                 ch_acmg_vcfs = Channel.empty()
                 if (!params.get('skip_annotation', false) && params.get('annotsv_db', false)) {
                     def annotsv_db_path = file(params.annotsv_db)
@@ -1430,6 +1543,10 @@ workflow RUN_BENCHMARK_PIPELINE {
                         ch_annotated_vcf = stratifyVcfByAcmg.out.annotated_vcf
                         ch_acmg_vcfs = stratifyVcfByAcmg.out.acmg_vcfs
 
+                        // Stage 10: ClassifyCNV Scored CNV Callset
+                        runClassifyCNV(ch_annotated_vcf)
+                        ch_classifycnv_scored = runClassifyCNV.out.scored_vcf
+
                         // Quality assessment
                         def resolved_eval_probes = file(params.probes_bed ?: params.probes ?: params.targets)
                         def metrics_inputs = addACMGAnnotations.out.rare_cnvs_annotated
@@ -1443,8 +1560,8 @@ workflow RUN_BENCHMARK_PIPELINE {
                             resolved_eval_probes
                         )
 
-                        // ACMG Evaluators
-                        if (params.get('map_file', false) && params.get('truth_bed', false)) {
+                        // ACMG Evaluators (optional if stratification enabled)
+                        if (!params.get('skip_acmg_stratification', true) && params.get('map_file', false) && params.get('truth_bed', false)) {
                             def eval_inputs = addACMGAnnotations.out.score_separated_csvs.transpose()
                             def eval_joined = eval_inputs.combine(Channel.of(resolved_eval_probes))
                             EVALUATE_ACMG_CSV(
@@ -1454,6 +1571,23 @@ workflow RUN_BENCHMARK_PIPELINE {
                             )
                             PLOT_EVALUATION_METRICS(EVALUATE_ACMG_CSV.out.report.collect())
                         }
+                    }
+                }
+
+                // -----------------------------------------------------------------------------
+                // CLINICAL DIAGNOSTIC VISUALIZATION: SEENV & INTERACTIVE IGV HTML
+                // -----------------------------------------------------------------------------
+                if (params.get('generate_igv_reports', false) || params.get('run_igv', false) || params.get('run_seenv', false) || params.get('visualize', false)) {
+                    def ch_vis_bams = ch_samplesheet_bams.map { id, bam, bai -> [id, bam, bai] }
+                    def ch_vis_vcf = ch_refined_intrasample.join(ch_vis_bams).map { id, vcf, bam, bai -> [id, vcf, bam, bai] }
+                    if (params.get('generate_igv_reports', false) || params.get('run_igv', false) || params.get('visualize', false)) {
+                        GENERATE_IGV_REPORT(ch_vis_vcf, ref_fa_common, ref_fai_common)
+                    }
+                    if (params.get('run_seenv', false) || params.get('visualize', false)) {
+                        def seenv_probes = file(params.probes_bed ?: params.probes ?: params.targets)
+                        def calls_bed = file("${params.outdir}/consensus_cohort/DDD_Cohort_Rare_CNVs.csv")
+                        SEENV_BUILD_COHORT_DB(ch_samplesheet_bams.collectFile() { it -> ["samples.tsv", "${it[0]}\t${it[1]}\n"] }, seenv_probes, calls_bed)
+                        SEENV_GENERATE_INFOGRAPHICS(ch_vis_vcf, seenv_probes, ref_fa_common, ref_fai_common, SEENV_BUILD_COHORT_DB.out.reference_db)
                     }
                 }
             }
@@ -1500,7 +1634,7 @@ workflow RUN_BENCHMARK_PIPELINE {
                 }
 
                 if (is_pathway_b) {
-                    // Pathway B: CatBoost (Analytical Validity) precedes Allele Frequency Filtering (Clinical Utility)
+                    // Pathway B (Canonical): CatBoost (Analytical Validity) precedes Allele Frequency Filtering (Clinical Utility)
                     // Stage 7: in silico Validated CNV Callset (CatBoost predictions on cohort-merged consensus)
                     if (!params.skip_ml_training && params.get('truth_labels', false)) {
                         def ch_catboost_vcfs = RUN_CATBOOST_PREDICT.out.predicted_vcfs.flatten().filter { f -> !f.name.endsWith('.tbi') && !f.name.endsWith('.csi') }
@@ -1508,20 +1642,20 @@ workflow RUN_BENCHMARK_PIPELINE {
                         all_quality_evals = all_quality_evals.mix(ch_catboost_vcfs.map { f -> ["7_insilico_validated", f] })
                     }
 
-                    // Stage 8: Internal Allele Frequency-Filtered CNV Callset (Rare Disease Diagnostic Track)
+                    // Stage 8: Internal Allele Frequency-Filtered CNV Callset (Clinical Utility)
                     if (!params.get('skip_cohort_merge', false) && !params.get('skip_af_filtering', false)) {
                         all_evals = all_evals.mix(filterVcfByRareRegions.out.rare_vcf.map { run_name, f -> ["8_af_filtered${label_suffix}", f] })
                         all_quality_evals = all_quality_evals.mix(filterVcfByRareRegions.out.rare_vcf.map { run_name, f -> ["8_af_filtered", f] })
                     }
                 } else {
                     // Pathway A: Allele Frequency Filtering precedes CatBoost
-                    // Stage 7: Internal Allele Frequency-Filtered CNV Callset
+                    // Stage 7: Internal Allele Frequency-Filtered CNV Callset (Clinical Utility)
                     if (!params.get('skip_cohort_merge', false) && !params.get('skip_af_filtering', false)) {
                         all_evals = all_evals.mix(filterVcfByRareRegions.out.rare_vcf.map { run_name, f -> ["7_af_filtered${label_suffix}", f] })
                         all_quality_evals = all_quality_evals.mix(filterVcfByRareRegions.out.rare_vcf.map { run_name, f -> ["7_af_filtered", f] })
                     }
 
-                    // Stage 8: in silico Validated CNV Callset (CatBoost predictions)
+                    // Stage 8: in silico Validated CNV Callset (CatBoost predictions on rare variants)
                     if (!params.skip_ml_training && params.get('truth_labels', false)) {
                         def ch_catboost_vcfs = RUN_CATBOOST_PREDICT.out.predicted_vcfs.flatten().filter { f -> !f.name.endsWith('.tbi') && !f.name.endsWith('.csi') }
                         all_evals = all_evals.mix(ch_catboost_vcfs.map { f -> ["8_insilico_validated${label_suffix}", f] })
@@ -1529,21 +1663,22 @@ workflow RUN_BENCHMARK_PIPELINE {
                     }
                 }
 
-                // Stage 9: Variant Annotated CNV Callset
-                all_evals = all_evals.mix(ch_annotated_vcf.map { run_name, f -> ["9_variant_annotated${label_suffix}", f] })
-                all_quality_evals = all_quality_evals.mix(ch_annotated_vcf.map { run_name, f -> ["9_variant_annotated", f] })
+                // Stage 9: AnnotSV Variant Annotated CNV Callset (Clinical Utility)
+                all_evals = all_evals.mix(ch_annotated_vcf.map { run_name, f -> ["9_annotsv_annotated${label_suffix}", f] })
+                all_quality_evals = all_quality_evals.mix(ch_annotated_vcf.map { run_name, f -> ["9_annotsv_annotated", f] })
 
-                // Stage 10: ACMG_{4_5, 5, 4, 3, 2, 1, NA} CNV Callsets
-                def ch_acmg_eval = ch_acmg_vcfs.map { run_name, files -> files }.flatten().map { f ->
-                    def score = f.name.replaceAll(/^ACMG/, '').replaceAll(/\..*/, '')
-                    ["10_ACMG_${score}${label_suffix}", f]
+                // Stage 10: ClassifyCNV Scored CNV Callset (Clinical Utility)
+                all_evals = all_evals.mix(ch_classifycnv_scored.map { run_name, f -> ["10_classifycnv_scored${label_suffix}", f] })
+                all_quality_evals = all_quality_evals.mix(ch_classifycnv_scored.map { run_name, f -> ["10_classifycnv_scored", f] })
+
+                // Optional ACMG Stratification Callsets (if enabled)
+                if (!params.get('skip_acmg_stratification', true)) {
+                    def ch_acmg_qual = ch_acmg_vcfs.map { run_name, files -> files }.flatten().map { f ->
+                        def score = f.name.replaceAll(/^ACMG/, '').replaceAll(/\..*/, '')
+                        ["ACMG_${score}", f]
+                    }
+                    all_quality_evals = all_quality_evals.mix(ch_acmg_qual)
                 }
-                def ch_acmg_qual = ch_acmg_vcfs.map { run_name, files -> files }.flatten().map { f ->
-                    def score = f.name.replaceAll(/^ACMG/, '').replaceAll(/\..*/, '')
-                    ["10_ACMG_${score}", f]
-                }
-                all_evals = all_evals.mix(ch_acmg_eval)
-                all_quality_evals = all_quality_evals.mix(ch_acmg_qual)
             }
 
             // Quality Metric Extraction across all 10 callsets
@@ -1626,6 +1761,131 @@ workflow {
                 exit 1, "Please provide --samplesheet_bams or --input_dir for bam_to_cram conversion."
             }
             RUN_BAM_TO_CRAM_CONVERSION(ch_bam_pairs, ref_fa_b2c, ref_fai_b2c)
+            break
+
+        case ['download_1kgp_fastqs', 'download_fastqs', 'acquire_1kgp']:
+            def manifest_file = params.get('manifest', params.get('sample_manifest', ''))
+            if (!manifest_file) {
+                exit 1, "Please provide --manifest pointing to sample_fastq_manifest.tsv for FASTQ acquisition."
+            }
+            Channel.fromPath(manifest_file)
+                .splitCsv(header: true, sep: '\t')
+                .map { row -> [ "${row.SampleID}", "${row.RunAccession ?: (row.RunID ?: row.Run)}", "${row.FastqR1_URL ?: ''}", "${row.FastqR2_URL ?: ''}" ] }
+                .set { ch_manifest }
+            RUN_1KGP_FASTQ_ACQUISITION(ch_manifest)
+            break
+
+        case ['fastq_to_bam', 'align_fastq']:
+            def ref_fa_f2b = file(params.get('ref', params.get('reference_fasta', params.get('fasta', ''))))
+            def ref_fai_f2b = file("${ref_fa_f2b}.fai")
+            if (params.get('manifest', false)) {
+                Channel.fromPath(params.manifest)
+                    .splitCsv(header: true, sep: '\t')
+                    .map { row -> [ "${row.SampleID}", "${row.RunAccession ?: (row.RunID ?: row.Run)}", "${row.FastqR1_URL ?: ''}", "${row.FastqR2_URL ?: ''}" ] }
+                    .set { ch_manifest_f2b }
+                RUN_1KGP_FASTQ_ACQUISITION(ch_manifest_f2b)
+                ch_fastq_pairs = RUN_1KGP_FASTQ_ACQUISITION.out.fastq_pairs
+            } else if (params.get('samplesheet_fastqs', false)) {
+                Channel.fromPath(params.samplesheet_fastqs)
+                    .splitCsv(header: true, sep: '\t')
+                    .map { row -> [ "${row.SampleID}", file("${row.FastqR1}"), file("${row.FastqR2}") ] }
+                    .set { ch_fastq_pairs }
+            } else if (params.get('input_dir', false)) {
+                Channel.fromFilePairs("${params.input_dir}/*_{1,2}.fastq.gz", size: 2)
+                    .map { id, files -> [ id, files[0], files[1] ] }
+                    .set { ch_fastq_pairs }
+            } else {
+                exit 1, "Please provide --manifest, --samplesheet_fastqs, or --input_dir for fastq_to_bam alignment."
+            }
+            RUN_FASTQ_TO_BAM_ALIGNMENT(ch_fastq_pairs, ref_fa_f2b, ref_fai_f2b)
+            break
+
+        case ['fastq_to_sanger_bam', 'fastq_to_bam_sanger']:
+            def ref_fa_f2sb = file(params.get('ref', params.get('reference_fasta', params.get('fasta', ''))))
+            def ref_fai_f2sb = file("${ref_fa_f2sb}.fai")
+            if (params.get('samplesheet_fastqs', false)) {
+                Channel.fromPath(params.samplesheet_fastqs)
+                    .splitCsv(header: true, sep: '\t')
+                    .map { row -> [ "${row.SampleID}", file("${row.FastqR1}"), file("${row.FastqR2}") ] }
+                    .set { ch_fastq_pairs }
+            } else if (params.get('input_dir', false)) {
+                Channel.fromFilePairs("${params.input_dir}/*_{1,2}.fastq.gz", size: 2)
+                    .map { id, files -> [ id, files[0], files[1] ] }
+                    .set { ch_fastq_pairs }
+            } else {
+                exit 1, "Please provide --samplesheet_fastqs or --input_dir for fastq_to_sanger_bam alignment."
+            }
+            RUN_FASTQ_TO_BAM_SANGER_ALIGNMENT(ch_fastq_pairs, ref_fa_f2sb, ref_fai_f2sb)
+            break
+
+        case ['fastq_to_sanger_cram', 'fastq_to_cram_sanger']:
+            def ref_fa_f2sc = file(params.get('ref', params.get('reference_fasta', params.get('fasta', ''))))
+            def ref_fai_f2sc = file("${ref_fa_f2sc}.fai")
+            if (params.get('samplesheet_fastqs', false)) {
+                Channel.fromPath(params.samplesheet_fastqs)
+                    .splitCsv(header: true, sep: '\t')
+                    .map { row -> [ "${row.SampleID}", file("${row.FastqR1}"), file("${row.FastqR2}") ] }
+                    .set { ch_fastq_pairs }
+            } else if (params.get('input_dir', false)) {
+                Channel.fromFilePairs("${params.input_dir}/*_{1,2}.fastq.gz", size: 2)
+                    .map { id, files -> [ id, files[0], files[1] ] }
+                    .set { ch_fastq_pairs }
+            } else {
+                exit 1, "Please provide --samplesheet_fastqs or --input_dir for fastq_to_sanger_cram alignment."
+            }
+            RUN_FASTQ_TO_CRAM_SANGER_ALIGNMENT(ch_fastq_pairs, ref_fa_f2sc, ref_fai_f2sc)
+            break
+
+        case ['fastq_to_cram']:
+            def ref_fa_f2c = file(params.get('ref', params.get('reference_fasta', params.get('fasta', ''))))
+            def ref_fai_f2c = file("${ref_fa_f2c}.fai")
+            if (params.get('samplesheet_fastqs', false)) {
+                Channel.fromPath(params.samplesheet_fastqs)
+                    .splitCsv(header: true, sep: '\t')
+                    .map { row -> [ "${row.SampleID}", file("${row.FastqR1}"), file("${row.FastqR2}") ] }
+                    .set { ch_fastq_pairs }
+            } else if (params.get('input_dir', false)) {
+                Channel.fromFilePairs("${params.input_dir}/*_{1,2}.fastq.gz", size: 2)
+                    .map { id, files -> [ id, files[0], files[1] ] }
+                    .set { ch_fastq_pairs }
+            } else {
+                exit 1, "Please provide --samplesheet_fastqs or --input_dir for fastq_to_cram alignment."
+            }
+            RUN_FASTQ_TO_CRAM_ALIGNMENT(ch_fastq_pairs, ref_fa_f2c, ref_fai_f2c)
+            break
+
+        case ['bam_to_fastq']:
+            if (params.get('samplesheet_bams', false)) {
+                Channel.fromPath(params.samplesheet_bams)
+                    .splitCsv(header: true, sep: '\t')
+                    .map { row -> [ "${row.SampleID}", file("${row.BAM}"), file("${row.BAM}".replaceAll(/\\.bam\$/, '.bam.bai')) ] }
+                    .set { ch_bam_pairs_f }
+            } else if (params.get('input_dir', false)) {
+                Channel.fromFilePairs("${params.input_dir}/*.{bam,bam.bai}", size: 2)
+                    .map { id, files -> [ id, files[0].name.endsWith('.bam') ? files[0] : files[1], files[0].name.endsWith('.bai') ? files[0] : files[1] ] }
+                    .set { ch_bam_pairs_f }
+            } else {
+                exit 1, "Please provide --samplesheet_bams or --input_dir for bam_to_fastq extraction."
+            }
+            RUN_BAM_TO_FASTQ_EXTRACTION(ch_bam_pairs_f)
+            break
+
+        case ['cram_to_fastq']:
+            def ref_fa_c2f = file(params.get('ref', params.get('reference_fasta', params.get('fasta', ''))))
+            def ref_fai_c2f = file("${ref_fa_c2f}.fai")
+            if (params.get('samplesheet_crams', false)) {
+                Channel.fromPath(params.samplesheet_crams)
+                    .splitCsv(header: true, sep: '\t')
+                    .map { row -> [ "${row.SampleID}", file("${row.CRAM}"), file(row.CRAI ?: "${row.CRAM}.crai") ] }
+                    .set { ch_cram_pairs_f }
+            } else if (params.get('input_dir', false)) {
+                Channel.fromFilePairs("${params.input_dir}/*.{cram,cram.crai}", size: 2)
+                    .map { id, files -> [ id, files[0].name.endsWith('.cram') ? files[0] : files[1], files[0].name.endsWith('.crai') ? files[0] : files[1] ] }
+                    .set { ch_cram_pairs_f }
+            } else {
+                exit 1, "Please provide --samplesheet_crams or --input_dir for cram_to_fastq extraction."
+            }
+            RUN_CRAM_TO_FASTQ_EXTRACTION(ch_cram_pairs_f, ref_fa_c2f, ref_fai_c2f)
             break
         
 

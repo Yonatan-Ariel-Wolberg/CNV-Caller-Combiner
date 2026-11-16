@@ -38,30 +38,39 @@ def parse_args():
 
 def parse_report(report_path):
     """
-    Parses a single performance report text file using regex to extract Sensitivity,
-    Precision, and Matthews Correlation Coefficient (MCC).
+    Parses a single performance report text file using regex to extract Sensitivity (Recall),
+    Precision, Matthews Correlation Coefficient (MCC), F_beta, FPR, and FNR strictly on decimal scale 0 to 1.
     
     Args:
         report_path (str): Absolute or relative path to the report text file.
         
     Returns:
-        dict: Extracted metrics keys paired with float values.
+        dict: Extracted metrics keys paired with float values on scale 0 to 1.
     """
     metrics = {}
     with open(report_path, 'r') as f:
         content = f.read()
         
         # Regular expressions to locate metric patterns in text report lines
-        sens_match = re.search(r'Sensitivity \(Recall\)\s*:\s*([0-9\.]+)', content)
-        prec_match = re.search(r'Precision \(PPV\)\s*:\s*([0-9\.]+)', content)
-        mcc_match = re.search(r'Matthews Corr Coeff\s*:\s*([\-\+0-9\.]+)', content)
+        sens_match = re.search(r'Sensitivity(?:\s*\(Recall\))?\s*:\s*([0-9\.]+)', content)
+        prec_match = re.search(r'Precision(?:\s*\(PPV\))?\s*:\s*([0-9\.]+)', content)
+        mcc_match = re.search(r'Matthews(?:\s*Corr\s*Coeff|\s*Correlation\s*Coefficient)?\s*:\s*([\-\+0-9\.]+)', content)
+        f2_match = re.search(r'F_beta(?:\s*\(beta=2\))?\s*:\s*([0-9\.]+)', content)
+        fpr_match = re.search(r'False\s*Positive\s*Rate\s*:\s*([0-9\.]+)', content)
+        fnr_match = re.search(r'False\s*Negative\s*Rate\s*:\s*([0-9\.]+)', content)
         
         if sens_match:
-            metrics['Sensitivity (%)'] = float(sens_match.group(1)) * 100
+            metrics['Sensitivity (Recall)'] = float(sens_match.group(1))
         if prec_match:
-            metrics['Precision (%)'] = float(prec_match.group(1)) * 100
+            metrics['Precision (PPV)'] = float(prec_match.group(1))
         if mcc_match:
             metrics['MCC'] = float(mcc_match.group(1))
+        if f2_match:
+            metrics['F2 Score'] = float(f2_match.group(1))
+        if fpr_match:
+            metrics['False Positive Rate'] = float(fpr_match.group(1))
+        if fnr_match:
+            metrics['False Negative Rate'] = float(fnr_match.group(1))
             
     return metrics
 
@@ -132,13 +141,13 @@ def main():
     })
     
     fig, axes = plt.subplots(1, 3, figsize=(18, 6), sharex=False)
-    metrics_list = ["Sensitivity (%)", "Precision (%)", "MCC"]
+    metrics_list = ["Sensitivity (Recall)", "Precision (PPV)", "MCC"]
     titles = [
-        "A. Sensitivity (Recall)", 
-        "B. Precision (PPV)", 
+        "A. Sensitivity (Recall - Scale 0 to 1)", 
+        "B. Precision (PPV - Scale 0 to 1)", 
         "C. Matthews Correlation Coefficient (MCC)"
     ]
-    ylabels = ["Sensitivity (%)", "Precision (%)", "Correlation Value"]
+    ylabels = ["Recall (Scale 0-1)", "Precision (Scale 0-1)", "MCC"]
     
     # Establish a color scheme matching default workflows or falling back dynamically
     workflows_present = df['Workflow'].unique()
@@ -175,13 +184,14 @@ def main():
         ax.set_title(titles[i], fontweight="bold", pad=15)
         ax.set_xlabel("ACMG Clinical Prioritization Class", fontweight="bold", labelpad=10)
         ax.set_ylabel(ylabels[i], fontweight="bold", labelpad=10)
+        if metric in ["Sensitivity (Recall)", "Precision (PPV)"]:
+            ax.set_ylim([0.0, 1.05])
         ax.legend(title="Workflow", frameon=True, shadow=False)
         ax.grid(True, linestyle="--", alpha=0.7)
         
-        # Label bars with exact values
+        # Label bars with exact values on scale 0 to 1
         for container in ax.containers:
-            fmt = "%.3f" if metric == "MCC" else "%.1f%%"
-            ax.bar_label(container, fmt=fmt, label_type='edge', padding=4, fontsize=10, weight="semibold")
+            ax.bar_label(container, fmt="%.4f", label_type='edge', padding=4, fontsize=9, weight="semibold")
             
     plt.tight_layout()
     os.makedirs(os.path.dirname(os.path.abspath(args.output_png)), exist_ok=True)

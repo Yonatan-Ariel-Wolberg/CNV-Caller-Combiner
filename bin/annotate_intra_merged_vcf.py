@@ -239,6 +239,8 @@ def main():
     new_header.formats.add("BEST_TOOL", 1, "String", "Name of the strongest caller by normalized quality score")
     new_header.formats.add("BEST_TOOL_RAW_SCORE", 1, "Float", "Raw pre-normalized quality score of the strongest caller")
     new_header.formats.add("BEST_TOOL_METRIC", 1, "String", "Metric name of the strongest caller's raw score")
+    new_header.formats.add("OMEGA", 1, "Float", "Sample Library Integrity Attenuation Factor")
+    new_header.formats.add("QC_TIER", 1, "Integer", "Sample Library Diagnostic Quality Tier")
 
     for c_name in SUPPORTED_CALLERS:
         new_header.formats.add(f"QS_{c_name}", 1, "Float", f"{c_name} normalized quality score (0-1000)")
@@ -296,6 +298,8 @@ def main():
         qual_norm_vals = {}
         oq_vals = {}
         oas_vals = {}
+        sample_omega = None
+        sample_qc_tier = None
 
         for c_name in dedup_callers:
             if c_name in open_tools:
@@ -313,6 +317,10 @@ def main():
                                     oq_vals[c_name] = float(s_sample["OQ"])
                                 if "OAS" in s_sample and s_sample["OAS"] is not None:
                                     oas_vals[c_name] = str(s_sample["OAS"])
+                                if "OMEGA" in s_sample and s_sample["OMEGA"] is not None:
+                                    sample_omega = float(s_sample["OMEGA"])
+                                if "QC_TIER" in s_sample and s_sample["QC_TIER"] is not None:
+                                    sample_qc_tier = int(s_sample["QC_TIER"])
                     except Exception:
                         pass
 
@@ -333,6 +341,14 @@ def main():
         new_rec = new_header.new_record()
         new_rec.chrom = chrom
         new_rec.pos = pos
+        # Explicitly set stop to prevent pysam from defaulting stop=pos (which collapses END to POS)
+        rec_end = int(info.get("END", end)) if "END" in info else end
+        if rec_end == pos and "SVLEN" in info:
+            svlen_val = info.get("SVLEN")
+            if isinstance(svlen_val, (list, tuple)):
+                svlen_val = svlen_val[0]
+            rec_end = pos + abs(int(svlen_val))
+        new_rec.stop = max(pos + 1, rec_end)
         new_rec.id = rec.id
         new_rec.ref = rec.ref
         new_rec.alts = rec.alts
@@ -363,6 +379,10 @@ def main():
             sample["BEST_TOOL_RAW_SCORE"] = round(float(best_tool_raw), 2)
         if best_tool_metric:
             sample["BEST_TOOL_METRIC"] = best_tool_metric
+        if sample_omega is not None:
+            sample["OMEGA"] = round(float(sample_omega), 3)
+        if sample_qc_tier is not None:
+            sample["QC_TIER"] = int(sample_qc_tier)
 
         for c_name in SUPPORTED_CALLERS:
             if c_name in qual_norm_vals:

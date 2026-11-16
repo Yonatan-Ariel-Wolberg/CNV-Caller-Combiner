@@ -1,4 +1,42 @@
+#!/usr/bin/env nextflow
 nextflow.enable.dsl = 2
+
+/**
+ * =================================================================================================
+ * MODULE: Target-Aware Exome Sequencing Quality Assessment & 5-Gate Cohort QC
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & QUALITY CONTROL PARADIGM:
+ * -------------------------------------------------------------------------------------------------
+ * Standard genome-wide quality metrics (such as total read count or whole-genome mean depth) fail to
+ * reflect the true biochemical quality of exome sequencing datasets because 20% to 40% of reads
+ * can represent non-specific off-target capture.
+ *
+ * This module implements Target-Aware Quality Control tailored specifically to hybrid-capture exome
+ * libraries, assessing 5 rigorous empirical quality dimensions:
+ *   1. Target Mean Read Depth (Depth >= 30x):
+ *      Quantifies read depth strictly within targeted capture intervals using samtools/mosdepth.
+ *   2. Target Breadth at 20x (Breadth_20x >= 75%):
+ *      Ensures that at least 75% of target capture intervals sustain sufficient read depth (>=20x)
+ *      to reliably detect single-copy deletions and single-copy duplications.
+ *   3. Library Duplicate Rate (Duplication <= 20%):
+ *      Identifies PCR exhaustion and optical duplicate inflation that distort discrete count models.
+ *   4. Mapping Efficiency (Mapped >= 95%):
+ *      Validates overall alignment fidelity and screens for external contamination or degraded DNA.
+ *   5. Inter-Sample Depth Correlation (Pearson r >= 0.85):
+ *      Evaluates pairwise depth correlation across autosomal capture intervals against cohort peers.
+ *      Identifies library preparation outliers, batch effects, and GC-wave undulations that poison
+ *      multi-sample reference baselines (XHMM SVD, CANOES dispersion, ExomeDepth beta-binomial selection).
+ *
+ * KEY METRIC EXTRACTORS:
+ * -------------------------------------------------------------------------------------------------
+ * - SAMTOOLS_QC_BAM / SAMTOOLS_QC_CRAM: Generates flagstat, idxstats, target coverage, and depth tables.
+ * - QUALIMAP: Comprehensive target-padded coverage histograms and insert size distributions.
+ * - INFER_SEX_AND_PLOIDY: Infers biological sex (XX vs XY) by comparing normalized chrX and chrY depths.
+ * - ESTIMATE_CONTAMINATION: Detects cross-sample maternal/fetal or foreign DNA contamination.
+ * - MULTIQC: Generates interactive cohort-wide QC HTML reports and JSON metric tables.
+ * =================================================================================================
+ */
 
 // Default parameters (configured in nextflow.config, fallbacks here)
 params.workflow       = params.get('workflow', 'qc')
@@ -81,6 +119,25 @@ process SAMTOOLS_QC_BAM {
             print "No on-target coverage recorded. Did you supply the correct target BED?"
         }
     }' > ${prefix}.coverage_summary
+
+    # 5b. Read-Length Uniformity Audit (Verifies upstream length-preserving FASTQ pre-processing)
+    grep '^RL' ${prefix}.stats | awk '
+    {
+        len = \$2; count = \$3;
+        sum += len * count;
+        sum_sq += (len * len) * count;
+        total_r += count;
+    }
+    END {
+        if (total_r > 0) {
+            mean = sum / total_r;
+            variance = (sum_sq / total_r) - (mean * mean);
+            sd = (variance > 0) ? sqrt(variance) : 0;
+            cv = (mean > 0) ? sd / mean : 0;
+            status = (cv <= 0.05) ? "PASS (Homogeneous, CV <= 0.05)" : "WARNING (Heterogeneous, CV > 0.05)";
+            printf "Read-Length Uniformity: Mean=%.2f bp, SD=%.2f bp, CV=%.4f [%s]\\n", mean, sd, cv, status;
+        }
+    }' >> ${prefix}.coverage_summary
 
     # 6. Per-Probe/Interval Depth Calculation (using samtools bedcov)
     if [ -f "${target_bed}" ]; then
@@ -166,6 +223,25 @@ process SAMTOOLS_QC_CRAM {
             print "No on-target coverage recorded. Did you supply the correct target BED?"
         }
     }' > ${prefix}.coverage_summary
+
+    # 5b. Read-Length Uniformity Audit (Verifies upstream length-preserving FASTQ pre-processing)
+    grep '^RL' ${prefix}.stats | awk '
+    {
+        len = \$2; count = \$3;
+        sum += len * count;
+        sum_sq += (len * len) * count;
+        total_r += count;
+    }
+    END {
+        if (total_r > 0) {
+            mean = sum / total_r;
+            variance = (sum_sq / total_r) - (mean * mean);
+            sd = (variance > 0) ? sqrt(variance) : 0;
+            cv = (mean > 0) ? sd / mean : 0;
+            status = (cv <= 0.05) ? "PASS (Homogeneous, CV <= 0.05)" : "WARNING (Heterogeneous, CV > 0.05)";
+            printf "Read-Length Uniformity: Mean=%.2f bp, SD=%.2f bp, CV=%.4f [%s]\\n", mean, sd, cv, status;
+        }
+    }' >> ${prefix}.coverage_summary
 
     if [ -f "${target_bed}" ]; then
         echo -e "Chr\\tStart\\tEnd\\tProbe_ID\\tTotal_Per_Base_Depth\\tAverage_Probe_Depth" > ${prefix}.per_probe_depth.txt

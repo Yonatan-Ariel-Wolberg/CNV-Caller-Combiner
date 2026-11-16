@@ -1,14 +1,47 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: CLAMMS (Coverage Lag-Aware Mixture Model for Structural Variations)
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & ALGORITHMIC FORMULATION:
+ * -------------------------------------------------------------------------------------------------
+ * CLAMMS (Packer et al., Bioinformatics 2016) is a mappability-aware mixture-model caller designed
+ * specifically for targeted exome sequencing. It explicitly addresses two pervasive sources of
+ * error in hybrid-capture CNV analysis:
+ *   1. Mappability and Alignment Artifacts: Repetitive elements, paralogs, and segmental duplications
+ *      cause reads to map ambiguously or drop out entirely. CLAMMS incorporates GEM mappability tracks
+ *      to dynamically down-weight or mask low-mappability intervals.
+ *   2. Library Preparation Heterogeneity (Picard QC Matching): Sample-level technical metrics
+ *      (e.g., insert size distribution, GC bias, AT dropout, duplication rate) heavily dictate coverage
+ *      profiles. Rather than using an unweighted cohort mean, CLAMMS extracts a 7-dimensional Picard QC
+ *      metric space per sample and constructs a k-d tree to identify the k nearest-neighbor reference
+ *      samples in O(k n log n) time, ensuring each test sample is normalized against its most biochemically
+ *      similar peers.
+ *
+ * PIPELINE WORKFLOW & IMPLEMENTATION STAGES:
+ * -------------------------------------------------------------------------------------------------
+ * 1. Window Annotation (GENERATE_WINDOWS):
+ *    Sorts capture targets and intersects with GEM mappability and special regions (PAR1/PAR2, centromeres).
+ * 2. Coverage Extraction (SAMTOOLS_DOC):
+ *    Calculates per-window read depth using `samtools bedcov -Q 30` (mapping quality >= 30).
+ * 3. Technical QC Extraction (PICARD_METRICS):
+ *    Computes CollectInsertSizeMetrics, CollectAlignmentSummaryMetrics, and CollectOxoGMetrics.
+ * 4. Normalization & Mixture-Model Calling (CLAMMS_CALL):
+ *    Normalizes window coverage against the k-d tree reference lattice and infers integer copy states
+ *    via a calibrated Poisson / Negative Binomial mixture model.
+ * 5. VCF Standardization (CLAMMS_BED_TO_VCF):
+ *    Transforms raw BED calls into VCF 4.2 format, populating QUAL with Q_SOME and INFO tags with
+ *    Q_EXACT (boundary quality) and nearest-neighbor reference metrics.
+ * =================================================================================================
+ */
+
 include { BGZIP_SORT_INDEX_VCF } from '../common/bgzip-sort-index.nf'
 
 // =====================================================================================
-// CLAMMS MODULE
-// =====================================================================================
-
-// =====================================================================================
-// GLOBAL FILE INSTANTIATION
+// GLOBAL FILE INSTANTIATION & PARAMETERS
 // =====================================================================================
 params.ref           = ''
 params.probes        = ''

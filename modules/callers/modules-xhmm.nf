@@ -1,14 +1,49 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: XHMM (eXome Hidden Markov Model)
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & MATHEMATICAL FORMULATION:
+ * -------------------------------------------------------------------------------------------------
+ * XHMM (Fromer et al., Am J Hum Genet 2012) is designed to call copy number variants from targeted
+ * exome sequencing depth matrices by removing batch effects and systematic technical noise via
+ * Principal Component Analysis (PCA) / Singular Value Decomposition (SVD).
+ *
+ * Let X be the N x M matrix of normalized read depths across N samples and M target capture intervals.
+ * SVD factorizes X into orthonormal singular vectors:
+ *
+ *      X = U * Sigma * V^T
+ *
+ * Systematic technical biases (such as GC-wave patterns, sequencing lane effects, hybridisation batch
+ * variation, and capture plate differences) dominate the principal components corresponding to the
+ * largest singular values in Sigma.
+ *
+ * XHMM normalizes the depth matrix through a multi-step denoising pipeline:
+ *   1. Center and scale target intervals and samples.
+ *   2. Filter extreme targets (mean depth < 10x or > 500x; standard deviation > 2x mean).
+ *   3. Filter outlier samples (mean depth < 10x or > 3 standard deviations from cohort mean).
+ *   4. Perform SVD and subtract the top K principal components (typically K = 2..5) capturing systematic noise.
+ *   5. Transform residual depths into z-scores: Z_{i,j} ~ Normal(0, 1).
+ *   6. Genotype integer copy states using a 3-state Viterbi HMM (DEL, DIPLOID, DUP) with calibrated
+ *      transition probabilities.
+ *
+ * COHORT GATING RATIONALE (WHY XHMM CANNOT TOLERATE UN-GATED BATCHES):
+ * -------------------------------------------------------------------------------------------------
+ * Because SVD decomposes the covariance matrix C = (1/M) * X * X^T into directions of maximal cohort-wide
+ * variance, degraded outlier samples (e.g. libraries with >30% duplication or pairwise correlation r < 0.85)
+ * hijack the top singular vectors. Subtracting these corrupted eigenvectors removes genuine biological
+ * CNVs from clean samples while failing to whiten technical noise, inflating raw false deletions to
+ * >160,000 calls across the cohort. Strict Cohort QC gating is therefore mathematically mandatory for XHMM.
+ * =================================================================================================
+ */
+
 include { BGZIP_SORT_INDEX_VCF } from '../common/bgzip-sort-index.nf'
 
 // =====================================================================================
-// XHMM MODULE
-// =====================================================================================
-
-// =====================================================================================
-// GLOBAL FILE INSTANTIATION
+// GLOBAL FILE INSTANTIATION & PARAMETERS
 // =====================================================================================
 params.ref        = ''
 params.probes     = ''

@@ -1,10 +1,51 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: CANOES (Copy Number Estimation from Sequence Read Count)
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & MATHEMATICAL FORMULATION:
+ * -------------------------------------------------------------------------------------------------
+ * CANOES (Backenroth et al., Nucleic Acids Res 2014) identifies germline copy number variants from
+ * targeted exome sequencing read counts by modeling count variability with a Negative Binomial
+ * Hidden Markov Model (HMM).
+ *
+ * Let Y_{i,j} represent the discrete read count for target capture interval i in sample j.
+ * High-throughput sequencing read counts exhibit substantial overdispersion (Var(Y) > E[Y]) driven
+ * by capture probe hybridisation efficiency, GC-content undulations, and target length variation:
+ *
+ *      Y_{i,j} ~ NegativeBinomial(mu_{i,j}, phi_i)
+ *      log(mu_{i,j}) = beta_0 + beta_1 * GC_i + beta_2 * Length_i + beta_3 * log(Depth_j)
+ *
+ * where:
+ *   - mu_{i,j} is the expected count parameterized by target GC content, target length, and sample sequencing depth.
+ *   - phi_i is the target-specific overdispersion parameter, capturing non-Poisson coverage variance.
+ *   - An HMM models transitions across hidden copy states: homozygous deletion (CN0), heterozygous deletion (CN1),
+ *     diploid normal (CN2), and duplication (CN3+).
+ *
+ * PIPELINE WORKFLOW & SHARDING STRATEGY:
+ * -------------------------------------------------------------------------------------------------
+ * 1. Target GC Annotation (CALC_GC_CANOES):
+ *    Uses GATK AnnotateIntervals to compute exact GC percentages per probe, sharded by chromosome (chr1..chr22).
+ * 2. BAM Batching (BATCH_BAMS):
+ *    Splits cohort BAM alignments into batches (params.canoes_batch_size = 100) to prevent OS open file
+ *    descriptor limits (ulimit -n) and memory exhaustion during parallel multicov operations.
+ * 3. Read Counting (GEN_READ_COUNTS_CANOES):
+ *    Performs bedtools multicov across capture intervals for each BAM batch per chromosome.
+ * 4. Covariate Matrix Assembly & Joint HMM Genotyping (CALL_CANOES_R):
+ *    Executes bin/run_canoes.R sharded by chromosome. Requires >= 30 correlated reference samples
+ *    to estimate negative-binomial dispersion parameters stably. Emits per-sample call CSVs.
+ * 5. VCF Standardization (CANOES_CSV_TO_VCF):
+ *    Converts CANOES CSV output into standardized VCF 4.2 records with Phred-scaled likelihoods (Q_SOME, Q_EXACT).
+ * =================================================================================================
+ */
+
 include { BGZIP_SORT_INDEX_VCF } from '../common/bgzip-sort-index.nf'
 
 // ================================================================================
-//  CANOES MODULE
+//  CANOES MODULE PARAMETERS & SETUP
 // ================================================================================
 
 // Define parameters for the workflow

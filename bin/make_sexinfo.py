@@ -1,15 +1,29 @@
 #!/usr/bin/env python3
 """
-make_sexinfo.py
+=================================================================================================
+MODULE: make_sexinfo.py
+REPOSITORY: CNV-Caller-Combiner
+PURPOSE: Automated Biological Sex Inference & Metadata Generator (CLAMMS & GATK-gCNV)
+=================================================================================================
 
-Automated sexinfo generator for CNV-Caller-Combiner.
-Generates a valid tab-delimited sample sex metadata table (sample_id, sex)
-required by CLAMMS and GATK ploidy callers.
+SCIENTIFIC RATIONALE & ALLOSOMAL PLOIDY PRIORS:
+-------------------------------------------------------------------------------------------------
+Accurate biological sex assignment (XX female vs XY male) is mandatory for targeted copy number calling:
+  1. CLAMMS builds sex-matched normal reference pools; matching a male test sample against female
+     controls causes false-positive homozygous/hemizygous deletion calls across the entire X chromosome.
+  2. GATK-gCNV applies contig ploidy priors: autosomes are assumed diploid (CN2), whereas chrX is
+     haploid (CN1) in males and diploid (CN2) in females, and chrY is absent (CN0) in females and
+     haploid (CN1) in males.
 
-Capabilities:
-1. Derives sample IDs directly from samplesheet.tsv or alignment folder.
-2. Inferred biological sex from chromosome X and Y read counts via 'samtools idxstats' when available.
-3. Provides a clean fallback default sex ('F' or 'M') if alignments cannot be scanned.
+INFERENCE METHODOLOGY:
+-------------------------------------------------------------------------------------------------
+This utility parses BAM/CRAM index statistics via `samtools idxstats` in O(1) time without reading alignments:
+    Ratio_Y_to_X = Count(chrY_mapped) / max(1, Count(chrX_mapped))
+    Sex = 'M' if Ratio_Y_to_X >= 0.10 else 'F'
+
+If alignment indices are unavailable, the script provides fallback default assignment while logging
+a clinical advisory flag to inspect allosomal callsets manually.
+=================================================================================================
 """
 
 from __future__ import annotations

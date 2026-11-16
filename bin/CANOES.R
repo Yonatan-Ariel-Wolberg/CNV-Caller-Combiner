@@ -191,6 +191,15 @@ CallCNVs <- function(sample.name, counts, p=1e-08, Tnum=6, D=70000, numrefs=30, 
   # calculate covariance of read count across samples
   cov <- cor(counts[, sample.names], counts[, sample.names])
   reference.samples <- setdiff(sample.names, sample.name)
+  ref.file <- Sys.getenv("CANOES_REFERENCE_SAMPLES", unset="")
+  if (nchar(ref.file) > 0 && file.exists(ref.file)) {
+    cert.samples <- trimws(readLines(ref.file))
+    cert.samples <- cert.samples[cert.samples != ""]
+    allowed.refs <- intersect(reference.samples, cert.samples)
+    if (length(allowed.refs) >= 5) {
+      reference.samples <- allowed.refs
+    }
+  }
   covariances <- cov[sample.name, reference.samples]
   reference.samples <- names(sort(covariances, 
           decreasing=T)[1:min(numrefs, length(covariances))])

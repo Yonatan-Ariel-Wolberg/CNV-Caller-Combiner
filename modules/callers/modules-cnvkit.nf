@@ -1,6 +1,49 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: CNVkit (Copy Number Variation Toolkit for Targeted and Exome Sequencing)
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & DUAL ON/OFF-TARGET FORMULATION:
+ * -------------------------------------------------------------------------------------------------
+ * CNVkit (Talevich et al., PLOS Comput Biol 2016) utilizes both targeted exonic regions ("on-target")
+ * and non-specifically captured off-target intronic and intergenic reads ("antitargets", ~100 kb bins)
+ * to infer copy number variation across the entire genome.
+ *
+ * Exome capture kits physically hybridize to targeted coding exons, but a substantial fraction of
+ * sequenced reads (often 20% to 40%) represent off-target reads that map uniformly across introns and
+ * intergenic desert regions. While individual off-target positions have very low read depth (0.1x to 2x),
+ * aggregating these reads into large genomic bins (~100 kb) yields highly stable, low-variance coverage
+ * estimates that act as an invaluable scaffold for broad copy number profiling.
+ *
+ * PIPELINE WORKFLOW & IMPLEMENTATION STAGES:
+ * -------------------------------------------------------------------------------------------------
+ * 1. Accessible Genome Masking (GENERATE_ACCESS):
+ *    Generates an access.bed file masking non-sequenced heterochromatin, telomeres, and centromeric gaps.
+ * 2. Automated Bin Sizing (AUTOBIN):
+ *    Calculates optimal on-target and off-target bin sizes based on average library read depth and target density.
+ * 3. Dual Coverage Extraction (COVERAGE):
+ *    Extracts on-target (*.targetcoverage.cnn) and antitarget (*.antitargetcoverage.cnn) read counts.
+ * 4. Reference Baseline Construction (REFERENCE / REFERENCE_FLAT):
+ *    Combines coverage files from QC-passed control samples to generate a pooled reference (.cnn).
+ *    Normalizes coverage for GC content, sequence repeats, and target bin size via LOESS regression.
+ * 5. Single-Sample Normalization & Segmentation (FIX & SEGMENT):
+ *    Subtracts the pooled reference baseline from the query sample to produce log2 copy ratios (.cnr).
+ *    Executes Circular Binary Segmentation (CBS via DNAcopy) or HaarSeg to identify discrete copy segments (.cns).
+ * 6. VCF Call Generation (CALL):
+ *    Converts segmented log2 ratios into integer copy states and standard VCF records.
+ *
+ * CRITICAL ARCHITECTURAL REQUIREMENT: WHY CNVKIT REQUIRES UN-SLICED BAMS:
+ * -------------------------------------------------------------------------------------------------
+ * If BAM files are sliced strictly to exonic targets (e.g., target-padded BAM slicing with +/-250 bp flanks),
+ * all off-target intronic reads are physically removed. Consequently, CNVkit's antitarget bins receive 0 reads,
+ * completely collapsing off-target baseline modeling and severely degrading segmentation accuracy.
+ * Therefore, CNVkit is explicitly provided with UN-SLICED BAM alignments.
+ * =================================================================================================
+ */
+
 include { BGZIP_SORT_INDEX_VCF } from '../common/bgzip-sort-index.nf'
 
 // Define output directory

@@ -1,22 +1,39 @@
 #!/usr/bin/env python3
 """
-assess_callset_quality_metrics.py
+=================================================================================================
+MODULE: assess_callset_quality_metrics.py
+REPOSITORY: CNV-Caller-Combiner
+PURPOSE: Multi-Stage Callset Quality Audit & Bioinformatic Forensic Assessment
+=================================================================================================
 
-Extracts and assesses call-level and cohort-level quality metrics across any CNV
-callset VCF (single-sample, multi-sample, or cohort-level). Computes:
-  1. Variant counts & SVTYPE breakdown (DEL, DUP, other, DEL/DUP ratio)
-  2. Size distributions (Min, Q25, Median, Mean, Q75, Max, IQR, total Mb footprint)
-  3. Target probe support (Median probes/call, single-probe %, multi-probe % via probes BED)
-  4. Quality score distributions (Min, Median, Mean, Max QUAL)
-  5. Sample-level distribution (Mean, Median, StdDev calls/sample, outlier samples >200 calls)
+SCIENTIFIC RATIONALE & QUALITY AUDITING:
+-------------------------------------------------------------------------------------------------
+Monitoring copy number variant discovery across progressive bioinformatic stages requires quantifying
+callset integrity, size distribution shifts, biophysical plausibility, and sample burden anomalies:
+  1. DEL/DUP Ratio Equilibrium:
+     In human germline exomes, natural selection and biophysical mechanisms maintain a deletion-to-duplication
+     ratio between 1.0 and 1.5. A severe imbalance (e.g. DEL/DUP > 5.0) signals pervasive hybridization dropout
+     or threshold over-stringency.
+  2. Single-Probe Fraction & Size Compression:
+     Evaluating the proportion of single-probe events tracks false-positive noise reduction: while true
+     focal single-exon CNVs exist, excessive single-probe inflation (>80%) indicates probe hybridization instability.
+  3. Sample Call Burden & Outlier Isolation:
+     Most healthy exomes contain 5 to 25 rare germline CNVs. Samples with >200 calls represent technical
+     degradation outliers whose elevated noise requires flagging.
 
-Usage:
-  python3 assess_callset_quality_metrics.py \
-      --vcf-files file1.vcf.gz file2.vcf.gz ... \
-      --stage-name "Intra-Sample Inter-Tool Merged" \
-      --probes-bed probes.bed \
-      --output-summary stage_quality_summary.txt \
-      --output-csv stage_quality_metrics.csv
+CROSS-STAGE TELEMETRY:
+-------------------------------------------------------------------------------------------------
+Evaluates callsets across all 10 pipeline stages:
+  - Stage 1: Raw caller emissions
+  - Stage 2: Quality-filtered VCFs
+  - Stage 3: Phred-normalised records
+  - Stage 4: Intra-sample merged consensus (Truvari/SURVIVOR)
+  - Stage 5: Breakpoint-refined (SvABA/DRAGEN breakends)
+  - Stage 6: Cohort-merged & Rarity-filtered (AF_internal <= 1%)
+  - Stage 7: CatBoost machine learning prioritized (P >= 0.50)
+  - Stage 8: AnnotSV functionally annotated
+  - Stage 9: ACMG/ClinGen Class 1-5 clinically stratified
+=================================================================================================
 """
 
 import argparse

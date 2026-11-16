@@ -1,12 +1,51 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: GATK GermlineCNVCaller (gCNV)
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & HIERARCHICAL BAYESIAN FORMULATION:
+ * -------------------------------------------------------------------------------------------------
+ * GATK-gCNV (Babadi et al., Cell Genom 2023) is a principled hierarchical Bayesian model that simultaneous
+ * infers integer copy states, sample-specific sequencing biases, and target interval capture efficiencies
+ * using Markov Chain Monte Carlo (MCMC) and Automatic Differentiation Variational Inference (ADVI).
+ *
+ * Rather than subtracting static GC-regression curves or heuristic principal components, GATK-gCNV models
+ * read counts as Poisson or Negative Binomial distributions parameterized by latent continuous variables:
+ *   - Target capture efficiency (interval bias posteriors).
+ *   - Latent sample-specific read-depth variance.
+ *   - Explicit discrete integer copy states (CN0, CN1, CN2, CN3, etc.) constrained by contig ploidy priors.
+ *
+ * TWO-STAGE INFERENCE ARCHITECTURE:
+ * -------------------------------------------------------------------------------------------------
+ * Stage 1: Contig Ploidy Estimation (DetermineGermlineContigPloidy):
+ *          Infers organism-level contig ploidy (particularly allosomes chrX and chrY) across samples
+ *          using genome-wide coverage summaries and user-specified Dirichlet ploidy priors.
+ * Stage 2: Interval-Level CNV Calling (GermlineCNVCaller):
+ *          - COHORT Mode: Jointly optimizes model parameters (ADVI sampling) across a cohort of QC-passed
+ *            control samples to establish a trained shard model.
+ *          - CASE Mode: Projects an individual test sample one-way against the frozen shard model, ensuring
+ *            independent evaluation without altering the established baseline.
+ *
+ * INTERVAL SHARDING STRATEGY (WHY SCATTER_COUNT IS CRITICAL):
+ * -------------------------------------------------------------------------------------------------
+ * Fitting hierarchical Bayesian models across 180,000+ exonic targets simultaneously requires massive
+ * RAM and causes Java heap exhaustion (OutOfMemoryError). To enable scalable execution, GATK-gCNV shards
+ * target intervals into manageable subsets (params.scatter_count = 5000 intervals per shard). Each shard
+ * executes independently across SLURM cluster nodes, and their outputs are subsequently stitched together
+ * during PostprocessGermlineCNVCalls.
+ * =================================================================================================
+ */
+
 include { BGZIP_SORT_INDEX_TUPLE_VCF as BGZIP_SORT_INDEX_VCF } from '../common/bgzip-sort-index.nf'
 outdir = file(params.outdir, type: 'dir')
 
 // Process to generate ploidy priors
 process GENERATE_PLOIDY_PRIORS {
     tag "Ploidy_Priors"
+    label 'gatk'
     publishDir "${outdir}/out_GCNV/priors", mode: 'copy', overwrite: true
 
     input: 

@@ -1,19 +1,53 @@
 #!/usr/bin/env python3
+"""
+=================================================================================================
+SCRIPT: generate_qc_mosdepth_bed.py
+REPOSITORY: CNV-Caller-Combiner
+PURPOSE: Empirical Consensus Target BED Generation (20x Depth-Quantised / 90% Cohort Recurrence)
+=================================================================================================
+
+SCIENTIFIC RATIONALE & PROBE PRUNING:
+-------------------------------------------------------------------------------------------------
+Vendor-supplied whole-exome capture BED files represent theoretical hybridization targets rather
+than empirically well-sequenced exons. Capture probes overlapping extreme GC-content exons (<30% or
+>70% GC), tandem repeats, or segmental duplications consistently fail to capture sufficient fragments,
+leading to recurrent near-zero coverage dropouts that trigger widespread false-positive deletion calls.
+
+This script constructs an empirical consensus target BED exclusively from certified QC-passed libraries:
+    T_i in BED_consensus  <==>  Count(Depth(T_i, S_j) >= 20x) >= 0.90 * N_QC-Pass
+
+KEY ARCHITECTURAL & MERGING PRINCIPLES:
+-------------------------------------------------------------------------------------------------
+1. QC-Passed Library Gating:
+   Reads failed_samples.txt to strictly exclude the 27 degraded/noisy libraries, preventing poor
+   libraries from artificially deflating capture recurrence across legitimate targets.
+2. The 1,500-bp Merge Dilemma & The Two-Tier Solution:
+   - Proximity clustering (d = 1,500 bp) bridges adjacent distinct exons across zero-depth introns,
+     diluting average depth by 60-80% and masking single-exon deletions.
+   - For read-depth counting callers, intra-exonic bait-tiling merge (d <= 50 bp or d=0) collapses
+     overlapping probes within the same exon while strictly preserving zero-coverage intronic boundaries.
+   - Proximity clustering (d = 1,000 bp) is reserved strictly for SvABA alignment slicing to prevent
+     random-access seek thrashing across parallel cluster filesystems.
+=================================================================================================
+"""
 import os
 import glob
 import subprocess
 
 def main():
+    # 1. Parse list of samples that failed Cohort QC gates
     failed_file = "/home/ywolberg/CNV-Caller-Combiner/qc_results_ddd_uk/summary_report/failed_samples.txt"
     with open(failed_file) as f:
         failed_samples = set(line.strip().replace('.md', '') for line in f if line.strip())
 
     print(f"Loaded {len(failed_samples)} failed samples.")
 
+    # 2. Collect per-sample usable 20x bed files from mosdepth
     consensus_dir = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/100x-mosdepth/consensus"
     all_bed_files = glob.glob(os.path.join(consensus_dir, "*/*.usable_20x.bed"))
     print(f"Found {len(all_bed_files)} total usable_20x.bed files.")
 
+    # 3. Filter strictly to certified QC-passed libraries (N=63)
     qc_passed_beds = []
     for bed_path in all_bed_files:
         filename = os.path.basename(bed_path)
@@ -29,7 +63,7 @@ def main():
     temp_intersection = os.path.join(output_dir, "qc_passed_intersection.bed")
     final_bed = os.path.join(output_dir, "mosdepth_sanger_qc_passed.bed")
 
-    # Run bedtools multiinter via Apptainer
+    # 4. Multi-sample interval intersection via bedtools multiinter
     print("Running bedtools multiinter inside Apptainer...")
     container = "/home/ywolberg/.apptainer/cache/quay.io-biocontainers-bedtools-2.31.1--h13024bc_3.img"
     cmd = [

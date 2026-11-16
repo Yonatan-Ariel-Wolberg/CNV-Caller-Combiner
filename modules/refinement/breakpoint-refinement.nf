@@ -2,11 +2,19 @@
 nextflow.enable.dsl=2
 
 /**
- * REFINE_CONSENSUS_BREAKPOINTS
+ * =============================================================================
+ * MODULE: REFINE_CONSENSUS_BREAKPOINTS
+ * SINGLE RESPONSIBILITY PRINCIPLE (SRP):
+ * This module has exactly one responsibility: upgrading exon-bounded read-depth
+ * CNV consensus calls to nucleotide-resolution breakends by spatially intersecting
+ * them with orthogonal split-read assembly breakends (SvABA / DRAGEN-SV).
  *
- * Post-consensus breakpoint resolution refinement process.
- * Matches intra-sample depth consensus VCF with sample-matched SV VCF
- * (from DRAGEN-SV or SvABA).
+ * KEY GUARANTEES:
+ * 1. Zero Attrition: 100% of consensus calls are retained (unmatched calls keep
+ *    their exon-bounded coordinates and are flagged IMPRECISE).
+ * 2. Focal Slack Control: Prevents small focal deletions (<10 kb) from matching
+ *    distant intronic structural variants.
+ * =============================================================================
  */
 process REFINE_CONSENSUS_BREAKPOINTS {
     tag "$sample_id"
@@ -14,10 +22,12 @@ process REFINE_CONSENSUS_BREAKPOINTS {
     publishDir "${params.outdir}/consensus_refined", mode: 'copy', overwrite: true
 
     input:
+    // Tuple channel containing sample identifier, depth consensus VCF+index, and SV assembly VCF+index
     tuple val(sample_id), path(consensus_vcf), path(consensus_tbi), path(sv_vcf), path(sv_tbi)
 
     output:
-    tuple val(sample_id), path("${sample_id}.refined.vcf.gz"), path("${sample_id}.refined.vcf.gz.tbi"), emit: refined_vcf
+    // Emits the refined VCF (with updated PRECISE coordinates) and human-readable audit summary
+    tuple val(sample_id), path("${sample_id}.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"), path("${sample_id}.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz.tbi"), emit: refined_vcf
     path("${sample_id}_refinement_summary.txt"), emit: summary
 
     script:
@@ -25,7 +35,7 @@ process REFINE_CONSENSUS_BREAKPOINTS {
     python3 ${projectDir}/bin/refine_breakpoints.py \\
         --consensus-vcf ${consensus_vcf} \\
         --sv-vcf ${sv_vcf} \\
-        --output-vcf ${sample_id}.refined.vcf.gz \\
+        --output-vcf ${sample_id}.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz \\
         --summary ${sample_id}_refinement_summary.txt \\
         --max-flank ${params.get('refinement_max_flank', 50000)} \\
         --max-delta ${params.get('refinement_max_delta', 25000)} \\
@@ -36,12 +46,14 @@ process REFINE_CONSENSUS_BREAKPOINTS {
     """
 }
 
+// Subworkflow entry point: pairs sample channels and routes to refinement engine
 workflow RUN_BREAKPOINT_REFINEMENT {
     take:
-    consensus_vcf_ch // [sample_id, vcf, tbi]
-    sv_vcf_ch        // [sample_id, sv_vcf, sv_tbi]
+    consensus_vcf_ch // Asynchronous input channel: [sample_id, vcf, tbi]
+    sv_vcf_ch        // Asynchronous input channel: [sample_id, sv_vcf, sv_tbi]
 
     main:
+    // Perform inner join on sample_id to pair depth consensus with corresponding SV breakends
     paired_ch = consensus_vcf_ch.join(sv_vcf_ch)
     REFINE_CONSENSUS_BREAKPOINTS(paired_ch)
 

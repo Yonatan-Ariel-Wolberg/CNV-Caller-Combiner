@@ -1,6 +1,31 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * SUBWORKFLOW ORCHESTRATION HUB: workflows.nf
+ * =================================================================================================
+ *
+ * PURPOSE & ARCHITECTURAL PATTERN:
+ * -------------------------------------------------------------------------------------------------
+ * This file serves as the modular wiring hub for the CNV-Caller-Combiner pipeline. It encapsulates
+ * caller execution, benchmark evaluation, quality assessment, and machine learning training into
+ * independent, reusable Nextflow DSL2 subworkflows (RUN_CANOES, RUN_XHMM, RUN_CLAMMS, RUN_DRAGEN,
+ * RUN_CNVKIT, RUN_GCNV, RUN_EXOMEDEPTH, RUN_QC, RUN_SURVIVOR, RUN_TRUVARI, RUN_TRAIN, etc.).
+ *
+ * KEY RESPONSIBILITIES:
+ * -------------------------------------------------------------------------------------------------
+ * 1. Data Channel Adaption: Maps upstream sample alignments into the specific input tuple shapes
+ *    expected by each caller module (e.g., grouped BAM lists for CANOES/ExomeDepth, sharded tuples
+ *    for GATK-gCNV, or paired CRAM/CRAI channels for DRAGEN).
+ * 2. Automated Diagnostic Evaluation: Conditionally attaches the EVALUATE process whenever truthset
+ *    BED files (params.truth_bed) and target interval definitions (params.probes_bed) are specified,
+ *    enabling immediate probe-level performance profiling (TP, FP, FN, Precision, Recall, F1).
+ * 3. Feature Extraction Integration: Pipes caller-merged consensus callsets directly into
+ *    RUN_SURVIVOR_WITH_FEATURES and RUN_TRUVARI_WITH_FEATURES to extract the 27 biophysical features.
+ * =================================================================================================
+ */
+
 // Import all process modules
 include { CANOES } from '../callers/modules-canoes.nf'
 include { XHMM } from '../callers/modules-xhmm.nf'

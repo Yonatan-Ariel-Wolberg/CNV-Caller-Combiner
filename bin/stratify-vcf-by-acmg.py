@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
-stratify-vcf-by-acmg.py
-
-Stratifies an AnnotSV-annotated cohort VCF into individual ACMG pathogenicity-class
-VCFs (ACMG1, ACMG2, ACMG3, ACMG4, ACMG5, ACMGNA, and high-priority ACMG4_5),
-outputting bgzipped and tabix-indexed VCF files with the harmonized naming scheme:
-  ACMG{score}.frequency-filtered.cohort.intra-sample.normalised.quality-filtered.cnv.vcf.gz
+=================================================================================================
+MODULE: stratify-vcf-by-acmg.py
+REPOSITORY: CNV-Caller-Combiner
+PURPOSE: Annotate Cohort VCF with AnnotSV ACMG Classification and Quantitative Scores
+=================================================================================================
 """
 
 import argparse
@@ -22,15 +21,21 @@ ACMG_CLASSES = ["1", "2", "3", "4", "5", "NA", "4_5"]
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Stratify a cohort CNV VCF into ACMG pathogenicity-class VCFs."
+        description="Annotate cohort CNV VCF with AnnotSV ACMG classification and optionally stratify into class VCFs."
     )
     parser.add_argument("--input-vcf", required=True, help="Path to input frequency-filtered cohort VCF (.vcf or .vcf.gz)")
     parser.add_argument("--annotsv-tsv", required=True, help="Path to AnnotSV output TSV file")
     parser.add_argument(
+        "--output-vcf",
+        default="cohort.annotsv-annotated.internal-af-filtered.catboost-validated.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz",
+        help="Path for final AnnotSV annotated cohort VCF output (.vcf.gz)",
+    )
+    parser.add_argument(
         "--output-pattern",
         default="ACMG{score}.frequency-filtered.cohort.intra-sample.normalised.quality-filtered.cnv.vcf.gz",
-        help="Output filename pattern with {score} placeholder",
+        help="Output filename pattern with {score} placeholder for stratified VCFs",
     )
+    parser.add_argument("--skip-stratification", action="store_true", help="Skip writing per-ACMG-class stratified VCFs")
     parser.add_argument("--outdir", default=".", help="Output directory (default: current directory)")
     return parser.parse_args()
 
@@ -59,7 +64,7 @@ def get_acmg_group(val):
 
 def load_annotsv_mapping(annotsv_path):
     """
-    Returns a dict mapping (std_chrom, pos, end) -> acmg_class (str).
+    Returns a dict mapping (std_chrom, pos, end) -> dict of annotations.
     """
     if not os.path.exists(annotsv_path) or os.path.getsize(annotsv_path) == 0:
         logging.warning(f"AnnotSV file {annotsv_path} is empty or missing.")
@@ -91,7 +96,17 @@ def load_annotsv_mapping(annotsv_path):
         except (ValueError, TypeError):
             continue
         acmg = get_acmg_group(row.get("ACMG_class", "NA"))
-        mapping[(chrom, pos, end)] = acmg
+        score = row.get("AnnotSV_ranking_score", "0.0")
+        try:
+            score_f = float(score)
+        except (ValueError, TypeError):
+            score_f = 0.0
+        genes = str(row.get("Gene_name", "")).replace(" ", "")
+        mapping[(chrom, pos, end)] = {
+            "acmg": acmg,
+            "score": score_f,
+            "genes": genes if genes else "."
+        }
 
     logging.info(f"Loaded {len(mapping)} SV ACMG mappings from AnnotSV.")
     return mapping
@@ -103,6 +118,11 @@ def get_record_end(record):
         if isinstance(val, (tuple, list)):
             return int(val[0])
         return int(val)
+    if "SVLEN" in record.info:
+        val = record.info["SVLEN"]
+        svlen = abs(int(val[0] if isinstance(val, (tuple, list)) else val))
+        if svlen > 0:
+            return record.pos + svlen
     return record.stop
 
 
@@ -121,8 +141,11 @@ def main():
     header = in_vcf.header
     if "ACMG_CLASS" not in header.info:
         header.info.add("ACMG_CLASS", "1", "String", "AnnotSV ACMG Pathogenicity Class")
+    if "ANNOTSV_SCORE" not in header.info:
+        header.info.add("ANNOTSV_SCORE", "1", "Float", "AnnotSV Pathogenicity Ranking Score")
+    if "ANNOTSV_GENES" not in header.info:
+        header.info.add("ANNOTSV_GENES", "1", "String", "AnnotSV Gene Names")
 
-    # Initialize record collectors for each score class
     records_by_class = {c: [] for c in ACMG_CLASSES}
     all_annotated_records = []
 
@@ -131,21 +154,30 @@ def main():
         pos = record.pos
         end = get_record_end(record)
 
-        # Look up ACMG class with exact match or fallbacks
-        acmg = acmg_map.get((c_std, pos, end))
-        if acmg is None:
-            # Fallback check matching on chrom & pos
+        match = acmg_map.get((c_std, pos, end))
+        if match is None:
             for (c, p, e), val in acmg_map.items():
                 if c == c_std and abs(p - pos) <= 100:
-                    acmg = val
+                    match = val
                     break
-        if acmg is None:
+
+        if match:
+            acmg = match["acmg"]
+            score = match["score"]
+            genes = match["genes"]
+        else:
             acmg = "NA"
+            score = 0.0
+            genes = "."
 
         try:
             record.info["ACMG_CLASS"] = acmg
+            record.info["ANNOTSV_SCORE"] = score
+            if genes != ".":
+                record.info["ANNOTSV_GENES"] = genes
         except Exception:
             pass
+
         all_annotated_records.append(record)
 
         if acmg in records_by_class:
@@ -153,57 +185,76 @@ def main():
         else:
             records_by_class["NA"].append(record)
 
-        # High priority Class 4 & 5 combination
         if acmg in ["4", "5"]:
             records_by_class["4_5"].append(record)
 
-    # 1. Output unified Variant Annotated CNV Callset (all records with ACMG annotation)
-    annotated_raw = os.path.join(args.outdir, "annotated.frequency-filtered.cohort.intra-sample.normalised.quality-filtered.cnv.vcf")
-    annotated_gz = annotated_raw + ".gz"
-    with pysam.VariantFile(annotated_raw, "w", header=header) as out_f:
+    # 1. Output AnnotSV Variant Annotated CNV Callset
+    out_vcf_name = args.output_vcf
+    if out_vcf_name.endswith(".gz"):
+        raw_out = out_vcf_name[:-3]
+        final_gz = out_vcf_name
+    else:
+        raw_out = out_vcf_name
+        final_gz = out_vcf_name + ".gz"
+
+    raw_path = os.path.join(args.outdir, os.path.basename(raw_out))
+    final_path = os.path.join(args.outdir, os.path.basename(final_gz))
+
+    with pysam.VariantFile(raw_path, "w", header=header) as out_f:
         for rec in all_annotated_records:
             out_f.write(rec)
-    pysam.tabix_compress(annotated_raw, annotated_gz, force=True)
+
+    pysam.tabix_compress(raw_path, final_path, force=True)
     try:
-        pysam.tabix_index(annotated_gz, preset="vcf", force=True)
+        pysam.tabix_index(final_path, preset="vcf", force=True)
     except Exception as e:
-        logging.warning(f"tabix index warning for {annotated_gz}: {e}")
-    if os.path.exists(annotated_raw):
-        os.remove(annotated_raw)
-    logging.info(f"Written {len(all_annotated_records)} annotated calls -> {annotated_gz}")
+        logging.warning(f"tabix index warning for {final_path}: {e}")
 
-    # 2. Output 7 Stratified ACMG CNV Callsets
-    for score in ACMG_CLASSES:
-        out_name = args.output_pattern.format(score=score)
-        if out_name.endswith(".gz"):
-            raw_vcf_name = out_name[:-3]
-            final_gz_name = out_name
-        else:
-            raw_vcf_name = out_name
-            final_gz_name = out_name + ".gz"
+    if os.path.exists(raw_path):
+        os.remove(raw_path)
 
-        raw_path = os.path.join(args.outdir, raw_vcf_name)
-        final_gz_path = os.path.join(args.outdir, final_gz_name)
-
-        # Write uncompressed VCF
-        with pysam.VariantFile(raw_path, "w", header=header) as out_f:
-            for rec in records_by_class[score]:
-                out_f.write(rec)
-
-        # Bgzip compress and tabix index
-        pysam.tabix_compress(raw_path, final_gz_path, force=True)
+    # Backward compatibility alias
+    legacy_path = os.path.join(args.outdir, "annotated.frequency-filtered.cohort.intra-sample.normalised.quality-filtered.cnv.vcf.gz")
+    if legacy_path != final_path:
+        import shutil
+        shutil.copy2(final_path, legacy_path)
         try:
-            pysam.tabix_index(final_gz_path, preset="vcf", force=True)
-        except Exception as e:
-            logging.warning(f"tabix index warning for {final_gz_path}: {e}")
+            pysam.tabix_index(legacy_path, preset="vcf", force=True)
+        except Exception:
+            pass
 
-        # Clean up temporary raw uncompressed VCF
-        if os.path.exists(raw_path):
-            os.remove(raw_path)
+    logging.info(f"Written {len(all_annotated_records)} annotated calls -> {final_path}")
 
-        logging.info(
-            f"Written {len(records_by_class[score])} calls to ACMG class {score} -> {final_gz_path}"
-        )
+    # 2. Output Stratified ACMG CNV Callsets if requested
+    if not args.skip_stratification:
+        for score in ACMG_CLASSES:
+            out_name = args.output_pattern.format(score=score)
+            if out_name.endswith(".gz"):
+                raw_vcf_name = out_name[:-3]
+                final_gz_name = out_name
+            else:
+                raw_vcf_name = out_name
+                final_gz_name = out_name + ".gz"
+
+            raw_path = os.path.join(args.outdir, raw_vcf_name)
+            final_gz_path = os.path.join(args.outdir, final_gz_name)
+
+            with pysam.VariantFile(raw_path, "w", header=header) as out_f:
+                for rec in records_by_class[score]:
+                    out_f.write(rec)
+
+            pysam.tabix_compress(raw_path, final_gz_path, force=True)
+            try:
+                pysam.tabix_index(final_gz_path, preset="vcf", force=True)
+            except Exception as e:
+                logging.warning(f"tabix index warning for {final_gz_path}: {e}")
+
+            if os.path.exists(raw_path):
+                os.remove(raw_path)
+
+            logging.info(
+                f"Written {len(records_by_class[score])} calls to ACMG class {score} -> {final_gz_path}"
+            )
 
 
 if __name__ == "__main__":

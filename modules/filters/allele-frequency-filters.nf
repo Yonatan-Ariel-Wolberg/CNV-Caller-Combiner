@@ -1,13 +1,38 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: allele-frequency-filters.nf (Adaptive Cohort Rarity & Multi-Population Filtering)
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & PURIFYING SELECTION GATING:
+ * -------------------------------------------------------------------------------------------------
+ * In clinical genomics and rare disease diagnostics, population allele frequency is the single most
+ * effective orthogonal filter for isolating candidate pathogenic structural variants. High-penetrance
+ * neurodevelopmental disorders are subject to intense negative selection, constraining causal variants
+ * to ultra-rare frequencies (AF <= 1% or private singletons).
+ *
+ * This module executes two complementary filtering regimes:
+ *   1. Adaptive Cohort-Size Dependent Internal Allele Frequency (AF_internal^thresh(N)):
+ *      Applying a fixed static percentage (e.g. 1%) across variable cohort sizes introduces severe
+ *      discretization artifacts: in small cohorts (N=20), a single heterozygous carrier (AC=1) has
+ *      an allele frequency of 1/(2*20) = 2.5% > 1%, meaning a rigid 1% filter paradoxically destroys
+ *      genuine private singletons!
+ *      To solve this, our adaptive gating function scales with cohort size N:
+ *          K_allowed(N) = 1 (if N < 30); max(1, floor(0.05 * N)) (if 30 <= N < 100); max(2, floor(0.01 * N)) (if N >= 100)
+ *          AF_internal^thresh(N) = K_allowed(N) / (2 * N)
+ *      This preserves singletons in small cohorts while enforcing strict rarity (<0.5%) in large cohorts.
+ *   2. Multi-Population Maximum Allele Frequency (AF_POPMAX <= 1%):
+ *      Cross-references external population reference catalogs (gnomAD-SV, 1000 Genomes, H3Africa)
+ *      and decomposes them into constituent ancestral subpopulations (AFR, NFE, SAS, EAS, AMR, etc.).
+ *      Variants exceeding 1% in ANY subpopulation are flagged with their exact exclusion driver
+ *      (e.g., 'gnomAD_AFR (AF=0.065 > 0.010)') and segregated into benign polymorphic baselines.
+ * =================================================================================================
+ */
+
 // =====================================================================================
-// ALLELE FREQUENCY FILTERS MODULE
-// Filters merged consensus callsets by cohort allele frequency (INTERNAL_AF)
-// and multi-population maximum allele frequency (AF_POPMAX) across relevant ancestral
-// sub-populations (gnomAD v4 AFR, 1000G LWK, gnomAD v4 NFE, and gnomAD v4 SAS).
-// This ensures variants common in European (~8%) or Indian/South Asian minorities
-// or common in Bantu populations are accurately identified as benign polymorphisms.
+// PARAMETERS FOR ALLELE FREQUENCY FILTERS
 // =====================================================================================
 
 params.total_samples        = 90
@@ -74,11 +99,13 @@ process FILTER_VCF_BY_RARE_REGIONS {
     tuple val(run_name), path(merged_vcf), path(rare_regions)
 
     output:
-    tuple val(run_name), path('frequency-filtered.cohort.cnv.vcf.gz'), emit: rare_vcf
-    tuple val(run_name), path('frequency-filtered.cohort.cnv.vcf.gz.tbi'), emit: rare_tbi
-    path('cohort_rare.vcf')
+    tuple val(run_name), path('cohort.internal-af-filtered.catboost-validated.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz'), emit: rare_vcf
+    tuple val(run_name), path('cohort.internal-af-filtered.catboost-validated.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz.tbi'), emit: rare_tbi
+    path('cohort_rare.vcf'), emit: uncompressed_vcf, optional: true
+    path('frequency-filtered.cohort.cnv.vcf.gz'), emit: legacy_rare_vcf, optional: true
 
     script:
+    def final_name = "cohort.internal-af-filtered.catboost-validated.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"
     """
     # Sort and compress regions
     sort -k1,1 -k2,2n ${rare_regions} | bgzip -c > regions.bed.gz
@@ -89,12 +116,14 @@ process FILTER_VCF_BY_RARE_REGIONS {
         tabix -f -p vcf "${merged_vcf}"
     fi
 
-    # Filter cohort VCF by rare regions, outputting harmonized bgzipped and tabix-indexed VCF
-    bcftools view -R regions.bed.gz ${merged_vcf} -O z -o frequency-filtered.cohort.cnv.vcf.gz
-    tabix -f -p vcf frequency-filtered.cohort.cnv.vcf.gz
+    # Filter cohort VCF by rare regions, sort to guarantee coordinate order, outputting harmonized bgzipped and tabix-indexed VCF
+    bcftools view -R regions.bed.gz ${merged_vcf} -O u | bcftools sort -O z -o ${final_name}
+    tabix -f -p vcf ${final_name}
 
-    # Uncompressed fallback/alias
-    bcftools view frequency-filtered.cohort.cnv.vcf.gz > cohort_rare.vcf
+    # Backward-compatibility aliases
+    cp ${final_name} frequency-filtered.cohort.cnv.vcf.gz
+    cp ${final_name}.tbi frequency-filtered.cohort.cnv.vcf.gz.tbi
+    bcftools view ${final_name} > cohort_rare.vcf
     """
 }
 

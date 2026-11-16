@@ -1,8 +1,34 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: SURVIVOR Multi-Caller Consensus Merging Engine
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & FAST DISTANCE-BASED MERGING:
+ * -------------------------------------------------------------------------------------------------
+ * SURVIVOR (Jeffares et al., Nat Commun 2017) provides an ultra-fast C++ interval tree engine for
+ * merging and comparing structural variant callsets across algorithms and samples.
+ *
+ * It operates via a 5-parameter distance-based geometric clustering model:
+ *   - max_distance (default 1000 bp): Maximum allowable distance between breakpoints to cluster.
+ *   - min_callers (k >= 1 for union, k >= 2 for consensus intersection): Minimum caller support threshold.
+ *   - type_match (1 = True): Requires exact SV type matching (DEL with DEL, DUP with DUP).
+ *   - strand_match (0 = False): Disregards strand orientation for non-translocation events.
+ *   - min_size (default 50 bp): Enforces structural variant lower bound.
+ *
+ * DUAL RUN MODES:
+ * -------------------------------------------------------------------------------------------------
+ * 1. Union Mode (k >= 1): Retains all unique variants predicted by any single caller; essential for
+ *    downstream machine learning feature extraction to assess the full landscape of false positives and singletons.
+ * 2. Intersection Mode (k >= 2): Enforces multi-caller consensus; purges single-caller false-positive noise
+ *    prior to downstream diagnostic evaluation.
+ * =================================================================================================
+ */
+
 // =====================================================================================
-// GLOBAL FILE INSTANTIATION
+// GLOBAL FILE INSTANTIATION & PARAMETERS
 // =====================================================================================
 outdir = file(params.outdir, type: 'dir')
 
@@ -93,10 +119,10 @@ process BGZIP_INDEX_SURVIVOR {
     tuple val(sample_id), path(raw_union_vcf), path(raw_intersection_vcf), path(vcfs)
 
     output:
-    tuple val(sample_id), path("${sample_id}.intra-merge.cnv.vcf.gz"), emit: union_vcf
-    tuple val(sample_id), path("${sample_id}.intra-merge.cnv.vcf.gz.tbi"), emit: union_tbi
-    tuple val(sample_id), path("${sample_id}.intra-merge-intersection.cnv.vcf.gz"), emit: intersection_vcf
-    tuple val(sample_id), path("${sample_id}.intra-merge-intersection.cnv.vcf.gz.tbi"), emit: intersection_tbi
+    tuple val(sample_id), path("${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"), emit: union_vcf
+    tuple val(sample_id), path("${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz.tbi"), emit: union_tbi
+    tuple val(sample_id), path("${sample_id}.intra-sample-merged-intersection.quality-normalised.quality-filtered.raw.cnv.vcf.gz"), emit: intersection_vcf
+    tuple val(sample_id), path("${sample_id}.intra-sample-merged-intersection.quality-normalised.quality-filtered.raw.cnv.vcf.gz.tbi"), emit: intersection_tbi
     path("${sample_id}_survivor_union.vcf")
     path("${sample_id}_survivor_intersection.vcf")
 
@@ -105,7 +131,7 @@ process BGZIP_INDEX_SURVIVOR {
     tool_vcfs_str=\$(ls ${vcfs} | tr '\\n' ',' | sed 's/,\$//')
     python3 ${projectDir}/bin/annotate_intra_merged_vcf.py \\
         --input-vcf "${raw_union_vcf}" \\
-        --output-vcf "${sample_id}.intra-merge.cnv.vcf.gz" \\
+        --output-vcf "${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz" \\
         --sample-id "${sample_id}" \\
         --tool-vcfs "\$tool_vcfs_str" \\
         --merger-mode survivor
@@ -116,7 +142,7 @@ process BGZIP_INDEX_SURVIVOR {
 
     python3 ${projectDir}/bin/annotate_intra_merged_vcf.py \\
         --input-vcf "${raw_intersection_vcf}" \\
-        --output-vcf "${sample_id}.intra-merge-intersection.cnv.vcf.gz" \\
+        --output-vcf "${sample_id}.intra-sample-merged-intersection.quality-normalised.quality-filtered.raw.cnv.vcf.gz" \\
         --sample-id "${sample_id}" \\
         --tool-vcfs "\$tool_vcfs_str" \\
         --merger-mode survivor

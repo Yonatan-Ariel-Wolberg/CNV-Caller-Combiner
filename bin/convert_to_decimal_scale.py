@@ -225,7 +225,8 @@ def render_bed(fig_num, filename):
     for rect in rects1:
         h = rect.get_height()
         ax.annotate(f'{h:.3f}', xy=(rect.get_x() + rect.get_width()/2, h), xytext=(0, 3), textcoords="offset points", ha='center', va='bottom', fontsize=8, fontweight='bold')
-    for rect in rects2_b = rects2: # keep variable name robust
+    rects2_b = rects2  # keep variable name robust
+    for rect in rects2_b:
         h = rect.get_height()
         ax.annotate(f'{h:.3f}', xy=(rect.get_x() + rect.get_width()/2, h), xytext=(0, 3), textcoords="offset points", ha='center', va='bottom', fontsize=8, fontweight='bold')
 

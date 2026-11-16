@@ -109,3 +109,19 @@ test_*.png
 params/ddd-uk/
 sbatch/run-workflow-qc-gated-dual-bed.sbatch
 sbatch/run-workflow-local-*.sbatch
+# Temporary LaTeX artifacts & scratch test files
+test_*.aux
+test_*.log
+test_*.pdf
+test_*.lof
+test_*.out
+test_*.md
+tmpe14hu8bd.*
+tmptny_07gy.*
+tmp*.*
+texput.log
+main.log
+chapter4_critique_text.txt
+
+# Compiled binaries
+bin/fastp

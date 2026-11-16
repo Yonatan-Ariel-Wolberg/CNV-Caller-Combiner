@@ -1,8 +1,43 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: Truvari Multi-Caller Consensus Merging & Clustering Engine
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & RECIPROCAL OVERLAP CLUSTERING:
+ * -------------------------------------------------------------------------------------------------
+ * Structural variant callers and read-depth CNV algorithms emit disparate representations of the
+ * same underlying biological event due to differences in boundary estimation, binning, and target
+ * definitions. Simple coordinate matching fails to resolve slight boundary offsets.
+ *
+ * This module leverages Truvari (English et al., Genome Biol 2022) to perform intra-sample cross-tool
+ * clustering and consensus merging under rigorous geometric constraints:
+ *   - Reciprocal Overlap (--pctovl 0.5): Two variant calls must share at least 50% reciprocal overlap.
+ *   - Size Similarity (--pctsize 0.5): The shorter variant's length must be at least 50% of the longer variant.
+ *   - Size Bounds (--sizemin 50 --sizemax 2000000): Enforces structural variant size limits (50 bp to 2 Mb).
+ *   - Sequence Similarity Disabling (--pctseq 0): CRITICAL FOR READ-DEPTH CNVS. Read-depth algorithms
+ *     emit symbolic alleles (<DEL>, <DUP>) rather than explicit nucleotide sequences. Disabling sequence
+ *     comparison allows geometric clustering strictly on genomic coordinates and SV types.
+ *
+ * PIPELINE WORKFLOW & INTRA-SAMPLE CONSENSUS STAGES:
+ * -------------------------------------------------------------------------------------------------
+ * 1. Sample Name Normalization & Concatenation (MERGE_VCFS):
+ *    Standardizes sample column headers via `bcftools reheader` to prevent "Different sample names"
+ *    errors, splits multi-allelic records via `bcftools norm -m -any`, and concatenates all caller VCFs
+ *    for each sample into a unified input stream.
+ * 2. Intra-Sample Collapsing (COLLAPSE_VCFS):
+ *    Executes `truvari collapse --intra` to cluster overlapping multi-caller predictions into representative
+ *    consensus events (*_truvari_merged.vcf) and records collapsed support (*_truvari_collapsed.vcf).
+ * 3. Provenance & Concordance Annotation (annotate_intra_merged_vcf.py):
+ *    Tracks caller support for each consensus variant (INFO/CALLERS, INFO/NUM_CALLERS) and transfers
+ *    quality scores and caller-specific metrics to empower downstream machine learning feature extraction.
+ * =================================================================================================
+ */
+
 // =====================================================================================
-// GLOBAL FILE INSTANTIATION
+// GLOBAL FILE INSTANTIATION & PARAMETERS
 // =====================================================================================
 outdir = file(params.outdir, type: 'dir')
 
@@ -74,8 +109,8 @@ process COLLAPSE_VCFS {
     tuple val(sample_id), path(merged_vcf), path(merged_vcf_tbi)
 
     output:
-    tuple val(sample_id), path("${sample_id}.intra-merge.cnv.vcf.gz"), emit: merged_vcf
-    tuple val(sample_id), path("${sample_id}.intra-merge.cnv.vcf.gz.tbi"), emit: merged_tbi
+    tuple val(sample_id), path("${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"), emit: merged_vcf
+    tuple val(sample_id), path("${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz.tbi"), emit: merged_tbi
     tuple val(sample_id), path("${sample_id}_truvari_collapsed.vcf"), emit: collapsed_vcf
     path("${sample_id}_truvari_merged.vcf")
 
@@ -97,7 +132,7 @@ process COLLAPSE_VCFS {
 
     python3 ${projectDir}/bin/annotate_intra_merged_vcf.py \\
         --input-vcf "${sample_id}_truvari_merged.vcf" \\
-        --output-vcf "${sample_id}.intra-merge.cnv.vcf.gz" \\
+        --output-vcf "${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz" \\
         --sample-id "${sample_id}" \\
         --collapsed-vcf "${sample_id}_truvari_collapsed.vcf" \\
         --merger-mode truvari

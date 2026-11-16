@@ -1,11 +1,48 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: ExomeDepth (Beta-Binomial Exome CNV Discovery Engine)
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & DYNAMIC REFERENCE PANEL FORMULATION:
+ * -------------------------------------------------------------------------------------------------
+ * ExomeDepth (Plagnol et al., Bioinformatics 2012) identifies copy number variants in targeted exome
+ * sequencing data by modeling read counts with a discrete Beta-Binomial likelihood.
+ *
+ * ExomeDepth operates on the principle that no single static Panel of Normals (PoN) can adequately
+ * match every patient sample due to fine-scale batch variations in library preparation, hybridization,
+ * and capture efficiency. Instead, ExomeDepth implements a dynamic reference panel selection strategy:
+ *   1. Count Matrix Aggregation: Collects integer read counts across all target intervals for all samples.
+ *   2. Sample-Specific Reference Optimization: For each test sample, ExomeDepth evaluates pairwise
+ *      depth correlations against all other cohort samples and uses a stepwise forward-selection algorithm
+ *      to construct an optimal aggregate reference pool (typically 10 to 30 matched control samples)
+ *      maximizing the beta-binomial correlation (r >= 0.97).
+ *   3. Beta-Binomial HMM Genotyping: Fits a Beta-Binomial distribution Y_{i,j} ~ BetaBinomial(N_i, alpha_j, beta_j)
+ *      to model overdispersion, and computes a Bayes Factor (BF) comparing the CNV hypothesis against
+ *      the diploid null model.
+ *
+ * PIPELINE WORKFLOW & IMPLEMENTATION STAGES:
+ * -------------------------------------------------------------------------------------------------
+ * 1. Target Preparation (PREPARE_EXOMEDEPTH_TARGETS):
+ *    Formats capture BED into standard 4-column format (chrom, start, end, interval_id).
+ * 2. BAM Batching (BATCH_BAMS_EXOMEDEPTH):
+ *    Splits alignment lists into batches (params.exomedepth_batch_size = 50) to optimize multicov execution.
+ * 3. Count Generation & Matrix Assembly (GEN_EXOMEDEPTH_COUNTS & AGGREGATE_EXOMEDEPTH_COUNTS):
+ *    Generates interval counts and concatenates them into a unified cohort count matrix.
+ * 4. Dynamic Calling (CALL_EXOMEDEPTH_R):
+ *    Executes bin/run_exomedepth.R to perform dynamic reference selection and HMM calling per sample.
+ * 5. VCF Standardization (EXOMEDEPTH_CSV_TO_VCF):
+ *    Converts tabular CSV calls into standard VCF 4.2 format, encoding Bayes Factor (BF) into the QUAL
+ *    column and tracking reference pool sample IDs in INFO tags.
+ * =================================================================================================
+ */
+
 include { BGZIP_SORT_INDEX_VCF } from '../common/bgzip-sort-index.nf'
 
 // ================================================================================
-//  EXOMEDEPTH MODULE
-//  Integrates the ExomeDepth beta-binomial CNV calling algorithm into the pipeline.
+//  EXOMEDEPTH MODULE PARAMETERS & SETUP
 // ================================================================================
 
 params.ref                        = ''
@@ -93,7 +130,7 @@ process GEN_EXOMEDEPTH_COUNTS {
 // Process to assemble per-batch counts into a unified cohort count matrix
 process MERGE_EXOMEDEPTH_COUNTS {
     tag { "merge_counts" }
-    label 'bedtools'
+    executor 'local'
     publishDir "${outdir}/out_EXOMEDEPTH", mode: 'copy', overwrite: true
 
     input:

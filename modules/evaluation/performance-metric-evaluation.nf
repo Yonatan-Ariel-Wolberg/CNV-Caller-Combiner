@@ -84,11 +84,13 @@ process EVALUATE_CALLER {
     path("${caller_name}_performance.txt"), emit: report
 
     script:
+    def map_arg = (params.get('map_file', false) && file(params.map_file).exists()) ? "--map_file ${params.map_file}" : ""
     """
     evaluate_caller_performance.py \\
         --truth_bed   ${truth_bed}   \\
         --callset_bed ${callset_bed} \\
         --probes_bed  ${probes_bed}  \\
+        ${map_arg} \\
         --output      ${caller_name}_performance.txt
     """
 }
@@ -256,11 +258,13 @@ process EVALUATE_CALLER_COMP {
     tuple val(label), path("${label}_performance.txt"), emit: report
 
     script:
+    def map_arg = (params.get('map_file', false) && file(params.map_file).exists()) ? "--map_file ${params.map_file}" : ""
     """
     evaluate_caller_performance.py \\
         --truth_bed   ${truth_bed}   \\
         --callset_bed ${callset_bed} \\
         --probes_bed  ${probes_bed}  \\
+        ${map_arg} \\
         --output      ${label}_performance.txt
     """
 }

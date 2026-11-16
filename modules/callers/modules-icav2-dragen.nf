@@ -1,6 +1,44 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: Illumina DRAGEN Germline Enrichment v4.4.6 (ICAv2 Cloud Wrapper)
+ * =================================================================================================
+ *
+ * SCIENTIFIC FOUNDATION & FPGA CLOUD ACCELERATION:
+ * -------------------------------------------------------------------------------------------------
+ * Illumina DRAGEN (Dynamic Read Analysis for GENomics) Germline Enrichment pipeline leverages
+ * hardware-accelerated FPGA architecture to perform ultra-rapid, highly accurate variant calling.
+ *
+ * This module orchestrates cloud-based DRAGEN v4.4.6 execution via the Illumina Connected Analytics (ICAv2)
+ * REST API, extracting both read-depth CNVs and split-read assembly structural variants:
+ *   1. DRAGEN CNV Caller:
+ *      - Implements tangent space projection against a Panel of Normals (PoN) or dynamically creates an
+ *        in-run PoN (--cnv-enable-in-run-pon true), excluding extreme coverage outliers (.cnv.excluded_samples.txt.gz).
+ *      - Models log2 coverage ratios across target bins using Heteroscedastic Segment Level Modeling (HSLM).
+ *      - Emits post-normalization noise metrics: PMAD (Post-Normalisation Median Absolute Deviation) and
+ *        Bin Count Sigma to assess residual coverage dispersion.
+ *   2. DRAGEN SV Caller (Manta-derived):
+ *      - Performs graph-based local de novo assembly of soft-clipped and split reads, discovering
+ *        nucleotide-resolved breakends (BND), large deletions, insertions, tandem duplications, and inversions.
+ *
+ * PIPELINE WORKFLOW & ICAv2 CLOUD LIFECYCLE:
+ * -------------------------------------------------------------------------------------------------
+ * 1. Cloud Alignment Staging (UPLOAD_CRAM_FILES):
+ *    Uploads local BAM/CRAM and index files to project data folders on ICAv2 with automated MD5 verification
+ *    and deduplication (skipping previously uploaded files).
+ * 2. Asynchronous Pipeline Launch (LAUNCH_ANALYSIS):
+ *    Constructs analysis input JSON templates dynamically, binding cloud dataset IDs to the DRAGEN
+ *    Germline Enrichment v4.4.6 pipeline definition, and initiates cloud execution.
+ * 3. Telemetry Polling (MONITOR_ANALYSIS):
+ *    Polls analysis status asynchronously (every 60s) until completion (SUCCEEDED, FAILED, ABORTED).
+ * 4. Results Retrieval & Splitting (DOWNLOAD_ANALYSIS_OUTPUTS):
+ *    Downloads callsets, QC logs, and metrics. Decouples output VCFs into separate DRAGEN_CNV and DRAGEN_SV
+ *    channels to feed directly into the multi-caller consensus clustering engine.
+ * =================================================================================================
+ */
+
 include { BGZIP_SORT_INDEX_VCF; BGZIP_SORT_INDEX_SV_VCF } from '../common/bgzip-sort-index.nf'
 
 // =====================================================================================

@@ -7,9 +7,19 @@ nextflow.enable.dsl=2
 //   - Sample ID sanitation and VCF reheadering
 //   - INFO/TOOL tag injection (e.g. TOOL=CANOES, TOOL=GATK-gCNV, TOOL=SvABA, TOOL=DRAGEN)
 //   - Coordinate sorting (bcftools sort)
-//   - Bgzip compression (*.cnv.vcf.gz or *.sv.vcf.gz)
+//   - Bgzip compression (*.raw.<caller>.cnv.vcf.gz or *.raw.<caller>.sv.vcf.gz)
 //   - Tabix indexing (*.tbi)
 // =====================================================================================
+
+// Helper to normalize caller token
+def get_canonical_caller(String dir_suffix, String tool_annot) {
+    def caller = dir_suffix.replaceAll(/^out_/, '').replaceAll(/\/.*$/, '').toLowerCase()
+    if (caller == 'gatk' || caller == 'gcnv' || tool_annot.toLowerCase().contains('gcnv') || tool_annot.toLowerCase().contains('gatk')) {
+        return 'gatk-gcnv'
+    }
+    if (caller == 'exome_depth' || caller == 'exomedepth') return 'exomedepth'
+    return caller
+}
 
 // 1. Process for single CNV VCF file input
 // Used by CANOES, CLAMMS, XHMM, CNVkit, ExomeDepth, and DRAGEN CNV
@@ -28,15 +38,14 @@ process BGZIP_SORT_INDEX_VCF {
     path("*.cnv.vcf.gz.tbi"), emit: sorted_vcf_index
 
     script:
-    def caller = dir_suffix.replaceAll(/^out_/, '').toLowerCase()
-    if (caller == 'gatk') caller = 'gcnv'
+    def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
     def sample_name = vcf_file.name
         .replaceAll(/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH).*/, '')
-        .replaceAll(/\.(canoes|clamms|xhmm|cnvkit|gcnv|dragen|exomedepth).*/, '')
+        .replaceAll(/\.(raw\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth).*/, '')
         .replaceAll(/(\.sorted|\.filtered|\.cnv|\.annotated)*\.(vcf|vcf\.gz)$/, '')
         .replaceAll(/\.vcf$/, '')
         .replaceAll(/\.md$/, '')
-    def sorted_gz = "${sample_name}.${caller}.cnv.vcf.gz"
+    def sorted_gz = "${sample_name}.raw.${caller}.cnv.vcf.gz"
     """
     #!/bin/bash
     set -euo pipefail
@@ -86,10 +95,9 @@ process BGZIP_SORT_INDEX_TUPLE_VCF {
     tuple val(clean_sample_id), path("*.cnv.vcf.gz"), path("*.cnv.vcf.gz.tbi"), emit: sorted_vcf_tuple
 
     script:
-    def caller = dir_suffix.replaceAll(/^out_/, '').toLowerCase()
-    if (caller == 'gatk') caller = 'gcnv'
+    def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
     clean_sample_id = sample_id.toString().replaceAll(/\.md$/, '')
-    def sorted_gz = "${clean_sample_id}.${caller}.cnv.vcf.gz"
+    def sorted_gz = "${clean_sample_id}.raw.${caller}.cnv.vcf.gz"
     """
     #!/bin/bash
     set -euo pipefail
@@ -139,9 +147,9 @@ process BGZIP_SORT_INDEX_SV_TUPLE_VCF {
     path("*.sv.vcf.gz.tbi"),                                                  emit: sorted_vcf_index
 
     script:
-    def caller = dir_suffix.replaceAll(/^out_/, '').toLowerCase()
+    def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
     clean_sample_id = sample_id.toString().replaceAll(/\.md$/, '')
-    def sorted_gz = "${clean_sample_id}.${caller}.sv.vcf.gz"
+    def sorted_gz = "${clean_sample_id}.raw.${caller}.sv.vcf.gz"
     """
     #!/bin/bash
     set -euo pipefail
@@ -195,14 +203,14 @@ process BGZIP_SORT_INDEX_SV_VCF {
     tuple val(sample_name), path("*.sv.vcf.gz"), path("*.sv.vcf.gz.tbi"),     emit: sv_vcf_tuple
 
     script:
-    def caller = dir_suffix.replaceAll(/^out_/, '').replaceAll(/\/.*$/, '').toLowerCase()
+    def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
     sample_name = vcf_file.name
         .replaceAll(/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*/, '')
-        .replaceAll(/\.(canoes|clamms|xhmm|cnvkit|gcnv|dragen|exomedepth|svaba).*/, '')
+        .replaceAll(/\.(raw\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth|svaba).*/, '')
         .replaceAll(/(\.sorted|\.filtered|\.cnv|\.sv|\.annotated)*\.(vcf|vcf\.gz)$/, '')
         .replaceAll(/\.vcf$/, '')
         .replaceAll(/\.md$/, '')
-    def sorted_gz = "${sample_name}.${caller}.sv.vcf.gz"
+    def sorted_gz = "${sample_name}.raw.${caller}.sv.vcf.gz"
     """
     #!/bin/bash
     set -euo pipefail

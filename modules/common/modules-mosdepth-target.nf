@@ -75,8 +75,9 @@ process BUILD_CONSENSUS {
     }' matrix.txt > ddduk_clean_targeted_consensus.bed
     
     # Clean up temp files and sort consensus bed
+    def merge_dist = params.get('consensus_bed_merge_distance', 50)
     rm -f tmp_* matrix.txt coords.txt
-    sort ${sort_flag} ddduk_clean_targeted_consensus.bed | bedtools merge -i stdin -d 1500 > ddduk_karyotypic_consensus.bed
+    sort ${sort_flag} ddduk_clean_targeted_consensus.bed | bedtools merge -i stdin -d ${merge_dist} > ddduk_karyotypic_consensus.bed
     """
 }
 
