@@ -128,11 +128,19 @@ nextflow run main.nf \
     -w "${WORKDIR}/cnv" \
     -resume
 
-# 5. Dynamically compile quality and performance reports
+# 5. Dynamically compile quality and performance reports & Ingest into dedicated SQLite DB
 if [ -f "${WORKSPACE_DIR}/bin/render_quality_and_performance_reports.py" ]; then
     echo "Rendering empirical quality and performance metric reports..."
     python3 "${WORKSPACE_DIR}/bin/render_quality_and_performance_reports.py" \
         --results-dir "${OUTPUT_DIR}/cnv_calling" || true
+fi
+
+if [ -f "${WORKSPACE_DIR}/bin/ingest_1kgp_metrics_to_sqlite.py" ]; then
+    echo "Compiling and populating dedicated 1KGP benchmark SQLite database..."
+    python3 "${WORKSPACE_DIR}/bin/ingest_1kgp_metrics_to_sqlite.py" \
+        --results-dir "${OUTPUT_DIR}/cnv_calling" \
+        --output-db "${OUTPUT_DIR}/1kgp_benchmark_manifest.sqlite" \
+        --sync-home-db "${WORKSPACE_DIR}/data/1kgp_benchmark_manifest.sqlite" || true
 fi
 
 echo "========================================================================"
