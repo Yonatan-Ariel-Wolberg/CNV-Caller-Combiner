@@ -304,7 +304,7 @@ def main():
     # 193: DRAGEN, 194: CatBoost
     caller_entries.append((combo_id, "DRAGEN Germline Enrichment", 1, 1, "Standalone"))
     combo_id += 1
-    caller_entries.append((combo_id, "6-Caller Union + CatBoost", 6, 1, "ML-Prioritised"))
+    caller_entries.append((combo_id, "6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)", 6, 1, "ML-Prioritised"))
     print(f"Defined {len(caller_entries)} Combinatorial Configurations (192 Ensemble + DRAGEN + CatBoost ML)")
 
     # 4 Raw caller caching domains:
@@ -689,6 +689,53 @@ def main():
         pivoted = df_strat_sub.pivot(index="Config_ID", columns="Prefix", values=probe_metrics)
         pivoted.columns = [f"{col[1]}_{col[0]}" for col in pivoted.columns]
         df_wide = df_meta.join(pivoted).reset_index()
+
+        # Dynamically calculate performance metrics for all 12 sub-categories
+        subcategories = [
+            "DEL_Large", "DEL_Mid", "DEL_Small", "DEL_Total",
+            "DUP_Large", "DUP_Mid", "DUP_Small", "DUP_Total",
+            "Total_Large", "Total_Mid", "Total_Small", "Total_Total"
+        ]
+        new_wide_cols = {}
+        for sub in subcategories:
+            tp_c = f"{sub}_TP_Probes"
+            fp_c = f"{sub}_FP_Probes"
+            fn_c = f"{sub}_FN_Probes"
+            tn_c = f"{sub}_TN_Probes"
+            if tp_c in df_wide.columns:
+                tp = pd.to_numeric(df_wide[tp_c], errors='coerce').fillna(0.0).to_numpy(dtype=float)
+                fp = pd.to_numeric(df_wide[fp_c], errors='coerce').fillna(0.0).to_numpy(dtype=float)
+                fn = pd.to_numeric(df_wide[fn_c], errors='coerce').fillna(0.0).to_numpy(dtype=float)
+                tn = pd.to_numeric(df_wide[tn_c], errors='coerce').fillna(0.0).to_numpy(dtype=float)
+                has_data = (tp + fp + fn + tn) > 0
+                rec_den = tp + fn
+                prec_den = tp + fp
+                f2_den = 5.0 * tp + 4.0 * fn + fp
+                spec_den = tn + fp
+                rec = np.where(rec_den > 0, tp / rec_den, 0.0)
+                prec = np.where(prec_den > 0, tp / prec_den, 0.0)
+                f2 = np.where(f2_den > 0, (5.0 * tp) / f2_den, 0.0)
+                spec = np.where(spec_den > 0, tn / spec_den, 0.0)
+                fpr = np.where(spec_den > 0, fp / spec_den, 0.0)
+                fnr = np.where(rec_den > 0, fn / rec_den, 0.0)
+                mcc_num = (tp * tn) - (fp * fn)
+                mcc_den = np.sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
+                mcc = np.where(mcc_den > 0, mcc_num / mcc_den, 0.0)
+
+                new_wide_cols[f"{sub}_Recall"] = np.where(has_data, np.round(rec, 6), np.nan)
+                new_wide_cols[f"{sub}_Precision"] = np.where(has_data, np.round(prec, 6), np.nan)
+                new_wide_cols[f"{sub}_F_2"] = np.where(has_data, np.round(f2, 6), np.nan)
+                new_wide_cols[f"{sub}_F2"] = new_wide_cols[f"{sub}_F_2"]
+                new_wide_cols[f"{sub}_Matthews_Correlation_Coefficient"] = np.where(has_data, np.round(mcc, 6), np.nan)
+                new_wide_cols[f"{sub}_MCC"] = new_wide_cols[f"{sub}_Matthews_Correlation_Coefficient"]
+                new_wide_cols[f"{sub}_Specificity"] = np.where(has_data, np.round(spec, 6), np.nan)
+                new_wide_cols[f"{sub}_False_Positive_Rate"] = np.where(has_data, np.round(fpr, 6), np.nan)
+                new_wide_cols[f"{sub}_FPR"] = new_wide_cols[f"{sub}_False_Positive_Rate"]
+                new_wide_cols[f"{sub}_False_Negative_Rate"] = np.where(has_data, np.round(fnr, 6), np.nan)
+                new_wide_cols[f"{sub}_FNR"] = new_wide_cols[f"{sub}_False_Negative_Rate"]
+
+        df_metrics = pd.DataFrame(new_wide_cols, index=df_wide.index)
+        df_wide = pd.concat([df_wide, df_metrics], axis=1)
 
         df_grid.to_csv(os.path.join(data_dir, "cnv_benchmark_manifest_stratified.tsv"), sep="\t", index=False)
         df_wide.to_csv(os.path.join(data_dir, "cnv_benchmark_manifest_wide_probes.tsv"), sep="\t", index=False)

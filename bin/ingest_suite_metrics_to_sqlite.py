@@ -112,25 +112,40 @@ def sync_from_tsv(tsv_path, db_path):
         tpr = rec
         tnr = spec
 
+        fpr = (float(fp) / float(tn + fp)) if (tn + fp) > 0 else 0.0
+        fnr = (float(fn) / float(tp + fn)) if (tp + fn) > 0 else 0.0
+
         tot_probes = (tp + fp + fn + tn) if (tp is not None) else None
         cursor.execute("""
             UPDATE evaluation_grid
             SET TP = ?, FP = ?, FN = ?, TN = ?,
                 TP_Probes = ?, FP_Probes = ?, FN_Probes = ?, TN_Probes = ?, Total_Probes = ?,
-                Recall = ?, Precision = ?, F2_Score = ?, MCC = ?, Specificity = ?, TPR = ?, TNR = ?
+                Recall = ?, Precision = ?, F2_Score = ?, F_2 = ?, MCC = ?, Matthews_Correlation_Coefficient = ?,
+                Specificity = ?, TPR = ?, TNR = ?, False_Positive_Rate = ?, FPR = ?, False_Negative_Rate = ?, FNR = ?
             WHERE Thesis_Suite_Code = ?
               AND Cohort_QC_Mode = ?
               AND Callers = ?
               AND Min_K = ?
               AND Size_Stratum = ?
               AND CNV_Type = ?
-        """, (tp, fp, fn, tn, tp, fp, fn, tn, tot_probes, rec, prec, f2, mcc, spec, tpr, tnr,
+        """, (tp, fp, fn, tn, tp, fp, fn, tn, tot_probes,
+              rec, prec, f2, f2, mcc, mcc, spec, tpr, tnr, fpr, fpr, fnr, fnr,
               suite_code, qc_mode, callers, min_k, size_stratum, cnv_type))
         updates += cursor.rowcount
 
     conn.commit()
     conn.close()
     print(f"Successfully updated {updates} evaluation cells in SQLite from TSV!")
+
+    # Synchronize wide manifest table with all derived metrics
+    try:
+        import subprocess
+        script_path = os.path.join(os.path.dirname(__file__), "add_performance_metrics_to_manifest_db.py")
+        if os.path.exists(script_path):
+            subprocess.run([sys.executable, script_path], check=True)
+            print("Successfully synchronized wide manifest table and exported TSVs.")
+    except Exception as e:
+        print(f"Warning: Could not auto-sync wide table: {e}", file=sys.stderr)
 
 def main():
     parser = argparse.ArgumentParser(description="Ingest Empirical Metrics into SQLite Database")
