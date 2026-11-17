@@ -822,6 +822,7 @@ def extract_normalized_features(
     rd_flank=500,
     coverage_file=None,
     strvctvre_file=None,
+    consensus_bed=None,
 ):
     """Extract a feature matrix from a merged SV VCF for ML model training/scoring.
 
@@ -873,6 +874,7 @@ def extract_normalized_features(
     # ── load optional annotation sources ─────────────────────────────────
     cov_data = _load_coverage_data(coverage_file) if coverage_file else {}
     bed_intervals = _load_bed(bed_file) if bed_file else {}
+    consensus_intervals = _load_bed(consensus_bed) if consensus_bed else None
     mappability_intervals = (
         _load_mappability_bed(mappability_file) if mappability_file else {}
     )
@@ -997,6 +999,33 @@ def extract_normalized_features(
             v_data['n_probes_flank'] = _count_probes_flank(record.chrom, record.pos, rec_stop, bed_intervals)
         else:
             v_data['n_probes_flank'] = np.nan
+
+        # ── Target tractability & consensus penalisation features ─────────
+        if consensus_intervals is not None:
+            np_cons = _count_probes(record.chrom, record.pos, rec_stop, consensus_intervals)
+            np_tot = v_data.get('n_probes', np.nan)
+            if pd.isna(np_tot) and bed_intervals:
+                np_tot = _count_probes(record.chrom, record.pos, rec_stop, bed_intervals)
+                v_data['n_probes'] = np_tot
+
+            if not pd.isna(np_tot) and np_tot > 0:
+                poor_frac = round(max(0.0, float(np_tot - np_cons)) / float(np_tot), 4)
+                is_all_poor = 1 if np_cons == 0 else 0
+                is_anchored = 1 if np_cons >= 2 else 0
+            else:
+                poor_frac = np.nan
+                is_all_poor = np.nan
+                is_anchored = np.nan
+
+            v_data['n_probes_consensus'] = np_cons
+            v_data['poor_target_fraction'] = poor_frac
+            v_data['is_all_poor_targets'] = is_all_poor
+            v_data['is_consensus_anchored'] = is_anchored
+        else:
+            v_data['n_probes_consensus'] = np.nan
+            v_data['poor_target_fraction'] = np.nan
+            v_data['is_all_poor_targets'] = np.nan
+            v_data['is_consensus_anchored'] = np.nan
 
         # ── mappability ───────────────────────────────────────────────────
         v_data['mappability'] = _mean_mappability(
@@ -1340,6 +1369,8 @@ def _build_cli_parser():
                         'providing caller-independent probe-level depth and log2 metrics.')
     p.add_argument('--strvctvre_file',    default=None,
                    help='Optional precomputed StrVCTVRE tabix file (.tsv.gz) for exonic CNV deleteriousness scoring.')
+    p.add_argument('--consensus_bed',     default=None,
+                   help='Mosdepth consensus BED (e.g. >=20x in >=90%% cohort) for target tractability penalisation.')
     return p
 def sanitize_vcf(vcf_path):
     """
@@ -1429,6 +1460,7 @@ if __name__ == '__main__':
         rd_flank=args.rd_flank,
         coverage_file=args.coverage_file,
         strvctvre_file=args.strvctvre_file,
+        consensus_bed=args.consensus_bed,
     )
 
     if args.sample_id:

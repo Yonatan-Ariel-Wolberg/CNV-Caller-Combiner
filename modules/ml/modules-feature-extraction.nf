@@ -128,6 +128,7 @@ process EXTRACT_FEATURES {
     def bed_arg       = (bed_file && bed_file.name != 'NO_FILE' && bed_file.name != 'EMPTY_BED') ? "--bed_file '${bed_file}'" : ''
     def map_arg       = (mappability_file && mappability_file.name != 'NO_FILE' && mappability_file.name != 'EMPTY_MAP') ? "--mappability_file '${mappability_file}'" : ''
     def cov_arg       = (coverage_file && coverage_file.name != 'NO_FILE' && coverage_file.name != 'EMPTY_COV') ? "--coverage_file '${coverage_file}'" : ''
+    def consensus_arg = (params.consensus_bed && file(params.consensus_bed).exists()) ? "--consensus_bed '${params.consensus_bed}'" : ''
     def tool_vcfs_arg = tool_vcfs_str ? "--tool_vcfs '${tool_vcfs_str}'" : ''
     def collapsed_arg = (collapsed_vcf && collapsed_vcf.name != 'NO_FILE' && collapsed_vcf.name != 'EMPTY_COLLAPSED') ? "--collapsed_vcf '${collapsed_vcf}'" : ''
     """
@@ -142,7 +143,8 @@ process EXTRACT_FEATURES {
         ${fasta_arg}     \\
         ${bed_arg}       \\
         ${map_arg}       \\
-        ${cov_arg}
+        ${cov_arg}       \\
+        ${consensus_arg}
     """
 }
 
