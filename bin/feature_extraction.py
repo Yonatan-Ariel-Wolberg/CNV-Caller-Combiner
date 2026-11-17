@@ -229,14 +229,23 @@ def _load_bed(bed_file):
             if len(parts) < 3:
                 continue
             chrom, start, end = parts[0], int(parts[1]), int(parts[2])
+            chrom_clean = chrom.replace('chr', '')
             intervals[chrom].append((start, end))
+            if chrom_clean != chrom:
+                intervals[chrom_clean].append((start, end))
+            else:
+                intervals[f"chr{chrom}"].append((start, end))
     return intervals
 
 
 def _count_probes(chrom, start, end, bed_intervals):
     """Count BED target intervals that overlap the half-open interval [start, end)."""
     count = 0
-    for iv_start, iv_end in bed_intervals.get(chrom, []):
+    iv_list = bed_intervals.get(chrom)
+    if iv_list is None:
+        chrom_clean = chrom.replace('chr', '')
+        iv_list = bed_intervals.get(chrom_clean) or bed_intervals.get(f"chr{chrom_clean}", [])
+    for iv_start, iv_end in iv_list:
         if iv_start < end and iv_end > start:
             count += 1
     return count
@@ -874,7 +883,17 @@ def extract_normalized_features(
     # ── load optional annotation sources ─────────────────────────────────
     cov_data = _load_coverage_data(coverage_file) if coverage_file else {}
     bed_intervals = _load_bed(bed_file) if bed_file else {}
-    consensus_intervals = _load_bed(consensus_bed) if consensus_bed else None
+
+    # Target Tractability Penalisation: fallback to environment or default cohort consensus BED
+    if not consensus_bed:
+        default_mosdepth_bed = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
+        env_bed = os.environ.get("CONSENSUS_BED")
+        if env_bed and os.path.exists(env_bed):
+            consensus_bed = env_bed
+        elif os.path.exists(default_mosdepth_bed):
+            consensus_bed = default_mosdepth_bed
+
+    consensus_intervals = _load_bed(consensus_bed) if consensus_bed and os.path.exists(consensus_bed) else None
     mappability_intervals = (
         _load_mappability_bed(mappability_file) if mappability_file else {}
     )

@@ -76,6 +76,10 @@ echo "Certified Tier 1 reference controls: $(wc -l < "${CERTIFIED_SAMPLES}")"
 export EXOMEDEPTH_REFERENCE_SAMPLES="${CERTIFIED_SAMPLES}"
 export CANOES_REFERENCE_SAMPLES="${CERTIFIED_SAMPLES}"
 
+# Target Tractability Consensus BED for downstream CatBoost soft penalisation
+CONSENSUS_BED="/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
+export CONSENSUS_BED="${CONSENSUS_BED}"
+
 # =============================================================================
 # EXECUTION HELPER FUNCTION
 # =============================================================================
@@ -103,6 +107,7 @@ run_suite() {
       --enable_probe_length_harmonisation \
       --sample_qc_penalties "${PENALTIES_TSV}" \
       --reference_samples "${CERTIFIED_SAMPLES}" \
+      --consensus_bed "${CONSENSUS_BED}" \
       --samplesheet_bams "${BAM_SAMPLESHEET}" \
       --outdir "${BASE_OUTDIR}/${out_subdir}" \
       -w "${WORKDIR}" \

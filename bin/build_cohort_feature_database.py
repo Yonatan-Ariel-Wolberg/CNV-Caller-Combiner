@@ -534,6 +534,10 @@ def main():
                 "is_low_mappability": int(is_low_mappability) if (is_low_mappability is not None and not math.isnan(float(is_low_mappability))) else np.nan,
                 "probe_density": round(float(p_density), 4) if (p_density is not None and not math.isnan(float(p_density))) else np.nan,
                 "overhang_ratio": round(float(overhang_ratio), 4) if (overhang_ratio is not None and not math.isnan(float(overhang_ratio))) else np.nan,
+                "n_probes_consensus": int(feat_row.get("n_probes_consensus", 0)) if not pd.isna(feat_row.get("n_probes_consensus")) else 0,
+                "poor_target_fraction": round(float(feat_row.get("poor_target_fraction", 0.0)), 4) if not pd.isna(feat_row.get("poor_target_fraction")) else 0.0,
+                "is_all_poor_targets": int(feat_row.get("is_all_poor_targets", 0)) if not pd.isna(feat_row.get("is_all_poor_targets")) else 0,
+                "is_consensus_anchored": int(feat_row.get("is_consensus_anchored", 0)) if not pd.isna(feat_row.get("is_consensus_anchored")) else 0,
                 "strvctvre_score": round(float(feat_row.get("strvctvre_score")), 4) if (feat_row.get("strvctvre_score") is not None and not math.isnan(float(feat_row.get("strvctvre_score", np.nan)))) else np.nan,
             }
 

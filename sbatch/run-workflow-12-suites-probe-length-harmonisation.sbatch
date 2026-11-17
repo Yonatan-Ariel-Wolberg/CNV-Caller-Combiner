@@ -89,6 +89,7 @@ run_suite() {
       --workflow local \
       --merger_mode "${merger}" \
       --enable_probe_length_harmonisation \
+      --consensus_bed "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed" \
       --samplesheet_bams "${BAM_SAMPLESHEET}" \
       --outdir "${BASE_OUTDIR}/${out_subdir}" \
       -w "${WORKDIR}" \

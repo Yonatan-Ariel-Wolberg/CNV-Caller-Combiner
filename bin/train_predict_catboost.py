@@ -601,6 +601,10 @@ def main():
 
     # Isolate continuous and discrete numerical columns for CatBoost ingestion
     X = merged[X_cols].select_dtypes(include=[np.number])
+    logging.info(f"Ingested {X.shape[1]} features for CatBoost optimization: {list(X.columns)}")
+    tractability_cols = [c for c in X.columns if 'consensus' in c or 'poor_target' in c]
+    if tractability_cols:
+        logging.info(f"Target Tractability Penalisation active with features: {tractability_cols}")
     y = merged['truth_label']
     sample_ids = merged['sample_id']
 
