@@ -250,12 +250,12 @@ class PipelineBenchmarkComparator:
         ]
         found_ss = next((s for s in samplesheet_candidates if os.path.exists(s)), None)
         comp_dir = os.path.join(self.pipeline_dir, 'control/balanced_truvari/evaluate-results/comparative')
-        canoes_files = glob.glob(os.path.join(comp_dir, '1_raw_CANOES_raw_Control_QC_TRUVARI_EGAF*.bed'))
+        canoes_files = glob.glob(os.path.join(comp_dir, '1_raw_CANOES_raw_Control_QC_TRUVARI_*.bed'))
         all_found = set([os.path.basename(f).split('_')[-1].split('.')[0] for f in canoes_files])
 
         if found_ss:
             ss_df = pd.read_csv(found_ss, sep='\t')
-            col = next((c for c in ['sample', 'sample_id', 'Sample', 'SampleID', 'EGAF'] if c in ss_df.columns), ss_df.columns[0])
+            col = next((c for c in ['sample', 'sample_id', 'Sample', 'SampleID'] if c in ss_df.columns), ss_df.columns[0])
             ss_samples = set(ss_df[col].astype(str).tolist())
             self.certified_sample_ids = all_found & ss_samples if all_found else ss_samples
         else:
@@ -264,7 +264,8 @@ class PipelineBenchmarkComparator:
         assert len(self.certified_sample_ids) in [63, 90], f"Expected 63 or 90 cohort samples, found {len(self.certified_sample_ids)}"
 
         # Project truthset onto the certified cohort
-        self.truth_certified = self.truth_df[self.truth_df['EGAF'].isin(self.certified_sample_ids)].copy().reset_index(drop=True)
+        truth_col = next((c for c in ['sample_id', 'sample', 'Sample', 'SampleID'] if c in self.truth_df.columns), self.truth_df.columns[-1])
+        self.truth_certified = self.truth_df[self.truth_df[truth_col].isin(self.certified_sample_ids)].copy().reset_index(drop=True)
         if len(self.certified_sample_ids) == 63:
             assert len(self.truth_certified) == 43, f"Expected 43 certified truth variants for 63 samples, found {len(self.truth_certified)}"
         elif len(self.certified_sample_ids) == 90:
@@ -324,11 +325,12 @@ class PipelineBenchmarkComparator:
         base_comp = os.path.join(self.pipeline_dir, 'control/balanced_truvari/evaluate-results/comparative')
         detection_matrix = np.zeros((len(self.truth_certified), len(callers)), dtype=int)
 
+        truth_col = next((c for c in ['sample_id', 'sample', 'Sample', 'SampleID'] if c in self.truth_certified.columns), self.truth_certified.columns[-1])
         for i, row in self.truth_certified.iterrows():
             chrom = str(row['CHR']).replace('chr', '')
             start = int(row['START'])
             end = int(row['STOP'])
-            sample = row['EGAF']
+            sample = row[truth_col]
 
             for j, c in enumerate(callers):
                 fpath = os.path.join(base_comp, f'1_raw_{c}_raw_Control_QC_TRUVARI_{sample}.{c.lower()}.cnv.bed')
@@ -559,8 +561,8 @@ class PipelineBenchmarkComparator:
         """
         Dimension 5: Empirical target coverage depth comparison (Mosdepth Consensus vs Control BED).
         """
-        ctrl_dirs = sorted(glob.glob(os.path.join(self.pipeline_dir, 'control/balanced_truvari/out_COVERAGE/EGAF*')))
-        mos_dirs = sorted(glob.glob(os.path.join(self.pipeline_dir, 'mosdepth/balanced_truvari/out_COVERAGE/EGAF*')))
+        ctrl_dirs = sorted([d for d in glob.glob(os.path.join(self.pipeline_dir, 'control/balanced_truvari/out_COVERAGE/*')) if os.path.isdir(d)])
+        mos_dirs = sorted([d for d in glob.glob(os.path.join(self.pipeline_dir, 'mosdepth/balanced_truvari/out_COVERAGE/*')) if os.path.isdir(d)])
 
         ctrl_files = {os.path.basename(d): glob.glob(os.path.join(d, '*.targetcoverage.cnn'))[0]
                       for d in ctrl_dirs if glob.glob(os.path.join(d, '*.targetcoverage.cnn'))}

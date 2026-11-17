@@ -1196,7 +1196,7 @@ def main():
     if cov_beds:
         sample_count = len(cov_beds)
     else:
-        sample_beds = glob.glob(os.path.join(results_dir, "evaluate-results/comparative/1_raw_CANOES_raw_*_EGAF*.cnv.bed"))
+        sample_beds = glob.glob(os.path.join(results_dir, "evaluate-results/comparative/1_raw_CANOES_raw_*.cnv.bed"))
         if sample_beds:
             sample_count = len(sample_beds)
         else:

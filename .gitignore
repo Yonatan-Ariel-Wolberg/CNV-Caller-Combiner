@@ -104,6 +104,13 @@ test_*.png
 *.info
 *.fam
 *.ped
+data/certified_reference_samples.txt
+data/qc_passed_samples.txt
+data/sample_qc_penalties.tsv
+data/dragen_plus_consensus_*.bed
+data/catboost/*.tsv
+data/catboost/*.vcf*
+data/catboost/*.txt
 
 # Local test configurations and submission scripts with cluster paths
 params/ddd-uk/

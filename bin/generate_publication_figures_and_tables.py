@@ -175,11 +175,12 @@ def build_caller_detection_matrix(results_dir, truth_csv="/home/ywolberg/ddduk-e
         os.path.abspath('data/samplesheet_bams.tsv')
     ]
     found_ss = next((s for s in ss_candidates if s and os.path.exists(s)), None)
+    truth_col = next((c for c in ['sample_id', 'sample', 'Sample', 'SampleID'] if c in truth_df.columns), truth_df.columns[-1])
     if found_ss:
         ss_df = pd.read_csv(found_ss, sep='\t')
-        col = next((c for c in ['sample', 'sample_id', 'Sample', 'SampleID', 'EGAF'] if c in ss_df.columns), ss_df.columns[0])
+        col = next((c for c in ['sample', 'sample_id', 'Sample', 'SampleID'] if c in ss_df.columns), ss_df.columns[0])
         ss_samples = set(ss_df[col].astype(str).tolist())
-        truth_cert = truth_df[truth_df['EGAF'].astype(str).isin(ss_samples)].copy()
+        truth_cert = truth_df[truth_df[truth_col].astype(str).isin(ss_samples)].copy()
     else:
         truth_cert = truth_df.copy()
 
@@ -196,7 +197,7 @@ def build_caller_detection_matrix(results_dir, truth_csv="/home/ywolberg/ddduk-e
         chrom = str(row['CHR']).replace('chr', '')
         start = int(row['START'])
         end = int(row['STOP'])
-        sample = str(row['EGAF'])
+        sample = str(row[truth_col])
 
         for j, c in enumerate(callers):
             matches = glob.glob(os.path.join(base_comp, f'1_raw_{c}_raw_*_{sample}*.bed'))

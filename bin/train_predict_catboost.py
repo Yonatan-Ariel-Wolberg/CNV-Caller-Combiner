@@ -106,7 +106,7 @@ def parse_args():
     parser.add_argument('--n-trials', type=int, default=30,
                         help="Cardinality of Optuna Bayesian optimization trials (default: 30).")
     parser.add_argument('--map-file', '--map_file', default=None,
-                        help="Optional sample ID mapping file (e.g. EGAF to EGAN).")
+                        help="Optional sample ID mapping file.")
     parser.add_argument('--eval-metric', choices=['PRAUC', 'F2', 'MCC'], default='PRAUC',
                         help="Primary optimization metric for tuning and feature pruning (default: PRAUC).")
     return parser.parse_args()

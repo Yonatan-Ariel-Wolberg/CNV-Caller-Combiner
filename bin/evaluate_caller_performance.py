@@ -9,7 +9,7 @@
 # -----------------------------------------------------------------------------
 # Evaluates candidate CNV predictions against benchmark truth annotations
 # taking into account:
-#   1. Sample ID Matching (exact sample identity; supports EGAF <-> EGAN mapping).
+#   1. Sample ID Matching (exact sample identity; supports sample ID translation mapping).
 #   2. CNV Copy-State Concordance (DEL matching DEL, DUP matching DUP).
 #   3. Target Capture Probe Overlap (intersection with physical exome bait intervals).
 #   4. Spatial Overlap (Bilateral reciprocal overlap, unilateral exome containment
@@ -41,7 +41,7 @@ def parse_args():
     parser.add_argument('--probes_bed', required=True,
                         help='Capture target BED file (CHR, START, STOP[, ...])')
     parser.add_argument('--map_file', '--map-file', default=None,
-                        help='Optional Sample ID mapping file (e.g. EGAF to EGAN)')
+                        help='Optional Sample ID mapping file')
     parser.add_argument('--reciprocal_overlap', type=float, default=0.50,
                         help='Minimum bilateral reciprocal overlap threshold (default: 0.50)')
     parser.add_argument('--unilateral_overlap', type=float, default=0.50,

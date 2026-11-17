@@ -228,7 +228,7 @@ def clean_prefix(c_type, s_stratum):
 
 def main():
     start_total = time.time()
-    map_file = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/DDDUK-MAP/EGAF-EGAN-ddduk.map"
+    map_file = os.environ.get("SAMPLE_MAP_FILE", "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/DDDUK-MAP/sample_mapping.map")
     truth_bed = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/hg38-ddduk-ega-cnv-truthset.bed"
     probes_ctrl_bed = "/dataG/ddd/data/resources/canoes/probes_sanger.bed"
     probes_mos_bed = "/spaces/ywolberg/qc-gated-cnv-combiner/mosdepth_consensus/consensus_bed/ddduk_karyotypic_consensus.bed"

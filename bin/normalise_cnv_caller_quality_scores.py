@@ -20,6 +20,8 @@
 #     Q_EXACT, SQ, QS, CNQ, GQ, etc.) to a universal baseline (default 100.0).
 # =============================================================================
 
+import os
+import sys
 import argparse
 import math
 import pysam

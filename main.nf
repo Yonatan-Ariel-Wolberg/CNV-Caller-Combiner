@@ -2101,7 +2101,7 @@ workflow {
             // Train the ML model (XGBoost/CatBoost) using features extraction outputs.
             // Required: --features_dir   (directory containing *_features.tsv files
             //                             for positive and negative instances)
-            //           --truth_labels   (csv containing EGAN_ID, CNV_ID, and True/False label)
+            //           --truth_labels   (csv containing sample_id, CNV_ID, and True/False label)
             // Optional: --probes_bed     (bed containing probes used to filter target regions)
             Channel.value(file(params.truth_labels))
                 .set { ch_truth }
