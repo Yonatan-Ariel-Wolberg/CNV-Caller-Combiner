@@ -1,0 +1,42 @@
+# ==============================================================================
+# Dockerfile: Dockerfile.denet
+# Description: Multi-stage OCI container for github.com/btraven00/denet
+#              (Rust CLI binary + Python bindings + denet-report HTML generator)
+#              for CNV-Caller-Combiner HPC process telemetry.
+# ==============================================================================
+
+FROM rust:slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    pkg-config \
+    libssl-dev \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN cargo install --locked denet
+
+FROM python:3.12-slim AS final
+
+LABEL org.opencontainers.image.title="cnv-caller-combiner-denet" \
+      org.opencontainers.image.description="Streaming process resource telemetry (CPU, RSS/VMEM, disk I/O, child tree) via github.com/btraven00/denet" \
+      org.opencontainers.image.authors="Yonatan Wolberg" \
+      org.opencontainers.image.source="https://github.com/btraven00/denet"
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+COPY --from=builder /usr/local/cargo/bin/denet /usr/local/bin/denet
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    procps \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir 'denet[report]' \
+    && mkdir -p /workspace && chmod 0777 /workspace
+
+WORKDIR /workspace
+ENTRYPOINT ["denet"]

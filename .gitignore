@@ -93,6 +93,8 @@ catboost_info/
 test_*.png
 
 # Protect confidential participant data, samplesheets, truth sets, and cluster mappings
+*EGAF*
+*EGAN*
 *samplesheet*.tsv
 *samplesheet*.csv
 *.samplesheet*

@@ -50,11 +50,80 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Assess CNV callset quality metrics.")
     parser.add_argument("--vcf-files", nargs="+", required=True, help="Input VCF file(s) or glob pattern.")
     parser.add_argument("--stage-name", required=True, help="Descriptive name of the pipeline callset stage.")
+    parser.add_argument("--stage-num", type=int, default=None, help="Stage sequence number across the 15-stage workflow (1-15).")
+    parser.add_argument("--previous-stage-summary", default=None, help="Path to previous stage quality summary file or JSON.")
+    parser.add_argument("--is-invariant-stage", action="store_true", default=False, help="Enforce non-decrease assertion (Delta N == 0, Delta Probes == 0).")
     parser.add_argument("--probes-bed", default=None, help="Target capture probes BED file.")
     parser.add_argument("--output-summary", required=True, help="Output text summary report path.")
     parser.add_argument("--output-csv", default=None, help="Optional detailed per-variant CSV path.")
     parser.add_argument("--output-json", default=None, help="Optional JSON summary path.")
     return parser.parse_args()
+
+
+def audit_stage_attrition(stage_current, stage_previous, stage_num, is_invariant_stage=False):
+    """
+    Audits probe and variant counts between sequential stages and verifies invariants.
+    """
+    v_curr = len(stage_current['variants']) if isinstance(stage_current.get('variants'), (list, set)) else int(stage_current.get('variants', 0))
+    p_curr = len(stage_current['probes']) if isinstance(stage_current.get('probes'), (list, set)) else int(stage_current.get('probes', 0))
+    v_prev = len(stage_previous['variants']) if isinstance(stage_previous.get('variants'), (list, set)) else int(stage_previous.get('variants', 0))
+    p_prev = len(stage_previous['probes']) if isinstance(stage_previous.get('probes'), (list, set)) else int(stage_previous.get('probes', 0))
+
+    attrition_variant_pct = ((v_prev - v_curr) / v_prev) * 100 if v_prev > 0 else 0.0
+    attrition_probe_pct   = ((p_prev - p_curr) / p_prev) * 100 if p_prev > 0 else 0.0
+
+    print(f"--- Stage {stage_num}: Attrition Audit ---")
+    print(f"  Variants: {v_prev:,} -> {v_curr:,} (Reduction: {attrition_variant_pct:.2f}%)")
+    print(f"  Probes:   {p_prev:,} -> {p_curr:,} (Reduction: {attrition_probe_pct:.2f}%)")
+
+    # Enforce strict non-decrease invariants
+    if is_invariant_stage:
+        assert v_curr == v_prev, (
+            f"INVARIANT VIOLATION at Stage {stage_num}: "
+            f"Variant count decreased from {v_prev} to {v_curr}!"
+        )
+        assert p_curr == p_prev, (
+            f"INVARIANT VIOLATION at Stage {stage_num}: "
+            f"Probe count decreased from {p_prev} to {p_curr}!"
+        )
+        print(f"  [PASSED] Invariant verified: 100% preservation across Stage {stage_num}.")
+
+    return {
+        'stage_num': stage_num,
+        'variants': v_curr,
+        'probes': p_curr,
+        'variant_attrition_pct': attrition_variant_pct,
+        'probe_attrition_pct': attrition_probe_pct,
+        'is_invariant_stage': is_invariant_stage
+    }
+
+
+def parse_previous_stage_metrics(filepath):
+    """Extracts variant count and total probe count from a previous stage report."""
+    if not filepath or not os.path.exists(filepath):
+        return None
+    counts = {'variants': 0, 'probes': 0}
+    try:
+        if filepath.endswith('.json'):
+            import json
+            with open(filepath, 'r') as f:
+                d = json.load(f)
+                counts['variants'] = d.get('total_calls', d.get('variants', 0))
+                counts['probes'] = d.get('total_probes', d.get('probes', 0))
+        else:
+            with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith('Total CNV Calls:'):
+                        counts['variants'] = int(line.split(':', 1)[1].replace(',', '').strip())
+                    elif line.startswith('Total Evaluated Probes:') or line.startswith('Total Footprint Probes:'):
+                        counts['probes'] = int(line.split(':', 1)[1].replace(',', '').strip())
+                    elif 'Variants:' in line and '->' in line:
+                        parts = line.split('->')
+                        counts['variants'] = int(parts[1].split('(')[0].replace(',', '').strip())
+    except Exception as e:
+        sys.stderr.write(f"Warning: Failed parsing previous summary {filepath}: {e}\n")
+    return counts
 
 
 def standardize_chrom(c):
@@ -454,6 +523,30 @@ Outlier Samples (>200 calls):   {tot_m['outlier_samples']}
 ================================================================================
 """
 
+    curr_probes_count = int(df['probes'].sum()) if 'probes' in df.columns else 0
+    stage_current = {'variants': total_cnvs, 'probes': curr_probes_count}
+    audit_telemetry = None
+
+    if args.previous_stage_summary:
+        stage_prev = parse_previous_stage_metrics(args.previous_stage_summary)
+        if stage_prev:
+            stage_num = args.stage_num if args.stage_num is not None else 0
+            audit_telemetry = audit_stage_attrition(
+                stage_current, stage_prev, stage_num, is_invariant_stage=args.is_invariant_stage
+            )
+            telemetry_block = f"""
+--------------------------------------------------------------------------------
+6. Multi-Stage Telemetry & Attrition Invariant Audit
+--------------------------------------------------------------------------------
+Stage Number:                   {stage_num}
+Previous Stage Variants:        {audit_telemetry['variants']:,}
+Current Stage Variants:         {total_cnvs:,} (Step Attrition: {audit_telemetry['variant_attrition_pct']:.2f}%)
+Current Stage Footprint Probes: {curr_probes_count:,} (Step Attrition: {audit_telemetry['probe_attrition_pct']:.2f}%)
+Invariant Verification:         {"[PASSED] Invariant Verified (Delta=0)" if args.is_invariant_stage else "Filtering Gate"}
+================================================================================
+"""
+            summary_text += telemetry_block
+
     with open(args.output_summary, "w", encoding="utf-8") as f:
         f.write(summary_text)
 
@@ -461,6 +554,25 @@ Outlier Samples (>200 calls):   {tot_m['outlier_samples']}
     if args.output_csv:
         export_df = df[["chrom", "pos", "end", "length", "svtype", "qual", "filter", "probes", "num_samples"]]
         export_df.to_csv(args.output_csv, index=False)
+
+    # Save structured JSON telemetry if requested
+    if args.output_json:
+        import json
+        json_data = {
+            "stage_name": args.stage_name,
+            "stage_num": args.stage_num,
+            "total_calls": total_cnvs,
+            "total_probes": curr_probes_count,
+            "deletions": del_m["count"],
+            "duplications": dup_m["count"],
+            "del_dup_ratio": del_dup_ratio if del_dup_ratio != float("inf") else None,
+            "median_size_bp": tot_m["len_median"],
+            "total_footprint_mb": tot_m["footprint_mb"],
+            "samples_evaluated": num_unique_samples,
+            "audit_telemetry": audit_telemetry
+        }
+        with open(args.output_json, "w", encoding="utf-8") as jf:
+            json.dump(json_data, jf, indent=2)
 
     print(summary_text)
 

@@ -1,0 +1,58 @@
+# ==============================================================================
+# Apptainer/Singularity Definition File: denet.def
+# Description: Multi-stage container wrapping github.com/btraven00/denet
+#              (Rust CLI binary + Python bindings + denet-report) for
+#              CNV-Caller-Combiner HPC resource telemetry.
+# ==============================================================================
+
+Bootstrap: docker
+From: rust:slim
+Stage: builder
+
+%post
+    apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        pkg-config \
+        libssl-dev \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+    cargo install --locked denet
+
+Bootstrap: docker
+From: python:3.12-slim
+Stage: final
+
+%files from builder
+    /usr/local/cargo/bin/denet /usr/local/bin/denet
+
+%labels
+    Author Yonatan Wolberg
+    Version 1.0.0
+    Software denet (https://github.com/btraven00/denet)
+    Description Streaming process resource telemetry container for CNV-Caller-Combiner
+
+%environment
+    export LANG=C.UTF-8
+    export LC_ALL=C.UTF-8
+    export PYTHONUNBUFFERED=1
+    export PYTHONDONTWRITEBYTECODE=1
+
+%post
+    apt-get update && apt-get install -y --no-install-recommends \
+        procps \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+    pip install --no-cache-dir --upgrade pip
+    pip install --no-cache-dir 'denet[report]'
+
+    mkdir -p /workspace
+    chmod 0777 /workspace
+
+%test
+    denet --version
+    python3 -c "import denet; print('denet Python bindings verified!')"
+
+%runscript
+    exec denet "$@"

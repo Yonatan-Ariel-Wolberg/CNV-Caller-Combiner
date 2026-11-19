@@ -85,3 +85,24 @@ jobs:
           image: ywolberg/cnv-caller-combiner:seenv-visualizer-1.0.0
           only-severities: critical,high
         continue-on-error: true
+
+      # ---------------------------------------------------
+      # 4. Build and push the denet Process Telemetry Image
+      # ---------------------------------------------------
+      - name: Build and push denet image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: containers/Dockerfile.denet
+          push: true
+          # FORMAT: username/repository_name:specific_tag
+          tags: |
+            ywolberg/cnv-caller-combiner:denet-1.0.0
+
+      - name: Scan denet image with Docker Scout
+        uses: docker/scout-action@v1
+        with:
+          command: quickview,cves
+          image: ywolberg/cnv-caller-combiner:denet-1.0.0
+          only-severities: critical,high
+        continue-on-error: true
