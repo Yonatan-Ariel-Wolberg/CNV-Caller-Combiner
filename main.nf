@@ -201,20 +201,21 @@ include { DENET_PROFILE_COMMAND; DENET_AGGREGATE_TELEMETRY } from './modules/tel
 workflow_mode = params.workflow
 params.test_size = params.get('test_size', -1)
 
-// Opt-in global denet process telemetry bootstrap (static musl binary extracted from denet.sif)
+// Opt-in global denet process telemetry bootstrap (static musl binary extracted from denet container)
 if (params.get('enable_denet_telemetry', false)) {
-    def denetBinFile = new File(params.get('denet_bin', "${projectDir}/bin/denet").toString())
-    def denetSifFile = new File(params.get('denet_container', "${projectDir}/containers/denet.sif").toString())
-    if ((!denetBinFile.exists() || !denetBinFile.canExecute()) && denetSifFile.exists()) {
+    def denetBinFile   = new File(params.get('denet_bin', "${projectDir}/bin/denet").toString())
+    def localSifFile   = new File("${projectDir}/containers/denet.sif")
+    def denetImageUri  = localSifFile.exists() ? localSifFile.absolutePath : params.get('denet_container', 'docker://ywolberg/cnv-caller-combiner:denet-1.0.0').toString()
+    if (!denetBinFile.exists() || !denetBinFile.canExecute()) {
         try {
             denetBinFile.parentFile?.mkdirs()
-            def extractProc = ['apptainer', 'exec', denetSifFile.absolutePath, 'cp', '/usr/local/bin/denet', denetBinFile.absolutePath].execute()
+            def extractProc = ['apptainer', 'exec', denetImageUri, 'cp', '/usr/local/bin/denet', denetBinFile.absolutePath].execute()
             extractProc.waitFor()
             if (extractProc.exitValue() == 0) {
                 denetBinFile.setExecutable(true, false)
             }
         } catch (Exception e) {
-            log.warn "[denet] Could not auto-extract static denet binary from ${denetSifFile}: ${e.message}"
+            log.warn "[denet] Could not auto-extract static denet binary from ${denetImageUri}: ${e.message}"
         }
     }
     if (params.outdir) {
