@@ -192,6 +192,7 @@ include {
 } from './modules/conversions/modules-conversions.nf'
 include { GENERATE_IGV_REPORT } from './modules/visualization/modules-igv.nf'
 include { SEENV_BUILD_COHORT_DB; SEENV_GENERATE_INFOGRAPHICS } from './modules/visualization/modules-seenv.nf'
+include { DENET_PROFILE_COMMAND; DENET_AGGREGATE_TELEMETRY } from './modules/telemetry/modules-denet.nf'
 
 
 // =====================================================================================
@@ -199,6 +200,32 @@ include { SEENV_BUILD_COHORT_DB; SEENV_GENERATE_INFOGRAPHICS } from './modules/v
 // =====================================================================================
 workflow_mode = params.workflow
 params.test_size = params.get('test_size', -1)
+
+// Opt-in global denet process telemetry bootstrap (static musl binary extracted from denet.sif)
+if (params.get('enable_denet_telemetry', false)) {
+    def denetBinFile = new File(params.get('denet_bin', "${projectDir}/bin/denet").toString())
+    def denetSifFile = new File(params.get('denet_container', "${projectDir}/containers/denet.sif").toString())
+    if ((!denetBinFile.exists() || !denetBinFile.canExecute()) && denetSifFile.exists()) {
+        try {
+            denetBinFile.parentFile?.mkdirs()
+            def extractProc = ['apptainer', 'exec', denetSifFile.absolutePath, 'cp', '/usr/local/bin/denet', denetBinFile.absolutePath].execute()
+            extractProc.waitFor()
+            if (extractProc.exitValue() == 0) {
+                denetBinFile.setExecutable(true, false)
+            }
+        } catch (Exception e) {
+            log.warn "[denet] Could not auto-extract static denet binary from ${denetSifFile}: ${e.message}"
+        }
+    }
+    if (params.outdir) {
+        new File("${params.outdir}/telemetry/denet/raw").mkdirs()
+    }
+    if (denetBinFile.exists() && denetBinFile.canExecute()) {
+        log.info "[denet] Global process telemetry ENABLED (binary=${denetBinFile}, interval=${params.get('denet_interval_ms', 500)}ms, outdir=${params.outdir}/telemetry/denet)"
+    } else {
+        log.warn "[denet] enable_denet_telemetry=true, but executable binary not found at ${denetBinFile}. Build containers/denet.sif or set --denet_bin."
+    }
+}
 
 // Harmonize probe / target BED aliases across all callers and evaluation workflows
 def resolved_probes = params.probes_bed ?: params.probes ?: params.targets ?: null
@@ -2167,6 +2194,34 @@ Please use one of the following options for workflows:
 // =====================================================================================
 // POST-CONSENSUS COHORT MERGING, ANNOTATION & EVALUATION
 // =====================================================================================
+
+workflow.onComplete {
+    if (params.get('enable_denet_telemetry', false) && params.outdir) {
+        def rawDir = new File("${params.outdir}/telemetry/denet/raw")
+        def outDir = new File("${params.outdir}/telemetry/denet")
+        def aggScript = new File("${projectDir}/bin/aggregate_denet_telemetry.py")
+        if (rawDir.exists() && aggScript.exists()) {
+            try {
+                def proc = [
+                    'python3',
+                    aggScript.absolutePath,
+                    '--input-dir', rawDir.absolutePath,
+                    '--outdir', outDir.absolutePath
+                ].execute()
+                def errBuf = new StringBuilder()
+                proc.consumeProcessErrorStream(errBuf)
+                proc.waitFor()
+                if (proc.exitValue() == 0) {
+                    log.info "[denet] Telemetry aggregation complete -> ${outDir}/denet_cohort_telemetry_summary.tsv & denet_process_rollup.tsv"
+                } else {
+                    log.warn "[denet] Telemetry aggregation exited with code ${proc.exitValue()}: ${errBuf}"
+                }
+            } catch (Exception e) {
+                log.warn "[denet] Failed to aggregate telemetry traces: ${e.message}"
+            }
+        }
+    }
+}
 
 
 
