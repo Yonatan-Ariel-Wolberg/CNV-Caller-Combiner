@@ -6,7 +6,7 @@
 # ==============================================================================
 
 Bootstrap: docker
-From: rust:1.83.0-slim-bookworm
+From: rust:1.100.1-slim-bookworm
 Stage: builder
 
 %post

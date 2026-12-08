@@ -30,10 +30,18 @@ jobs:
       - name: Run Python tests
         run: python -m pytest -q
 
-      - name: Install Nextflow
-        uses: nf-core/setup-nextflow@v2
+      - name: Set up Java
+        uses: actions/setup-java@v4
         with:
-          version: '25.10.2'
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Nextflow
+        run: |
+          curl -fsSL https://github.com/nextflow-io/nextflow/releases/download/v25.10.2/nextflow -o nextflow
+          chmod +x nextflow
+          sudo mv nextflow /usr/local/bin/nextflow
+          NXF_VER=25.10.2 nextflow -version
 
       - name: Check Nextflow syntax
         env:

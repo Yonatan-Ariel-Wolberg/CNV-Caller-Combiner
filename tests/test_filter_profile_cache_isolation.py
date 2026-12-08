@@ -155,9 +155,13 @@ class TestFilterProfileCacheContracts:
             "balanced": 0.45,
             "high_precision": 0.55,
         }
-        # 1. All 12 params/*/params-filter-*.json files
+        # 1. All params/*/params-filter-*.json files (12 with local gitignored params/ddd-uk/, 9 in public CI)
         json_files = sorted(glob.glob(str(REPO_ROOT / "params" / "*" / "params-filter-*.json")))
-        assert len(json_files) == 12, f"Expected 12 params-filter-*.json files, found {len(json_files)}"
+        has_ddd_uk = (REPO_ROOT / "params" / "ddd-uk").is_dir()
+        expected_count = 12 if has_ddd_uk else 9
+        assert len(json_files) == expected_count, (
+            f"Expected {expected_count} params-filter-*.json files, found {len(json_files)}"
+        )
         for jf in json_files:
             data = json.loads(Path(jf).read_text(encoding="utf-8"))
             prof = data["filter_profile"]

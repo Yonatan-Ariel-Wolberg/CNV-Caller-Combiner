@@ -4,6 +4,7 @@ Tests for bin/assess_callset_quality_metrics.py.
 """
 
 import os
+import sys
 import subprocess
 import pytest
 import pysam
@@ -54,7 +55,7 @@ def test_assess_callset_quality_metrics(tmp_path):
         f.write("chr1\t6000\t7000\n")
 
     cmd = [
-        os.path.join(REPO_ROOT, "test_env/bin/python3"),
+        sys.executable,
         ASSESS_SCRIPT,
         "--vcf-files", vcf1, vcf2,
         "--stage-name", "Test_Stage",
@@ -95,7 +96,7 @@ def test_assess_callset_empty_fallback(tmp_path):
     csv = str(tmp_path / "empty_metrics.csv")
 
     cmd = [
-        os.path.join(REPO_ROOT, "test_env/bin/python3"),
+        sys.executable,
         ASSESS_SCRIPT,
         "--vcf-files", empty_vcf,
         "--stage-name", "Empty_Stage",
@@ -142,7 +143,7 @@ def test_caller_aware_adaptive_sample_burden_disqualification(tmp_path):
 
     summary = str(tmp_path / "clamms_summary.txt")
     out_json = str(tmp_path / "clamms_summary.json")
-    py_exe = os.path.join(REPO_ROOT, "test_env/bin/python3")
+    py_exe = sys.executable
     if not os.path.exists(py_exe):
         py_exe = sys.executable
 
@@ -223,7 +224,7 @@ def test_aneuploidy_protection_hom_del_burst_and_opt_in_quarantine(tmp_path):
             _add_rec(vf, f"chr{(j % 6) + 10}", 20_000 * j, "DEL", {"POLARITY_NOISE": (0, 1)})
         _add_rec(vf, "chr16", 900_000, "DUP", {"POLARITY_NOISE": (0, 1)})
 
-    py_exe = os.path.join(REPO_ROOT, "test_env/bin/python3")
+    py_exe = sys.executable
     if not os.path.exists(py_exe):
         py_exe = sys.executable
 

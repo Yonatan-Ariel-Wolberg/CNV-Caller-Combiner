@@ -10,6 +10,7 @@ Validates:
 """
 
 import os
+import sys
 import subprocess
 import pysam
 import pytest
@@ -68,7 +69,7 @@ def test_catboost_training_single_caller_exomedepth(tmp_path):
 
     # 4. Run train_predict_catboost.py
     cmd = [
-        os.path.join(REPO_ROOT, "test_env/bin/python3"),
+        sys.executable,
         CATBOOST_SCRIPT,
         "--features-dir", str(feat_dir),
         "--vcf-dir", str(vcf_dir),
@@ -113,7 +114,7 @@ def test_catboost_multi_caller_combinations(tmp_path):
     create_mock_vcf(vcf_path, [("chr1", 1000, 2000, "DEL"), ("chr1", 8000, 9000, "DEL")], "SAMPLE_002")
 
     cmd = [
-        os.path.join(REPO_ROOT, "test_env/bin/python3"),
+        sys.executable,
         CATBOOST_SCRIPT,
         "--features-dir", str(feat_dir),
         "--vcf-dir", str(vcf_dir),
@@ -159,7 +160,7 @@ def test_catboost_works_with_survivor_and_truvari_vcf(tmp_path):
     create_mock_vcf(truvari_vcf, [("chr1", 3000, 4000, "DEL")], "SAMPLE_003")
 
     cmd = [
-        os.path.join(REPO_ROOT, "test_env/bin/python3"),
+        sys.executable,
         CATBOOST_SCRIPT,
         "--features-dir", str(feat_dir),
         "--vcf-dir", str(vcf_dir),
@@ -198,7 +199,7 @@ def test_catboost_excludes_breakpoint_refinement_flags(tmp_path):
     create_mock_vcf(vcf_path, [("chr1", 1000, 2000, "DEL"), ("chr1", 5000, 6000, "DEL")], "SAMPLE_004")
 
     cmd = [
-        os.path.join(REPO_ROOT, "test_env/bin/python3"),
+        sys.executable,
         CATBOOST_SCRIPT,
         "--features-dir", str(feat_dir),
         "--vcf-dir", str(vcf_dir),

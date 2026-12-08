@@ -7,7 +7,7 @@
 
 ARG DENET_VERSION=0.11.2
 
-FROM rust:1.83.0-slim-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
 
 ARG DENET_VERSION
 

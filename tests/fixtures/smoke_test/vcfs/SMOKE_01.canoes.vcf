@@ -1,0 +1,12 @@
+##fileformat=VCFv4.2
+##contig=<ID=chr22,length=50818468>
+##ALT=<ID=DEL,Description="Deletion">
+##ALT=<ID=DUP,Description="Duplication">
+##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type of structural variant">
+##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the variant">
+##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="Difference in length between REF and ALT alleles">
+##INFO=<ID=Q_SOME,Number=1,Type=Float,Description="CANOES Phred-scaled quality score">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	SMOKE_01
+chr22	18900000	SMOKE_DEL_1	N	<DEL>	85	PASS	SVTYPE=DEL;END=18925000;SVLEN=-25000;Q_SOME=85	GT	0/1
+chr22	21100000	SMOKE_DUP_1	N	<DUP>	72	PASS	SVTYPE=DUP;END=21140000;SVLEN=40000;Q_SOME=72	GT	0/1

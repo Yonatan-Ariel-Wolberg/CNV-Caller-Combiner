@@ -23,6 +23,7 @@ Validates that nextflow.config is correctly configured for:
 
 import os
 import re
+import pytest
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 NEXTFLOW_CONFIG = os.path.join(REPO_ROOT, 'nextflow.config')
@@ -683,11 +684,13 @@ class TestParamsWitsJson:
 
     def test_wits_xhmm_params_use_datag_xhmm_conf(self):
         """All Wits XHMM templates must point xhmm_conf to the shared /dataG resource."""
-        for filename in (
+        filenames = [
             'params-xhmm-wits.json',
             'params-xhmm-wits-ddd-africa.json',
-            'params-xhmm-wits-ddd-uk.json',
-        ):
+        ]
+        if os.path.isdir(os.path.join(REPO_ROOT, 'params', 'ddd-uk')):
+            filenames.append('params-xhmm-wits-ddd-uk.json')
+        for filename in filenames:
             data = self._read_json(filename)
             assert data.get('xhmm_conf') == WITS_XHMM_CONF, (
                 f"{filename} must set 'xhmm_conf' to the shared Wits XHMM params "
@@ -724,9 +727,12 @@ class TestRegionalWitsExampleParams:
             return json.load(fh)
 
     def test_all_regional_wits_example_files_exist(self):
-        """Each Wits workflow must have ddd-africa and ddd-uk example params files."""
+        """Each Wits workflow must have ddd-africa (and local gitignored ddd-uk when present) example params files."""
+        regions = ["ddd-africa"]
+        if os.path.isdir(os.path.join(REPO_ROOT, 'params', 'ddd-uk')):
+            regions.append("ddd-uk")
         for wf in WITS_WORKFLOWS:
-            for region in ("ddd-africa", "ddd-uk"):
+            for region in regions:
                 filename = f'params-{wf}-wits-{region}.json'
                 path = os.path.join(REPO_ROOT, 'params', region, filename)
                 assert os.path.isfile(path), (
@@ -743,6 +749,10 @@ class TestRegionalWitsExampleParams:
         assert self._read_json('params-gatk-gcnv-wits-ddd-africa.json').get('samples_path') == DDD_AFRICA_BAM_GLOB
         assert self._read_json('params-icav2-dragen-wits-ddd-africa.json').get('cramFilePairsUploadPath') == DDD_AFRICA_DRAGEN_D3S_GLOB
 
+    @pytest.mark.skipif(
+        not os.path.isdir(os.path.join(REPO_ROOT, 'params', 'ddd-uk')),
+        reason="Local gitignored params/ddd-uk/ is excluded from public CI checkouts",
+    )
     def test_ddd_uk_examples_point_to_ddd_uk_inputs_only(self):
         """DDD-UK examples should reference DDD_UK_DATA paths where applicable."""
         assert self._read_json('params-canoes-wits-ddd-uk.json').get('samplesheet_bams') == DDD_UK_TOPLEVEL_SAMPLESHEET
@@ -772,9 +782,12 @@ class TestParamsDirectoryLayout:
     """Required params subdirectories for regional/general template organization."""
 
     def test_required_params_subdirectories_exist(self):
-        """params must include ddd-africa, ddd-uk, wits, and general directories."""
+        """params must include ddd-africa, wits, and general (plus local gitignored ddd-uk when present)."""
         params_root = os.path.join(REPO_ROOT, 'params')
-        for dirname in ('ddd-africa', 'ddd-uk', 'wits', 'general'):
+        expected_dirs = ['ddd-africa', 'wits', 'general']
+        if os.path.isdir(os.path.join(params_root, 'ddd-uk')):
+            expected_dirs.append('ddd-uk')
+        for dirname in expected_dirs:
             path = os.path.join(params_root, dirname)
             assert os.path.isdir(path), (
                 f"params/{dirname} must exist"
@@ -789,8 +802,11 @@ class TestParamsDirectoryLayout:
             if f.startswith('params') and f.endswith('.json')
         )
         assert general_files, "params/general must contain params*.json templates"
+        targets = ['wits', 'ddd-africa']
+        if os.path.isdir(os.path.join(params_root, 'ddd-uk')):
+            targets.append('ddd-uk')
         for filename in general_files:
-            for target in ('wits', 'ddd-africa', 'ddd-uk'):
+            for target in targets:
                 target_path = os.path.join(params_root, target, filename)
                 assert os.path.isfile(target_path), (
                     f"params/{target}/{filename} must exist because "

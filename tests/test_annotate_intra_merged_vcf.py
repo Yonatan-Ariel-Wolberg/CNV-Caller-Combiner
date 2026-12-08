@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import sys
 import subprocess
 import pysam
 import pytest
@@ -78,7 +79,7 @@ def test_annotate_intra_merged_vcf_creates_format_tools(tmp_path):
 
     # 4. Run annotate_intra_merged_vcf.py
     cmd = [
-        os.path.join(REPO_ROOT, "test_env/bin/python3"),
+        sys.executable,
         ANNOTATE_SCRIPT,
         "--input-vcf", in_vcf_path,
         "--output-vcf", out_vcf_path,

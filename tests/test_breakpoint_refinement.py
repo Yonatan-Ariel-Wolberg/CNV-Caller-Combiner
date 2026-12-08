@@ -12,6 +12,7 @@ Comprehensive test suite verifying:
 """
 
 import os
+import sys
 import sqlite3
 import subprocess
 import pysam
@@ -20,7 +21,7 @@ import pytest
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 REFINE_SCRIPT = os.path.join(REPO_ROOT, "bin", "refine_breakpoints.py")
 DB_SCRIPT = os.path.join(REPO_ROOT, "bin", "build_cohort_feature_database.py")
-PYTHON_EXEC = os.path.join(REPO_ROOT, "test_env", "bin", "python3")
+PYTHON_EXEC = sys.executable
 
 
 def create_consensus_vcf(filepath, records):

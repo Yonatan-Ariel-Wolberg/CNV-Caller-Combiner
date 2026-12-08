@@ -156,3 +156,10 @@ results_smoke_test/
 benchmarks/denet_live_probe/raw/
 *.denet.jsonl
 sbatch/run_ddd_africa_*.sbatch
+
+# Always track self-contained synthetic chr22 smoke-test fixtures (overriding *.vcf / *sex*info*)
+!tests/fixtures/
+!tests/fixtures/smoke_test/
+!tests/fixtures/smoke_test/sexinfo.tsv
+!tests/fixtures/smoke_test/vcfs/
+!tests/fixtures/smoke_test/vcfs/*.vcf

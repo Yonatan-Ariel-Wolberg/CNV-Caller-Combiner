@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import sys
 import sqlite3
 import subprocess
 import pysam
@@ -84,7 +85,7 @@ def test_build_cohort_feature_database(tmp_path):
 
     # 5. Run build_cohort_feature_database.py
     cmd = [
-        os.path.join(REPO_ROOT, "test_env/bin/python3"),
+        sys.executable,
         DB_SCRIPT,
         "--cohort-vcf", cohort_vcf,
         "--sample-features-list", features_tsv,
@@ -210,7 +211,7 @@ def test_build_cohort_feature_database_single_caller_exomedepth(tmp_path):
 
     # 5. Run build_cohort_feature_database.py
     cmd = [
-        os.path.join(REPO_ROOT, "test_env/bin/python3"),
+        sys.executable,
         DB_SCRIPT,
         "--cohort-vcf", cohort_vcf,
         "--sample-features-list", features_tsv,
