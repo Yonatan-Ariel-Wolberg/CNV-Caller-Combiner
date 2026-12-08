@@ -39,6 +39,20 @@ import os
 import sys
 
 
+# --- Shared CNV-Caller-Combiner error-handling & CNV_DEBUG=1 diagnostics ---
+try:
+    _bin_dir = str(__import__('pathlib').Path(__file__).resolve().parent)
+    if _bin_dir not in __import__('sys').path:
+        __import__('sys').path.insert(0, _bin_dir)
+    from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
+except Exception:
+    def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
+            __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
+    def _cnv_run_diag(fn, *_a, **_kw):
+        return fn() or 0
+# ---------------------------------------------------------------------------
+
 def _open_vcf(path):
     """
     Return a file handle that reads the VCF regardless of compression.
@@ -113,49 +127,94 @@ def vcf_to_bed(vcf_path, output_path, sample_id_override=None):
             except (ValueError, TypeError):
                 continue
             start = max(0, pos - 1)         # convert to 0-based coordinate for BED (invariant: start >= 0)
-            alt   = cols[4].strip('<>')   # strip brackets to normalize, e.g. <DEL> → DEL
+            ref   = cols[3] if len(cols) > 3 else 'N'
+            raw_alt = cols[4]
+            alt_alleles = [a.strip() for a in raw_alt.split(',')] if raw_alt else ['']
             info  = cols[7] if len(cols) > 7 else ''
 
-            # Normalize and derive CNV type from ALT allele field
-            alt_upper = alt.upper()
-            if alt_upper in ('DEL', 'DUP') or alt_upper.startswith('DEL') or alt_upper.startswith('DUP'):
-                default_cnv_type = 'DEL' if 'DEL' in alt_upper else 'DUP'
-            elif alt_upper.startswith('CN'):
-                try:
-                    cn_val = int(alt_upper.replace('CN', ''))
-                    if cn_val < 2:
-                        default_cnv_type = 'DEL'
-                    elif cn_val > 2:
-                        default_cnv_type = 'DUP'
-                    else:
-                        default_cnv_type = 'CNV'
-                except Exception:
-                    default_cnv_type = 'CNV'
-            else:
-                default_cnv_type = 'CNV'
-
-            # Extract END coordinate and SVLEN from INFO field
+            # Extract SVTYPE, END, and SVLEN from INFO field (inspect INFO/SVTYPE FIRST; AUD-084)
             end_val = None
             svlen_val = None
+            info_svtype = None
             for token in info.split(';'):
                 if token.startswith('END='):
                     try:
-                        end_val = int(token.split('=', 1)[1])
-                    except (ValueError, IndexError):
-                        pass
+                        end_val = int(token.split('=', 1)[1].split(',')[0])
+                    except (ValueError, IndexError) as _exc:
+                        _cnv_log_suppressed("vcf_to_bed.py:158", _exc)
                 elif token.startswith('SVLEN='):
                     try:
-                        svlen_val = abs(int(token.split('=', 1)[1]))
-                    except (ValueError, IndexError):
-                        pass
+                        svlen_val = abs(int(token.split('=', 1)[1].split(',')[0]))
+                    except (ValueError, IndexError) as _exc:
+                        _cnv_log_suppressed("vcf_to_bed.py:163", _exc)
+                elif token.startswith('SVTYPE='):
+                    info_svtype = token.split('=', 1)[1].split(',')[0].strip().upper()
 
-            # If END is missing or collapsed to POS (e.g. breakend junction), recover span from SVLEN
-            if svlen_val and (end_val is None or abs(end_val - pos) <= 10):
+            def _infer_type_from_allele(allele_str, ref_str):
+                a_clean = allele_str.strip('<>').upper()
+                if a_clean in ('DEL', 'DUP') or a_clean.startswith('DEL') or a_clean.startswith('DUP'):
+                    return 'DEL' if 'DEL' in a_clean else 'DUP'
+                if a_clean.startswith('CN'):
+                    try:
+                        cn_val = int(a_clean.replace('CN', '').split(':')[0])
+                        if cn_val < 2:
+                            return 'DEL'
+                        if cn_val > 2:
+                            return 'DUP'
+                    except Exception:
+                        pass
+                # Sequence-resolved SV fallback (DRAGEN-SV / SvABA explicit DNA alleles; AUD-084)
+                if allele_str and not allele_str.startswith('<') and allele_str != '.' and ref_str and ref_str != '.':
+                    if len(ref_str) > len(allele_str):
+                        return 'DEL'
+                    if len(allele_str) > len(ref_str):
+                        return 'DUP'
+                return 'CNV'
+
+            # Priority: (1) INFO/SVTYPE, (2) ALT symbolic/sequence-resolved allele (AUD-084)
+            default_cnv_type = 'CNV'
+            if info_svtype:
+                if 'DEL' in info_svtype:
+                    default_cnv_type = 'DEL'
+                elif 'DUP' in info_svtype:
+                    default_cnv_type = 'DUP'
+            if default_cnv_type == 'CNV':
+                default_cnv_type = _infer_type_from_allele(alt_alleles[0], ref)
+
+            # Determine 0-based half-open BED end coordinate cleanly (AUD-084)
+            if end_val is not None and end_val > pos:
+                end = end_val
+            elif svlen_val and svlen_val > 0:
                 end = start + svlen_val
+            elif len(ref) > 1 and not raw_alt.startswith('<'):
+                end = max(start + 1, pos + len(ref) - 1)
             elif end_val is not None:
                 end = max(start + 1, end_val)
             else:
                 end = start + 1
+
+            def _resolve_gt_carrier_type(gt_str, ty_str):
+                gt_clean = (gt_str or '').strip()
+                gt_tokens = [tok.strip() for tok in gt_clean.replace('|', '/').split('/') if tok.strip()]
+                # Explicit homozygous-reference GT (0, 0/0, 0|0) is ALWAYS a non-carrier, even if stale TY exists
+                if gt_tokens and all(tok == '0' for tok in gt_tokens):
+                    return False, default_cnv_type
+                alleles_called = [int(tok) for tok in gt_tokens if tok.isdigit() and int(tok) > 0]
+                if not alleles_called:
+                    # Only fall back to SURVIVOR FORMAT/TY when GT is missing ('.', './.', '.|.', '')
+                    if ty_str in ('DEL', 'DUP') and (not gt_tokens or all(tok == '.' for tok in gt_tokens)):
+                        return True, ty_str
+                    return False, default_cnv_type
+                # Multi-allelic GT resolution (e.g. ALT=<DEL>,<DUP>, GT=2 -> DUP; AUD-084)
+                if len(alt_alleles) > 1:
+                    alt_idx = alleles_called[0] - 1
+                    if 0 <= alt_idx < len(alt_alleles):
+                        inferred = _infer_type_from_allele(alt_alleles[alt_idx], ref)
+                        if inferred in ('DEL', 'DUP'):
+                            return True, inferred
+                if ty_str in ('DEL', 'DUP'):
+                    return True, ty_str
+                return True, default_cnv_type
 
             # Multi-sample cohort VCF handling (N > 1 samples)
             if len(header_samples) > 1 and len(cols) >= 9 + len(header_samples):
@@ -169,32 +228,27 @@ def vcf_to_bed(vcf_path, output_path, sample_id_override=None):
                     gt = parts[gt_idx] if (gt_idx >= 0 and gt_idx < len(parts)) else '.'
                     ty = parts[ty_idx] if (ty_idx >= 0 and ty_idx < len(parts)) else ''
 
-                    is_carrier = False
-                    if gt not in ('./.', '.', '0/0', '0', '0|0') and any(c in gt for c in '1234'):
-                        is_carrier = True
-                    elif ty in ('DEL', 'DUP'):
-                        is_carrier = True
-
+                    is_carrier, c_type = _resolve_gt_carrier_type(gt, ty)
                     if is_carrier:
-                        c_type = ty if ty in ('DEL', 'DUP') else default_cnv_type
                         target_sample = sample_id_override or s_name
                         records.append((chrom, start, end, c_type, target_sample))
             else:
                 # Single-sample VCF handling
                 s_name = sample_id_override or (header_samples[0] if header_samples else os.path.basename(vcf_path).split('.')[0])
-                # If FORMAT is present, verify non-ref genotype if possible
                 is_carrier = True
+                c_type = default_cnv_type
                 if len(cols) >= 10:
                     fmt_keys = cols[8].split(':')
                     gt_idx = fmt_keys.index('GT') if 'GT' in fmt_keys else -1
+                    ty_idx = fmt_keys.index('TY') if 'TY' in fmt_keys else -1
                     if gt_idx >= 0:
                         parts = cols[9].split(':')
                         gt = parts[gt_idx] if gt_idx < len(parts) else '.'
-                        if gt in ('./.', '.', '0/0', '0', '0|0'):
-                            is_carrier = False
+                        ty = parts[ty_idx] if (ty_idx >= 0 and ty_idx < len(parts)) else ''
+                        is_carrier, c_type = _resolve_gt_carrier_type(gt, ty)
 
                 if is_carrier:
-                    records.append((chrom, start, end, default_cnv_type, s_name))
+                    records.append((chrom, start, end, c_type, s_name))
 
     # Write the records out to the output path in tab-separated BED format
     with open(output_path, 'w') as out:
@@ -218,5 +272,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
-
+    __import__("sys").exit(_cnv_run_diag(main, "vcf_to_bed.py"))

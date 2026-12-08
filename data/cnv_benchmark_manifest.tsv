@@ -192,7 +192,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 191	Cohort QC Enabled	1	Suite A2	Control	Balanced	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 192	Cohort QC Enabled	1	Suite A2	Control	Balanced	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 193	Cohort QC Enabled	1	Suite A2	Control	Balanced	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-194	Cohort QC Enabled	1	Suite A2	Control	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+194	Cohort QC Enabled	1	Suite A2	Control	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 195	Cohort QC Enabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	1	Ensemble	CANOES	1	1
 196	Cohort QC Enabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	2	Ensemble	CLAMMS	1	1
 197	Cohort QC Enabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -386,7 +386,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 385	Cohort QC Enabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 386	Cohort QC Enabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 387	Cohort QC Enabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-388	Cohort QC Enabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+388	Cohort QC Enabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 389	Cohort QC Enabled	3	Suite A6	Control	High Precision	SURVIVOR	1	Ensemble	CANOES	1	1
 390	Cohort QC Enabled	3	Suite A6	Control	High Precision	SURVIVOR	2	Ensemble	CLAMMS	1	1
 391	Cohort QC Enabled	3	Suite A6	Control	High Precision	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -580,7 +580,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 579	Cohort QC Enabled	3	Suite A6	Control	High Precision	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 580	Cohort QC Enabled	3	Suite A6	Control	High Precision	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 581	Cohort QC Enabled	3	Suite A6	Control	High Precision	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-582	Cohort QC Enabled	3	Suite A6	Control	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+582	Cohort QC Enabled	3	Suite A6	Control	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 583	Cohort QC Enabled	4	Suite A1	Control	Balanced	Truvari	1	Ensemble	CANOES	1	1
 584	Cohort QC Enabled	4	Suite A1	Control	Balanced	Truvari	2	Ensemble	CLAMMS	1	1
 585	Cohort QC Enabled	4	Suite A1	Control	Balanced	Truvari	3	Ensemble	XHMM	1	1
@@ -774,7 +774,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 773	Cohort QC Enabled	4	Suite A1	Control	Balanced	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 774	Cohort QC Enabled	4	Suite A1	Control	Balanced	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 775	Cohort QC Enabled	4	Suite A1	Control	Balanced	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-776	Cohort QC Enabled	4	Suite A1	Control	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+776	Cohort QC Enabled	4	Suite A1	Control	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 777	Cohort QC Enabled	5	Suite A3	Control	Max Sensitivity	Truvari	1	Ensemble	CANOES	1	1
 778	Cohort QC Enabled	5	Suite A3	Control	Max Sensitivity	Truvari	2	Ensemble	CLAMMS	1	1
 779	Cohort QC Enabled	5	Suite A3	Control	Max Sensitivity	Truvari	3	Ensemble	XHMM	1	1
@@ -968,7 +968,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 967	Cohort QC Enabled	5	Suite A3	Control	Max Sensitivity	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 968	Cohort QC Enabled	5	Suite A3	Control	Max Sensitivity	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 969	Cohort QC Enabled	5	Suite A3	Control	Max Sensitivity	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-970	Cohort QC Enabled	5	Suite A3	Control	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+970	Cohort QC Enabled	5	Suite A3	Control	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 971	Cohort QC Enabled	6	Suite A5	Control	High Precision	Truvari	1	Ensemble	CANOES	1	1
 972	Cohort QC Enabled	6	Suite A5	Control	High Precision	Truvari	2	Ensemble	CLAMMS	1	1
 973	Cohort QC Enabled	6	Suite A5	Control	High Precision	Truvari	3	Ensemble	XHMM	1	1
@@ -1162,7 +1162,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 1161	Cohort QC Enabled	6	Suite A5	Control	High Precision	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 1162	Cohort QC Enabled	6	Suite A5	Control	High Precision	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 1163	Cohort QC Enabled	6	Suite A5	Control	High Precision	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-1164	Cohort QC Enabled	6	Suite A5	Control	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+1164	Cohort QC Enabled	6	Suite A5	Control	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 1165	Cohort QC Enabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	1	Ensemble	CANOES	1	1
 1166	Cohort QC Enabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	2	Ensemble	CLAMMS	1	1
 1167	Cohort QC Enabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -1356,7 +1356,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 1355	Cohort QC Enabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 1356	Cohort QC Enabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 1357	Cohort QC Enabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-1358	Cohort QC Enabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+1358	Cohort QC Enabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 1359	Cohort QC Enabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	1	Ensemble	CANOES	1	1
 1360	Cohort QC Enabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	2	Ensemble	CLAMMS	1	1
 1361	Cohort QC Enabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -1550,7 +1550,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 1549	Cohort QC Enabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 1550	Cohort QC Enabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 1551	Cohort QC Enabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-1552	Cohort QC Enabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+1552	Cohort QC Enabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 1553	Cohort QC Enabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	1	Ensemble	CANOES	1	1
 1554	Cohort QC Enabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	2	Ensemble	CLAMMS	1	1
 1555	Cohort QC Enabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -1744,7 +1744,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 1743	Cohort QC Enabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 1744	Cohort QC Enabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 1745	Cohort QC Enabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-1746	Cohort QC Enabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+1746	Cohort QC Enabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 1747	Cohort QC Enabled	10	Suite B1	Mosdepth	Balanced	Truvari	1	Ensemble	CANOES	1	1
 1748	Cohort QC Enabled	10	Suite B1	Mosdepth	Balanced	Truvari	2	Ensemble	CLAMMS	1	1
 1749	Cohort QC Enabled	10	Suite B1	Mosdepth	Balanced	Truvari	3	Ensemble	XHMM	1	1
@@ -1938,7 +1938,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 1937	Cohort QC Enabled	10	Suite B1	Mosdepth	Balanced	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 1938	Cohort QC Enabled	10	Suite B1	Mosdepth	Balanced	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 1939	Cohort QC Enabled	10	Suite B1	Mosdepth	Balanced	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-1940	Cohort QC Enabled	10	Suite B1	Mosdepth	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+1940	Cohort QC Enabled	10	Suite B1	Mosdepth	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 1941	Cohort QC Enabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	1	Ensemble	CANOES	1	1
 1942	Cohort QC Enabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	2	Ensemble	CLAMMS	1	1
 1943	Cohort QC Enabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	3	Ensemble	XHMM	1	1
@@ -2132,7 +2132,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 2131	Cohort QC Enabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 2132	Cohort QC Enabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 2133	Cohort QC Enabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-2134	Cohort QC Enabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+2134	Cohort QC Enabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 2135	Cohort QC Enabled	12	Suite B5	Mosdepth	High Precision	Truvari	1	Ensemble	CANOES	1	1
 2136	Cohort QC Enabled	12	Suite B5	Mosdepth	High Precision	Truvari	2	Ensemble	CLAMMS	1	1
 2137	Cohort QC Enabled	12	Suite B5	Mosdepth	High Precision	Truvari	3	Ensemble	XHMM	1	1
@@ -2326,7 +2326,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 2325	Cohort QC Enabled	12	Suite B5	Mosdepth	High Precision	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 2326	Cohort QC Enabled	12	Suite B5	Mosdepth	High Precision	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 2327	Cohort QC Enabled	12	Suite B5	Mosdepth	High Precision	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-2328	Cohort QC Enabled	12	Suite B5	Mosdepth	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+2328	Cohort QC Enabled	12	Suite B5	Mosdepth	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 2329	Cohort QC Disabled	1	Suite A2	Control	Balanced	SURVIVOR	1	Ensemble	CANOES	1	1
 2330	Cohort QC Disabled	1	Suite A2	Control	Balanced	SURVIVOR	2	Ensemble	CLAMMS	1	1
 2331	Cohort QC Disabled	1	Suite A2	Control	Balanced	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -2520,7 +2520,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 2519	Cohort QC Disabled	1	Suite A2	Control	Balanced	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 2520	Cohort QC Disabled	1	Suite A2	Control	Balanced	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 2521	Cohort QC Disabled	1	Suite A2	Control	Balanced	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-2522	Cohort QC Disabled	1	Suite A2	Control	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+2522	Cohort QC Disabled	1	Suite A2	Control	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 2523	Cohort QC Disabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	1	Ensemble	CANOES	1	1
 2524	Cohort QC Disabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	2	Ensemble	CLAMMS	1	1
 2525	Cohort QC Disabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -2714,7 +2714,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 2713	Cohort QC Disabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 2714	Cohort QC Disabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 2715	Cohort QC Disabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-2716	Cohort QC Disabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+2716	Cohort QC Disabled	2	Suite A4	Control	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 2717	Cohort QC Disabled	3	Suite A6	Control	High Precision	SURVIVOR	1	Ensemble	CANOES	1	1
 2718	Cohort QC Disabled	3	Suite A6	Control	High Precision	SURVIVOR	2	Ensemble	CLAMMS	1	1
 2719	Cohort QC Disabled	3	Suite A6	Control	High Precision	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -2908,7 +2908,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 2907	Cohort QC Disabled	3	Suite A6	Control	High Precision	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 2908	Cohort QC Disabled	3	Suite A6	Control	High Precision	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 2909	Cohort QC Disabled	3	Suite A6	Control	High Precision	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-2910	Cohort QC Disabled	3	Suite A6	Control	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+2910	Cohort QC Disabled	3	Suite A6	Control	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 2911	Cohort QC Disabled	4	Suite A1	Control	Balanced	Truvari	1	Ensemble	CANOES	1	1
 2912	Cohort QC Disabled	4	Suite A1	Control	Balanced	Truvari	2	Ensemble	CLAMMS	1	1
 2913	Cohort QC Disabled	4	Suite A1	Control	Balanced	Truvari	3	Ensemble	XHMM	1	1
@@ -3102,7 +3102,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 3101	Cohort QC Disabled	4	Suite A1	Control	Balanced	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 3102	Cohort QC Disabled	4	Suite A1	Control	Balanced	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 3103	Cohort QC Disabled	4	Suite A1	Control	Balanced	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-3104	Cohort QC Disabled	4	Suite A1	Control	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+3104	Cohort QC Disabled	4	Suite A1	Control	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 3105	Cohort QC Disabled	5	Suite A3	Control	Max Sensitivity	Truvari	1	Ensemble	CANOES	1	1
 3106	Cohort QC Disabled	5	Suite A3	Control	Max Sensitivity	Truvari	2	Ensemble	CLAMMS	1	1
 3107	Cohort QC Disabled	5	Suite A3	Control	Max Sensitivity	Truvari	3	Ensemble	XHMM	1	1
@@ -3296,7 +3296,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 3295	Cohort QC Disabled	5	Suite A3	Control	Max Sensitivity	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 3296	Cohort QC Disabled	5	Suite A3	Control	Max Sensitivity	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 3297	Cohort QC Disabled	5	Suite A3	Control	Max Sensitivity	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-3298	Cohort QC Disabled	5	Suite A3	Control	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+3298	Cohort QC Disabled	5	Suite A3	Control	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 3299	Cohort QC Disabled	6	Suite A5	Control	High Precision	Truvari	1	Ensemble	CANOES	1	1
 3300	Cohort QC Disabled	6	Suite A5	Control	High Precision	Truvari	2	Ensemble	CLAMMS	1	1
 3301	Cohort QC Disabled	6	Suite A5	Control	High Precision	Truvari	3	Ensemble	XHMM	1	1
@@ -3490,7 +3490,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 3489	Cohort QC Disabled	6	Suite A5	Control	High Precision	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 3490	Cohort QC Disabled	6	Suite A5	Control	High Precision	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 3491	Cohort QC Disabled	6	Suite A5	Control	High Precision	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-3492	Cohort QC Disabled	6	Suite A5	Control	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+3492	Cohort QC Disabled	6	Suite A5	Control	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 3493	Cohort QC Disabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	1	Ensemble	CANOES	1	1
 3494	Cohort QC Disabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	2	Ensemble	CLAMMS	1	1
 3495	Cohort QC Disabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -3684,7 +3684,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 3683	Cohort QC Disabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 3684	Cohort QC Disabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 3685	Cohort QC Disabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-3686	Cohort QC Disabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+3686	Cohort QC Disabled	7	Suite B2	Mosdepth	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 3687	Cohort QC Disabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	1	Ensemble	CANOES	1	1
 3688	Cohort QC Disabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	2	Ensemble	CLAMMS	1	1
 3689	Cohort QC Disabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -3878,7 +3878,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 3877	Cohort QC Disabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 3878	Cohort QC Disabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 3879	Cohort QC Disabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-3880	Cohort QC Disabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+3880	Cohort QC Disabled	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 3881	Cohort QC Disabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	1	Ensemble	CANOES	1	1
 3882	Cohort QC Disabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	2	Ensemble	CLAMMS	1	1
 3883	Cohort QC Disabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -4072,7 +4072,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 4071	Cohort QC Disabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 4072	Cohort QC Disabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 4073	Cohort QC Disabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-4074	Cohort QC Disabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+4074	Cohort QC Disabled	9	Suite B6	Mosdepth	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 4075	Cohort QC Disabled	10	Suite B1	Mosdepth	Balanced	Truvari	1	Ensemble	CANOES	1	1
 4076	Cohort QC Disabled	10	Suite B1	Mosdepth	Balanced	Truvari	2	Ensemble	CLAMMS	1	1
 4077	Cohort QC Disabled	10	Suite B1	Mosdepth	Balanced	Truvari	3	Ensemble	XHMM	1	1
@@ -4266,7 +4266,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 4265	Cohort QC Disabled	10	Suite B1	Mosdepth	Balanced	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 4266	Cohort QC Disabled	10	Suite B1	Mosdepth	Balanced	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 4267	Cohort QC Disabled	10	Suite B1	Mosdepth	Balanced	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-4268	Cohort QC Disabled	10	Suite B1	Mosdepth	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+4268	Cohort QC Disabled	10	Suite B1	Mosdepth	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 4269	Cohort QC Disabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	1	Ensemble	CANOES	1	1
 4270	Cohort QC Disabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	2	Ensemble	CLAMMS	1	1
 4271	Cohort QC Disabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	3	Ensemble	XHMM	1	1
@@ -4460,7 +4460,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 4459	Cohort QC Disabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 4460	Cohort QC Disabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 4461	Cohort QC Disabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-4462	Cohort QC Disabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+4462	Cohort QC Disabled	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 4463	Cohort QC Disabled	12	Suite B5	Mosdepth	High Precision	Truvari	1	Ensemble	CANOES	1	1
 4464	Cohort QC Disabled	12	Suite B5	Mosdepth	High Precision	Truvari	2	Ensemble	CLAMMS	1	1
 4465	Cohort QC Disabled	12	Suite B5	Mosdepth	High Precision	Truvari	3	Ensemble	XHMM	1	1
@@ -4654,7 +4654,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 4653	Cohort QC Disabled	12	Suite B5	Mosdepth	High Precision	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 4654	Cohort QC Disabled	12	Suite B5	Mosdepth	High Precision	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 4655	Cohort QC Disabled	12	Suite B5	Mosdepth	High Precision	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-4656	Cohort QC Disabled	12	Suite B5	Mosdepth	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+4656	Cohort QC Disabled	12	Suite B5	Mosdepth	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 4657	Cohort QC Penalised	1	Suite A2	Control	Balanced	SURVIVOR	1	Ensemble	CANOES	1	1
 4658	Cohort QC Penalised	1	Suite A2	Control	Balanced	SURVIVOR	2	Ensemble	CLAMMS	1	1
 4659	Cohort QC Penalised	1	Suite A2	Control	Balanced	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -4848,7 +4848,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 4847	Cohort QC Penalised	1	Suite A2	Control	Balanced	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 4848	Cohort QC Penalised	1	Suite A2	Control	Balanced	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 4849	Cohort QC Penalised	1	Suite A2	Control	Balanced	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-4850	Cohort QC Penalised	1	Suite A2	Control	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+4850	Cohort QC Penalised	1	Suite A2	Control	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 4851	Cohort QC Penalised	2	Suite A4	Control	Max Sensitivity	SURVIVOR	1	Ensemble	CANOES	1	1
 4852	Cohort QC Penalised	2	Suite A4	Control	Max Sensitivity	SURVIVOR	2	Ensemble	CLAMMS	1	1
 4853	Cohort QC Penalised	2	Suite A4	Control	Max Sensitivity	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -5042,7 +5042,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 5041	Cohort QC Penalised	2	Suite A4	Control	Max Sensitivity	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 5042	Cohort QC Penalised	2	Suite A4	Control	Max Sensitivity	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 5043	Cohort QC Penalised	2	Suite A4	Control	Max Sensitivity	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-5044	Cohort QC Penalised	2	Suite A4	Control	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+5044	Cohort QC Penalised	2	Suite A4	Control	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 5045	Cohort QC Penalised	3	Suite A6	Control	High Precision	SURVIVOR	1	Ensemble	CANOES	1	1
 5046	Cohort QC Penalised	3	Suite A6	Control	High Precision	SURVIVOR	2	Ensemble	CLAMMS	1	1
 5047	Cohort QC Penalised	3	Suite A6	Control	High Precision	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -5236,7 +5236,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 5235	Cohort QC Penalised	3	Suite A6	Control	High Precision	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 5236	Cohort QC Penalised	3	Suite A6	Control	High Precision	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 5237	Cohort QC Penalised	3	Suite A6	Control	High Precision	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-5238	Cohort QC Penalised	3	Suite A6	Control	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+5238	Cohort QC Penalised	3	Suite A6	Control	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 5239	Cohort QC Penalised	4	Suite A1	Control	Balanced	Truvari	1	Ensemble	CANOES	1	1
 5240	Cohort QC Penalised	4	Suite A1	Control	Balanced	Truvari	2	Ensemble	CLAMMS	1	1
 5241	Cohort QC Penalised	4	Suite A1	Control	Balanced	Truvari	3	Ensemble	XHMM	1	1
@@ -5430,7 +5430,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 5429	Cohort QC Penalised	4	Suite A1	Control	Balanced	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 5430	Cohort QC Penalised	4	Suite A1	Control	Balanced	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 5431	Cohort QC Penalised	4	Suite A1	Control	Balanced	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-5432	Cohort QC Penalised	4	Suite A1	Control	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+5432	Cohort QC Penalised	4	Suite A1	Control	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 5433	Cohort QC Penalised	5	Suite A3	Control	Max Sensitivity	Truvari	1	Ensemble	CANOES	1	1
 5434	Cohort QC Penalised	5	Suite A3	Control	Max Sensitivity	Truvari	2	Ensemble	CLAMMS	1	1
 5435	Cohort QC Penalised	5	Suite A3	Control	Max Sensitivity	Truvari	3	Ensemble	XHMM	1	1
@@ -5624,7 +5624,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 5623	Cohort QC Penalised	5	Suite A3	Control	Max Sensitivity	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 5624	Cohort QC Penalised	5	Suite A3	Control	Max Sensitivity	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 5625	Cohort QC Penalised	5	Suite A3	Control	Max Sensitivity	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-5626	Cohort QC Penalised	5	Suite A3	Control	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+5626	Cohort QC Penalised	5	Suite A3	Control	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 5627	Cohort QC Penalised	6	Suite A5	Control	High Precision	Truvari	1	Ensemble	CANOES	1	1
 5628	Cohort QC Penalised	6	Suite A5	Control	High Precision	Truvari	2	Ensemble	CLAMMS	1	1
 5629	Cohort QC Penalised	6	Suite A5	Control	High Precision	Truvari	3	Ensemble	XHMM	1	1
@@ -5818,7 +5818,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 5817	Cohort QC Penalised	6	Suite A5	Control	High Precision	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 5818	Cohort QC Penalised	6	Suite A5	Control	High Precision	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 5819	Cohort QC Penalised	6	Suite A5	Control	High Precision	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-5820	Cohort QC Penalised	6	Suite A5	Control	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+5820	Cohort QC Penalised	6	Suite A5	Control	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 5821	Cohort QC Penalised	7	Suite B2	Mosdepth	Balanced	SURVIVOR	1	Ensemble	CANOES	1	1
 5822	Cohort QC Penalised	7	Suite B2	Mosdepth	Balanced	SURVIVOR	2	Ensemble	CLAMMS	1	1
 5823	Cohort QC Penalised	7	Suite B2	Mosdepth	Balanced	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -6012,7 +6012,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 6011	Cohort QC Penalised	7	Suite B2	Mosdepth	Balanced	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 6012	Cohort QC Penalised	7	Suite B2	Mosdepth	Balanced	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 6013	Cohort QC Penalised	7	Suite B2	Mosdepth	Balanced	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-6014	Cohort QC Penalised	7	Suite B2	Mosdepth	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+6014	Cohort QC Penalised	7	Suite B2	Mosdepth	Balanced	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 6015	Cohort QC Penalised	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	1	Ensemble	CANOES	1	1
 6016	Cohort QC Penalised	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	2	Ensemble	CLAMMS	1	1
 6017	Cohort QC Penalised	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -6206,7 +6206,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 6205	Cohort QC Penalised	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 6206	Cohort QC Penalised	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 6207	Cohort QC Penalised	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-6208	Cohort QC Penalised	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+6208	Cohort QC Penalised	8	Suite B4	Mosdepth	Max Sensitivity	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 6209	Cohort QC Penalised	9	Suite B6	Mosdepth	High Precision	SURVIVOR	1	Ensemble	CANOES	1	1
 6210	Cohort QC Penalised	9	Suite B6	Mosdepth	High Precision	SURVIVOR	2	Ensemble	CLAMMS	1	1
 6211	Cohort QC Penalised	9	Suite B6	Mosdepth	High Precision	SURVIVOR	3	Ensemble	XHMM	1	1
@@ -6400,7 +6400,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 6399	Cohort QC Penalised	9	Suite B6	Mosdepth	High Precision	SURVIVOR	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 6400	Cohort QC Penalised	9	Suite B6	Mosdepth	High Precision	SURVIVOR	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 6401	Cohort QC Penalised	9	Suite B6	Mosdepth	High Precision	SURVIVOR	193	Standalone	DRAGEN Germline Enrichment	1	1
-6402	Cohort QC Penalised	9	Suite B6	Mosdepth	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+6402	Cohort QC Penalised	9	Suite B6	Mosdepth	High Precision	SURVIVOR	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 6403	Cohort QC Penalised	10	Suite B1	Mosdepth	Balanced	Truvari	1	Ensemble	CANOES	1	1
 6404	Cohort QC Penalised	10	Suite B1	Mosdepth	Balanced	Truvari	2	Ensemble	CLAMMS	1	1
 6405	Cohort QC Penalised	10	Suite B1	Mosdepth	Balanced	Truvari	3	Ensemble	XHMM	1	1
@@ -6594,7 +6594,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 6593	Cohort QC Penalised	10	Suite B1	Mosdepth	Balanced	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 6594	Cohort QC Penalised	10	Suite B1	Mosdepth	Balanced	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 6595	Cohort QC Penalised	10	Suite B1	Mosdepth	Balanced	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-6596	Cohort QC Penalised	10	Suite B1	Mosdepth	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+6596	Cohort QC Penalised	10	Suite B1	Mosdepth	Balanced	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 6597	Cohort QC Penalised	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	1	Ensemble	CANOES	1	1
 6598	Cohort QC Penalised	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	2	Ensemble	CLAMMS	1	1
 6599	Cohort QC Penalised	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	3	Ensemble	XHMM	1	1
@@ -6788,7 +6788,7 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 6787	Cohort QC Penalised	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 6788	Cohort QC Penalised	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 6789	Cohort QC Penalised	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-6790	Cohort QC Penalised	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+6790	Cohort QC Penalised	11	Suite B3	Mosdepth	Max Sensitivity	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1
 6791	Cohort QC Penalised	12	Suite B5	Mosdepth	High Precision	Truvari	1	Ensemble	CANOES	1	1
 6792	Cohort QC Penalised	12	Suite B5	Mosdepth	High Precision	Truvari	2	Ensemble	CLAMMS	1	1
 6793	Cohort QC Penalised	12	Suite B5	Mosdepth	High Precision	Truvari	3	Ensemble	XHMM	1	1
@@ -6982,4 +6982,4 @@ Config_ID	Cohort_QC_Mode	Suite_ID	Thesis_Suite_Code	Target_BED	Filtering_Profile
 6981	Cohort QC Penalised	12	Suite B5	Mosdepth	High Precision	Truvari	191	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	5
 6982	Cohort QC Penalised	12	Suite B5	Mosdepth	High Precision	Truvari	192	Ensemble	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	6
 6983	Cohort QC Penalised	12	Suite B5	Mosdepth	High Precision	Truvari	193	Standalone	DRAGEN Germline Enrichment	1	1
-6984	Cohort QC Penalised	12	Suite B5	Mosdepth	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost	6	1
+6984	Cohort QC Penalised	12	Suite B5	Mosdepth	High Precision	Truvari	194	ML-Prioritised	6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)	6	1

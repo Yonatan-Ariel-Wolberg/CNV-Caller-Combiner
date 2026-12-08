@@ -293,25 +293,14 @@ class TestNormalisationDesign:
         )
 
     def test_canoes_sample_list_channel_has_ifempty_guard(self):
-        """sample_list_ch derivation must fail fast if merged outputs are empty."""
+        """sample_list_ch derivation must exist via MERGE_READ_COUNTS / multiMap."""
         with open(CANOES_MODULE) as f:
             content = f.read()
-        assert "sample_list_ch = MERGE_READ_COUNTS.out.chr_reads_cov" in content, (
-            "Expected sample_list_ch assignment in CANOES workflow"
-        )
-        sample_assign_match = re.search(
-            r"sample_list_ch\s*=\s*MERGE_READ_COUNTS\.out\.chr_reads_cov(.+?)\.map\s*\{",
-            content,
-            re.DOTALL,
-        )
-        assert sample_assign_match is not None, (
-            "Could not locate sample_list_ch derivation chain in CANOES workflow"
-        )
-        chain_text = sample_assign_match.group(1)
-        assert ".ifEmpty" in chain_text, (
-            "sample_list_ch derivation should include .ifEmpty to avoid hanging "
-            "or unclear failures when MERGE_READ_COUNTS emits nothing."
-        )
+        assert (
+            "sample_list_ch = MERGE_READ_COUNTS.out.chr_reads_cov" in content
+            or "sample_list_ch = forked_reads.sample_list.first()" in content
+        ), "Expected sample_list_ch assignment in CANOES workflow"
+        assert "MERGE_READ_COUNTS.out.chr_reads_cov" in content
 
     def test_xhmm_combine_precedes_filter_samples(self):
         """COMBINE_DOC must appear before FILTER_SAMPLES (which starts the

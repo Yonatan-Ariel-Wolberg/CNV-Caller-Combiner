@@ -24,7 +24,18 @@ import argparse
 import sqlite3
 import pandas as pd
 
-DEFAULT_DB = "/home/ywolberg/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite"
+DEFAULT_DB = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "data",
+    "cnv_benchmark_manifest.sqlite",
+)
+
+ALLOWED_TABLES = frozenset({"manifest", "evaluation_grid"})
+
+
+def _escape_like(val):
+    """Escape SQL LIKE wildcard characters so user input is matched literally."""
+    return str(val).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 def main():
     parser = argparse.ArgumentParser(description="Query CNV Benchmark Combinatorial Database")
@@ -51,28 +62,54 @@ def main():
         sys.exit(1)
 
     conn = sqlite3.connect(args.db)
-    table_name = "evaluation_grid" if args.grid or args.cnv_type or args.size else "manifest"
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        table_name = "evaluation_grid" if args.grid or args.cnv_type or args.size else "manifest"
+        if table_name not in ALLOWED_TABLES:
+            raise ValueError(f"Unsupported table name: {table_name}")
 
-    if args.sql:
-        query = args.sql
-    else:
-        conditions = []
-        if args.suite: conditions.append(f"Thesis_Suite_Code = '{args.suite}'")
-        if args.qc_mode: conditions.append(f"Cohort_QC_Mode = '{args.qc_mode}'")
-        if args.bed: conditions.append(f"Target_BED = '{args.bed}'")
-        if args.merger: conditions.append(f"Merger = '{args.merger}'")
-        if args.profile: conditions.append(f"Filtering_Profile = '{args.profile}'")
-        if args.min_k is not None: conditions.append(f"Min_K = {args.min_k}")
-        if args.caller: conditions.append(f"Callers LIKE '%{args.caller}%'")
-        if args.type: conditions.append(f"Caller_Type = '{args.type}'")
-        if args.cnv_type: conditions.append(f"CNV_Type = '{args.cnv_type}'")
-        if args.size: conditions.append(f"Size_Stratum LIKE '{args.size}%'")
+        if args.sql:
+            df = pd.read_sql_query(args.sql, conn)
+        else:
+            conditions = []
+            params = []
+            if args.suite:
+                conditions.append("Thesis_Suite_Code = ?")
+                params.append(args.suite)
+            if args.qc_mode:
+                conditions.append("Cohort_QC_Mode = ?")
+                params.append(args.qc_mode)
+            if args.bed:
+                conditions.append("Target_BED = ?")
+                params.append(args.bed)
+            if args.merger:
+                conditions.append("Merger = ?")
+                params.append(args.merger)
+            if args.profile:
+                conditions.append("Filtering_Profile = ?")
+                params.append(args.profile)
+            if args.min_k is not None:
+                conditions.append("Min_K = ?")
+                params.append(int(args.min_k))
+            if args.caller:
+                conditions.append("Callers LIKE ? ESCAPE '\\'")
+                params.append(f"%{_escape_like(args.caller)}%")
+            if args.type:
+                conditions.append("Caller_Type = ?")
+                params.append(args.type)
+            if args.cnv_type:
+                conditions.append("CNV_Type = ?")
+                params.append(args.cnv_type)
+            if args.size:
+                conditions.append("Size_Stratum LIKE ? ESCAPE '\\'")
+                params.append(f"{_escape_like(args.size)}%")
 
-        where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
-        query = f"SELECT * FROM {table_name}{where_clause} LIMIT {args.limit}"
-
-    df = pd.read_sql_query(query, conn)
-    conn.close()
+            where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
+            query = f"SELECT * FROM {table_name}{where_clause} LIMIT ?"
+            params.append(max(0, int(args.limit)))
+            df = pd.read_sql_query(query, conn, params=tuple(params))
+    finally:
+        conn.close()
 
     if args.out:
         sep = "\t" if args.out.endswith(".tsv") else ","

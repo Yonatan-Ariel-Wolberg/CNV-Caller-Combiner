@@ -6,11 +6,13 @@ include { BGZIP_SORT_INDEX_SV_TUPLE_VCF } from '../common/bgzip-sort-index.nf'
 /**
  * SVABA Structural Variant Caller Module
  *
- * 1. SLICE_BAM_FOR_SVABA: Merges adjacent exome target probes (<= 1000 bp) to reduce
- *    fragmented seek operations from 183k down to ~35k-50k regions, and slices the input
- *    BAM/CRAM to a compact target-padded BAM (~1 GB), eliminating BeeGFS network seek latency.
- * 2. RUN_SVABA_ASSEMBLY: Runs SvABA local de novo assembly on the compact target BAM using
- *    merged intervals and multi-threading.
+ * 1. SLICE_BAM_FOR_SVABA: Strips BED headers, pads exome targets (+/-1000 bp clamped to
+ *    reference contig lengths), sorts, merges adjacent intervals (<= 1000 bp), and runs a
+ *    two-pass mate-preserving BAM slice that retains off-target discordant/split mate windows
+ *    so local assembly preserves breakpoint spanning read pairs while keeping I/O compact.
+ * 2. RUN_SVABA_ASSEMBLY: Runs SvABA local de novo string-graph assembly in single-sample
+ *    germline mode (-t only; no invalid --germline flag), ensuring all 5 BWA index files exist
+ *    and emitting a valid VCFv4.2 header-only file when 0 SVs are detected.
  * 3. Standardizes output with BGZIP_SORT_INDEX_SV_TUPLE_VCF to produce (*.svaba.sv.vcf.gz).
  */
 process SLICE_BAM_FOR_SVABA {
@@ -32,21 +34,86 @@ process SLICE_BAM_FOR_SVABA {
     #!/bin/bash
     set -euo pipefail
 
-    # 1. Merge adjacent targets (distance <= 1000 bp) to collapse fragmented exon baits
-    awk 'BEGIN {OFS="\\t"} {
-        if (NR==1) {chr=\$1; start=\$2; end=\$3; next}
-        if (\$1 == chr && \$2 <= end + 1000) {
-            if (\$3 > end) end = \$3
-        } else {
-            print chr, start, end;
-            chr = \$1; start = \$2; end = \$3;
-        }
-    } END { if (NR>0) print chr, start, end }' ${target_bed} > targets_merged.bed
+    # 1. Strip headers/comments, pad each target +/-1000 bp clamped to contig bounds, sort, and merge (<= 1000 bp)
+    awk 'BEGIN { FS=OFS="\\t" }
+    NR == FNR {
+        clen[\$1] = \$2 + 0;
+        next;
+    }
+    {
+        gsub(/\\r\$/, "");
+        if (/^#/ || /^track([[:space:]]|\$)/ || /^browser([[:space:]]|\$)/ || NF < 3) next;
+        if (\$2 !~ /^[0-9]+\$/ || \$3 !~ /^[0-9]+\$/ || (\$3 + 0) <= (\$2 + 0)) next;
+        c = \$1;
+        s = (\$2 + 0 > 1000) ? (\$2 + 0 - 1000) : 0;
+        e = \$3 + 0 + 1000;
+        if ((c in clen) && e > clen[c]) e = clen[c];
+        if (e > s) print c, s, e;
+    }' "${fasta_fai}" "${target_bed}" \\
+        | LC_ALL=C sort -k1,1 -k2,2n -k3,3n \\
+        | awk 'BEGIN { FS=OFS="\\t" }
+            NR == 1 { chr=\$1; start=\$2; end=\$3; next }
+            \$1 == chr && \$2 <= end + 1000 { if (\$3 > end) end = \$3; next }
+            { print chr, start, end; chr=\$1; start=\$2; end=\$3 }
+            END { if (NR > 0) print chr, start, end }' > targets_merged.bed
 
-    # 2. Extract target reads (+ discordant/split mate pairs) into a compact BAM
-    echo "[INFO] Slicing BAM/CRAM for SvABA target assembly on sample ${sample_id}..."
-    samtools view -@ ${task.cpus} -b -T ${fasta} -L targets_merged.bed ${bam} -o ${sample_id}.svaba_target.bam
-    samtools index -@ ${task.cpus} -b ${sample_id}.svaba_target.bam
+    # 2. Pass 1: identify off-target discordant mate and split-read (SA:Z) mate windows anchored in targets
+    echo "[INFO] Extracting discordant/split mate windows for SvABA on sample ${sample_id}..."
+    samtools view -@ ${task.cpus} -T "${fasta}" -L targets_merged.bed "${bam}" \\
+        | awk -v fai="${fasta_fai}" 'BEGIN {
+            FS=OFS="\\t";
+            while ((getline line < fai) > 0) {
+                split(line, a, "\\t");
+                if (a[1] != "") clen[a[1]] = a[2] + 0;
+            }
+            close(fai);
+        }
+        {
+            rchr = \$3; rpos = \$4 + 0;
+            mchr = \$7; mpos = \$8 + 0;
+            if (mchr != "*" && mpos > 0) {
+                tchr = (mchr == "=") ? rchr : mchr;
+                dist = (mchr == "=") ? ((mpos > rpos) ? (mpos - rpos) : (rpos - mpos)) : 999999;
+                if ((tchr in clen) && dist > 1000) {
+                    s = (mpos > 1000) ? (mpos - 1000) : 0;
+                    e = mpos + 1000;
+                    if (e > clen[tchr]) e = clen[tchr];
+                    if (e > s) print tchr, s, e;
+                }
+            }
+            for (i = 12; i <= NF; i++) {
+                if (substr(\$i, 1, 5) == "SA:Z:") {
+                    sa_str = substr(\$i, 6);
+                    n_sa = split(sa_str, sa_arr, ";");
+                    for (j = 1; j <= n_sa; j++) {
+                        if (sa_arr[j] == "") continue;
+                        split(sa_arr[j], sf, ",");
+                        schr = sf[1]; spos = sf[2] + 0;
+                        if ((schr in clen) && spos > 0) {
+                            s = (spos > 1000) ? (spos - 1000) : 0;
+                            e = spos + 1000;
+                            if (e > clen[schr]) e = clen[schr];
+                            if (e > s) print schr, s, e;
+                        }
+                    }
+                }
+            }
+        }' > mate_windows.bed
+
+    # 3. Union padded targets + off-target mate windows and merge adjacent intervals
+    cat targets_merged.bed mate_windows.bed \\
+        | LC_ALL=C sort -k1,1 -k2,2n -k3,3n \\
+        | awk 'BEGIN { FS=OFS="\\t" }
+            NR == 1 { chr=\$1; start=\$2; end=\$3; next }
+            \$1 == chr && \$2 <= end + 1000 { if (\$3 > end) end = \$3; next }
+            { print chr, start, end; chr=\$1; start=\$2; end=\$3 }
+            END { if (NR > 0) print chr, start, end }' > targets_with_mates.bed
+
+    # 4. Pass 2: extract mate-complete compact target BAM and index
+    echo "[INFO] Slicing mate-preserving BAM/CRAM for SvABA target assembly on sample ${sample_id}..."
+    samtools view -@ ${task.cpus} -b -T "${fasta}" -L targets_with_mates.bed "${bam}" -o "${sample_id}.svaba_target.bam"
+    samtools index -@ ${task.cpus} -b "${sample_id}.svaba_target.bam"
+    rm -f mate_windows.bed targets_with_mates.bed
     """
 }
 
@@ -69,45 +136,78 @@ process RUN_SVABA_ASSEMBLY {
     #!/bin/bash
     set -euo pipefail
 
-    # 1. Ensure BWA indices exist (SvABA uses internal BWA-MEM during assembly)
-    if [ ! -f "${fasta}.bwt" ]; then
-        if [ -f "\$(dirname \$(readlink -f ${fasta}))/\$(basename ${fasta}).bwt" ]; then
-            REF_DIR=\$(dirname \$(readlink -f ${fasta}))
-            REF_BASE=\$(basename ${fasta})
-            ln -sf \${REF_DIR}/\${REF_BASE}.* . 2>/dev/null || true
+    # 1. Ensure all 5 BWA index files exist (SvABA embeds BWA-MEM during local assembly)
+    bwa_exts=(amb ann bwt pac sa)
+    missing_bwa=0
+    for ext in "\${bwa_exts[@]}"; do
+        if [ ! -f "${fasta}.\${ext}" ]; then
+            missing_bwa=1
+            break
         fi
-        if [ ! -f "${fasta}.bwt" ]; then
-            echo "[INFO] Indexing ${fasta} with BWA..."
-            bwa index ${fasta}
+    done
+
+    if [ "\$missing_bwa" -eq 1 ]; then
+        REAL_FASTA=\$(readlink -f "${fasta}")
+        REF_DIR=\$(dirname "\$REAL_FASTA")
+        REF_BASE=\$(basename "\$REAL_FASTA")
+        for ext in "\${bwa_exts[@]}"; do
+            if [ -f "\${REF_DIR}/\${REF_BASE}.\${ext}" ] && [ ! -e "${fasta}.\${ext}" ]; then
+                ln -sf "\${REF_DIR}/\${REF_BASE}.\${ext}" "${fasta}.\${ext}"
+            fi
+        done
+
+        still_missing=0
+        for ext in "\${bwa_exts[@]}"; do
+            if [ ! -f "${fasta}.\${ext}" ]; then
+                still_missing=1
+                break
+            fi
+        done
+        if [ "\$still_missing" -eq 1 ]; then
+            echo "[INFO] Building missing BWA indices for ${fasta}..."
+            bwa index "${fasta}"
         fi
     fi
 
-    # 2. Execute SvABA de novo string graph assembly on sliced target BAM
+    # 2. Execute SvABA de novo string-graph assembly in single-sample germline mode
+    #    (SvABA runs single-sample germline discovery when only -t is supplied; --germline is not a valid CLI option)
     svaba run \\
-        -t ${target_bam} \\
-        -G ${fasta} \\
-        -k ${merged_target_bed} \\
-        --germline \\
-        -a ${sample_id} \\
+        -t "${target_bam}" \\
+        -G "${fasta}" \\
+        -k "${merged_target_bed}" \\
+        -a "${sample_id}" \\
         -p ${task.cpus}
 
     # 3. Extract raw uncompressed SV VCF for standardization via bgzip-sort-index.nf
-    if [ -f ${sample_id}.sv.vcf.gz ]; then
-        gzip -dc ${sample_id}.sv.vcf.gz > ${sample_id}.svaba.raw.sv.vcf
-    elif [ -f ${sample_id}.svaba.sv.vcf.gz ]; then
-        gzip -dc ${sample_id}.svaba.sv.vcf.gz > ${sample_id}.svaba.raw.sv.vcf
-    elif [ -f ${sample_id}.svaba.sv.vcf ]; then
-        mv ${sample_id}.svaba.sv.vcf ${sample_id}.svaba.raw.sv.vcf
-    elif [ -f ${sample_id}.sv.vcf ]; then
-        mv ${sample_id}.sv.vcf ${sample_id}.svaba.raw.sv.vcf
-    else
-        touch ${sample_id}.svaba.raw.sv.vcf
+    if [ -f "${sample_id}.svaba.sv.vcf.gz" ]; then
+        gzip -dc "${sample_id}.svaba.sv.vcf.gz" > "${sample_id}.svaba.raw.sv.vcf"
+    elif [ -f "${sample_id}.sv.vcf.gz" ]; then
+        gzip -dc "${sample_id}.sv.vcf.gz" > "${sample_id}.svaba.raw.sv.vcf"
+    elif [ -f "${sample_id}.svaba.sv.vcf" ]; then
+        mv "${sample_id}.svaba.sv.vcf" "${sample_id}.svaba.raw.sv.vcf"
+    elif [ -f "${sample_id}.sv.vcf" ]; then
+        mv "${sample_id}.sv.vcf" "${sample_id}.svaba.raw.sv.vcf"
     fi
 
-    if [ -f ${sample_id}.indel.vcf.gz ]; then
-        gzip -dc ${sample_id}.indel.vcf.gz > ${sample_id}.svaba.indel.vcf
-    elif [ -f ${sample_id}.svaba.indel.vcf.gz ]; then
-        gzip -dc ${sample_id}.svaba.indel.vcf.gz > ${sample_id}.svaba.indel.vcf
+    # Emit a valid VCFv4.2 header-only file if SvABA detected 0 SVs (never a 0-byte file that crashes bcftools)
+    if [ ! -s "${sample_id}.svaba.raw.sv.vcf" ] || ! grep -q '^#CHROM' "${sample_id}.svaba.raw.sv.vcf"; then
+        {
+            echo "##fileformat=VCFv4.2"
+            echo "##source=SvABA"
+            awk '{ printf "##contig=<ID=%s,length=%s>\\n", \$1, \$2 }' "${fasta_fai}"
+            echo '##FILTER=<ID=PASS,Description="All filters passed">'
+            echo '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type of structural variant">'
+            echo '##INFO=<ID=END,Number=1,Type=Integer,Description="End position of structural variant">'
+            echo '##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="Signed length of structural variant">'
+            echo '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">'
+            printf '#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO\\tFORMAT\\t%s\\n' "${sample_id}"
+        } > "${sample_id}.svaba.raw.sv.vcf"
+    fi
+
+    if [ -f "${sample_id}.svaba.indel.vcf.gz" ]; then
+        gzip -dc "${sample_id}.svaba.indel.vcf.gz" > "${sample_id}.svaba.indel.vcf"
+    elif [ -f "${sample_id}.indel.vcf.gz" ]; then
+        gzip -dc "${sample_id}.indel.vcf.gz" > "${sample_id}.svaba.indel.vcf"
     fi
     """
 }
@@ -121,7 +221,7 @@ workflow SVABA {
 
     main:
     SLICE_BAM_FOR_SVABA(bams_ch, fasta, fasta_fai, target_bed)
-    RUN_SVABA_ASSEMBLY(SLICE_BAM_FOR_SVABA.out.sliced_bam, fasta, fasta_fai, SLICE_BAM_FOR_SVABA.out.merged_bed)
+    RUN_SVABA_ASSEMBLY(SLICE_BAM_FOR_SVABA.out.sliced_bam, fasta, fasta_fai, SLICE_BAM_FOR_SVABA.out.merged_bed.first())
     BGZIP_SORT_INDEX_SV_TUPLE_VCF(RUN_SVABA_ASSEMBLY.out.raw_sv_vcf, 'SvABA', 'out_SVABA')
 
     emit:

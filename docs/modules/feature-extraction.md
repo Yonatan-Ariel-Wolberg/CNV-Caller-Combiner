@@ -1,41 +1,33 @@
 # Feature Extraction Module
 
-## 1. Methodology & Algorithm
-The **Feature Extraction Module** translates raw genomic consensus calls and BAM alignments into rich numerical feature matrices for downstream Machine Learning classification (CatBoost / XGBoost):
-* **Genomic Architecture Features**:
-  - `SVLEN`: Absolute length of the structural event.
-  - `GC_CONTENT`: Regional GC percentage across the variant span.
-  - `NUM_TARGETS`: Number of targeted capture exons overlapped.
-  - `TARGET_DENSITY`: Exons per kilobase.
-* **Caller Concordance Features**:
-  - `NUM_CALLERS`: Total count of individual callers supporting the call.
-  - One-hot indicator variables for each caller (`HAS_CANOES`, `HAS_CLAMMS`, `HAS_XHMM`, `HAS_CNVKIT`, `HAS_GCNV`, `HAS_EXOMEDEPTH`, `HAS_DRAGEN`).
-* **Depth & Quality Features**:
-  - Normalized Phred-scaled caller quality scores (`QUAL_CANOES`, `QUAL_CLAMMS`, etc.).
-  - Coverage ratio deviation: Observed vs expected read depth within the segment.
-* **Cohort Context Features**:
-  - `COHORT_AF`: Internal cohort allele frequency derived across the entire dataset.
+## Methodology
+The **Feature Extraction Module** transforms intra-sample consensus calls, alignment depth profiles, and target capture geometry into a **41-attribute (40 chromosome-agnostic)** biophysical and multi-caller feature matrix for CatBoost / XGBoost *in silico* prioritisation:
+* **Genomic & Capture Architecture**: Event span (`svlen`), GC content, exon/target overlap count, probe density, flanking gap metrics, and Lander-Waterman probe-length coverage descriptors.
+* **Multi-Caller Concordance & Normalised Quality**: Total supporting callers (`num_callers`), per-caller presence indicators, and sex-aware normalised quality scores (`[0, 1000]` scale).
+* **Read-Depth $\log_2$ Ratios & Soft Tractability**: Per-target Mosdepth coverage ratios, sample QC integrity weights, and soft-tractability consensus BED overlap metrics.
+* **Chromosome-Agnostic Production Hygiene**: `chrom_encoded` is permanently ablated during chromosome-agnostic ML training/inference to eliminate spatial leakage across chromosomes.
 
 ---
 
-## 2. Nextflow Implementation & Processes
-The feature extraction module is encapsulated in `modules/ml/modules-feature-extraction.nf` and contains the following atomic processes:
+## Processes in this module
+Implemented in `modules/ml/modules-feature-extraction.nf` (subworkflow `FEATURE_EXTRACTION`) and `modules/ml/modules-cohort-database.nf`:
 
-| Process | Container / Label | Function |
+| Process | Label | Function |
 | :--- | :--- | :--- |
-| `COMPUTE_TARGET_COVERAGE` | `mosdepth` | Rapidly computes per-base and per-target depth distributions across BAMs using `mosdepth`. |
-| `FEATURE_EXTRACTION` | `python` | Extracts interval annotations, GC statistics, and caller metrics into per-sample tabular feature matrices (`.tsv`). |
-| `BUILD_COHORT_FEATURE_DATABASE` | `python` | Merges per-sample TSVs and Mosdepth metrics into a unified cohort-wide feature matrix SQLite/Parquet database. |
+| `COMPUTE_TARGET_COVERAGE` | `cnvkit` | Computes per-target read-depth statistics across BAMs for $\log_2$ ratio and depth-distribution features. |
+| `EXTRACT_FEATURES` | `feature_extraction` | Extracts the 41 raw (40 chromosome-agnostic) genomic, biophysical, depth-ratio, and caller-concordance features into per-sample TSVs. |
+| `BUILD_COHORT_FEATURE_DATABASE` | `feature_extraction` | Compiles per-sample feature TSVs and cohort VCF metadata into DuckDB, SQLite, and Parquet cohort databases. |
 
 ---
 
-## 3. Inputs and Reference Requirements
-* **Consensus VCF**: Refined intra-sample consensus VCF.
-* **Alignments / Depth Files**: Sample BAM/CRAM files or Mosdepth coverage summaries.
-* **Reference Genome & BED**: Reference FASTA and target exon BED file.
+## Required parameters
+* `workflow`: `feature_extraction` (or invoked automatically in Phase 4 of `local` / `full`)
+* `--ref`: Reference genome FASTA and `.fai` index.
+* `--probes_bed` (or `--probes` / `--targets`): Exome capture target BED file.
+* `--outdir`: Output directory.
 
 ---
 
-## 4. Output Files
-* `out_FEATURES/<SAMPLE_ID>_features.tsv`: Tabular feature matrix for the sample.
-* `ml_features/cohort_features_database.parquet`: Unified feature matrix across all cohort samples.
+## Output Files
+* `out_FEATURES/<SAMPLE_ID>_features.tsv`: Per-sample feature table.
+* `consensus_cohort/cohort_features_database.{duckdb,sqlite,parquet}`: Unified cohort feature database.

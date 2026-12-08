@@ -1,6 +1,6 @@
 # How to Interpret SeeNV CNV Infographics (`.png` Cards)
 
-The **CNV-Caller-Combiner** pipeline generates publication-ready, standardized visual infographic cards for candidate CNVs using either the official **SeeNV** binary (`seenv -p`, Bradshaw et al., *J Mol Diagn* 2023) or the native high-performance cohort-contrast visualizer ([bin/render_cnv_infographics.py](file:///home/ywolberg/CNV-Caller-Combiner/bin/render_cnv_infographics.py)).
+The **CNV-Caller-Combiner** pipeline generates publication-ready, standardized visual infographic cards for candidate CNVs using either the official **SeeNV** binary (`seenv -p`, Bradshaw et al., *J Mol Diagn* 2023) or the native high-performance cohort-contrast visualizer ([bin/render_cnv_infographics.py](../bin/render_cnv_infographics.py)).
 
 These cards provide rapid, at-a-glance orthogonal validation of candidate copy number variants by contrasting the target sample's exonic read depth against the **Cohort Reference Panel (Option 2)**.
 

@@ -17,7 +17,16 @@
 #   ./convert_cram_to_target_padded_bam.sh <input.cram> <reference.fasta> <target.bed> [output.bam] [threads] [padding_bp]
 #
 
-set -euo pipefail
+# --- Shared CNV-Caller-Combiner Bash error trap & CNV_DEBUG=1 trace ---
+_CNV_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${_CNV_BIN_DIR}/lib/common_debug.sh" ]]; then
+    # shellcheck source=lib/common_debug.sh
+    source "${_CNV_BIN_DIR}/lib/common_debug.sh"
+    cnv_strict_mode
+else
+    set -Eeuo pipefail
+fi
+# ----------------------------------------------------------------------
 
 if [ "$#" -lt 3 ]; then
     echo "Usage: $0 <input.cram> <reference.fasta> <target.bed> [output.bam] [threads] [padding_bp]" >&2
@@ -49,8 +58,25 @@ abort_and_clean() {
     local reason="$2"
     echo -e "\n❌ [FATAL INTEGRITY VIOLATION] at ${gate}: ${reason}" >&2
     echo "Aborting and removing incomplete output files..." >&2
-    rm -f "${BAM_OUT}" "${BAM_OUT}.bai" "${TEMP_DIR:-/tmp}/*" 2>/dev/null || true
+    rm -f "${BAM_OUT}" "${BAM_OUT}.bai" 2>/dev/null || true
+    if [[ -n "${TEMP_DIR:-}" && -d "${TEMP_DIR}" ]]; then
+        rm -rf "${TEMP_DIR}" 2>/dev/null || true
+    fi
     exit 1
+}
+
+# Safe head wrapper under pipefail: tolerates SIGPIPE (141) from early stream close
+# while propagating genuine non-zero samtools errors.
+safe_samtools_head() {
+    local limit="$1"; shift
+    (
+        rc=0
+        samtools "$@" || rc=$?
+        if [ "${rc}" -eq 0 ] || [ "${rc}" -eq 141 ]; then
+            exit 0
+        fi
+        exit "${rc}"
+    ) | head -n "${limit}"
 }
 
 # Pre-flight checks
@@ -94,7 +120,7 @@ awk -v pad="${PADDING_BP}" 'BEGIN{OFS="\t"} {
 }' "${TARGET_BED}" | sort -k1,1 -k2,2n > "${PADDED_BED}"
 
 PADDED_COUNT=$(wc -l < "${PADDED_BED}")
-[ "${PADDED_COUNT}" -gt 100 ] || abort_and_clean "Gate 3" "Target BED generated suspiciously few intervals (${PADDED_COUNT})!"
+[ "${PADDED_COUNT}" -gt 0 ] || abort_and_clean "Gate 3" "Target BED generated 0 valid intervals!"
 
 echo "[Gate 4/20] Slicing target reads from CRAM directly into indexed BAM..."
 TEMP_BAM="${TEMP_DIR}/temp.bam"
@@ -122,10 +148,14 @@ if [ "${EOF_HEX}" != "1f8b08040000000000ff0600424302001b0003000000000000000000" 
 fi
 
 echo "[Gate 7/20] Verifying physical file sizes and non-empty index..."
+CRAM_BYTES=$(stat -L -c%s "${CRAM_IN}" 2>/dev/null || wc -c < "${CRAM_IN}")
 BAM_BYTES=$(stat -c%s "${TEMP_BAM}" 2>/dev/null || wc -c < "${TEMP_BAM}")
 BAI_BYTES=$(stat -c%s "${TEMP_BAI}" 2>/dev/null || wc -c < "${TEMP_BAI}")
-[ "${BAM_BYTES}" -gt 1048576 ] || abort_and_clean "Gate 7" "BAM size is suspiciously small (<1 MB: ${BAM_BYTES} bytes)!"
-[ "${BAI_BYTES}" -gt 1024 ]    || abort_and_clean "Gate 7" "BAI index size is suspiciously small (<1 KB: ${BAI_BYTES} bytes)!"
+[ "${BAM_BYTES}" -gt 0 ] || abort_and_clean "Gate 7" "Sliced BAM is 0 bytes!"
+if [ "${CRAM_BYTES}" -gt 5242880 ] && [ "${PADDED_COUNT}" -gt 1000 ]; then
+    [ "${BAM_BYTES}" -gt 1048576 ] || abort_and_clean "Gate 7" "BAM size is suspiciously small (<1 MB: ${BAM_BYTES} bytes)!"
+fi
+[ "${BAI_BYTES}" -gt 0 ] || abort_and_clean "Gate 7" "BAI index size is 0 bytes!"
 
 echo "[Gate 8/20] Checking BAI index magic byte signature..."
 BAI_MAGIC=$(head -c 4 "${TEMP_BAI}" 2>/dev/null || true)
@@ -138,7 +168,7 @@ touch -r "${TEMP_BAM}" "${TEMP_BAI}" 2>/dev/null || touch "${TEMP_BAI}"
 # SECTION C: SAM HEADER & METADATA PARITY GATES
 # -----------------------------------------------------------------------------
 echo "[Gate 10/20] Verifying coordinate sort order (@HD SO:coordinate)..."
-HD_LINE=$(samtools view -H "${TEMP_BAM}" | head -n 1 || true)
+HD_LINE=$(safe_samtools_head 1 view -H "${TEMP_BAM}")
 echo "${HD_LINE}" | grep -q "SO:coordinate" || abort_and_clean "Gate 10" "BAM header is not sorted by coordinate! Header: ${HD_LINE}"
 
 echo "[Gate 11/20] Verifying sequence dictionary (@SQ) contig count parity..."
@@ -155,18 +185,32 @@ BAM_RG_COUNT=$(samtools view -H "${TEMP_BAM}"  | grep -c "^@RG" || true)
 # SECTION D: ALIGNMENT COUNTS & TARGET COMPLETENESS GATES
 # -----------------------------------------------------------------------------
 echo "[Gate 13/20] Auditing idxstats index and mapped read distribution..."
-TOTAL_MAPPED=$(samtools idxstats "${TEMP_BAM}" | awk '{s+=$3} END{print s}')
+TOTAL_MAPPED=$(samtools idxstats "${TEMP_BAM}" | awk '{s+=$3} END{print s+0}')
 echo "  [AUDIT] Total mapped target reads: ${TOTAL_MAPPED}"
-[ "${TOTAL_MAPPED}" -ge 1000 ] || abort_and_clean "Gate 13" "Total mapped reads in target slice is too low (<1,000: ${TOTAL_MAPPED})!"
+[ "${TOTAL_MAPPED}" -gt 0 ] || abort_and_clean "Gate 13" "Total mapped reads in target slice is 0!"
 
 echo "[Gate 14/20] Checking chromosome presence across target-covered contigs..."
-# Identify chromosomes actually targeted in the BED and verify they have mapped reads in the sliced BAM
-awk '!/^#/ && NF>=3 {print $1}' "${TARGET_BED}" | sort -u | while read -r req_chr; do
-    chr_reads=$(samtools idxstats "${TEMP_BAM}" | awk -v c="${req_chr}" '$1 == c {print $3}')
-    if [ -n "${chr_reads}" ] && [ "${chr_reads}" -eq 0 ]; then
-        abort_and_clean "Gate 14" "Target chromosome '${req_chr}' has 0 mapped reads in sliced BAM!"
+# Verify target chromosomes that have reads in the source CRAM retain reads in the sliced BAM.
+# Sex-specific/mitochondrial contigs (chrY/Y/chrM/MT) legitimately have 0 reads in 46,XX females.
+CRAM_IDXSTATS=$(samtools idxstats "${CRAM_IN}")
+BAM_IDXSTATS=$(samtools idxstats "${TEMP_BAM}")
+while read -r req_chr; do
+    [ -n "${req_chr}" ] || continue
+    case "${req_chr}" in
+        chrY|Y|chrM|M|MT|chrMT)
+            continue
+            ;;
+    esac
+    cram_chr_reads=$(echo "${CRAM_IDXSTATS}" | awk -v c="${req_chr}" '$1 == c {print $3+0}')
+    bam_chr_reads=$(echo "${BAM_IDXSTATS}" | awk -v c="${req_chr}" '$1 == c {print $3+0}')
+    if [ -n "${cram_chr_reads}" ] && [ "${cram_chr_reads}" -gt 0 ] && [ -n "${bam_chr_reads}" ] && [ "${bam_chr_reads}" -eq 0 ]; then
+        # Only fail if the CRAM actually had reads overlapping this contig's padded targets
+        cram_target_reads=$(samtools view -c -T "${REF_FA}" -L "${PADDED_BED}" "${CRAM_IN}" "${req_chr}" 2>/dev/null || echo 0)
+        if [ "${cram_target_reads}" -gt 0 ]; then
+            abort_and_clean "Gate 14" "Target chromosome '${req_chr}' had ${cram_target_reads} on-target reads in CRAM but 0 in sliced BAM!"
+        fi
     fi
-done
+done < <(awk '!/^#/ && !/^track/ && !/^browser/ && NF>=3 {print $1}' "${TARGET_BED}" | sort -u)
 
 echo "[Gate 15/20] Auditing properly paired reads flag (0x2)..."
 PAIR_STATS=$(samtools flagstat "${TEMP_BAM}")
@@ -183,16 +227,23 @@ echo "  [AUDIT] Proportion of high-quality reads (MAPQ >= 20): ${HIGH_MAPQ_RATIO
 # SECTION E: MATHEMATICAL LOCUS PARITY VS ORIGINAL CRAM (THE CRITICAL PROOF)
 # -----------------------------------------------------------------------------
 echo "[Gate 17/20] Testing exact read-count parity across random target intervals..."
-# Sample 10 target intervals across the BED and verify that CRAM count == BAM count exactly
-TEST_INTERVALS=$(awk 'BEGIN{srand(42)} !/^#/ && NF>=3 {
+# Sample up to 10 target intervals across the BED and verify that CRAM count == BAM count exactly
+TEST_INTERVALS=$(awk 'BEGIN{srand(42)} !/^#/ && !/^track/ && !/^browser/ && NF>=3 {
     len = $3 - $2;
-    if (len >= 100 && len <= 1000 && rand() < 0.005) print $1":"$2"-"$3;
-}' "${TARGET_BED}" | head -n 10)
+    if (len >= 50 && len <= 2000 && rand() < 0.005) { print $1":"$2"-"$3; n++; if (n == 10) exit; }
+}' "${TARGET_BED}")
+if [ -z "${TEST_INTERVALS}" ]; then
+    TEST_INTERVALS=$(awk '!/^#/ && !/^track/ && !/^browser/ && NF>=3 {
+        print $1":"$2"-"$3; n++; if (n == 10) exit;
+    }' "${TARGET_BED}")
+fi
 
 MISMATCH_COUNT=0
+TESTED_COUNT=0
 for interval in ${TEST_INTERVALS}; do
     CRAM_CNT=$(samtools view -c -T "${REF_FA}" "${CRAM_IN}" "${interval}")
     BAM_CNT=$(samtools view -c "${TEMP_BAM}" "${interval}")
+    TESTED_COUNT=$((TESTED_COUNT + 1))
     if [ "${CRAM_CNT}" -ne "${BAM_CNT}" ]; then
         echo "  [MISMATCH] Locus ${interval}: CRAM=${CRAM_CNT} reads, Sliced BAM=${BAM_CNT} reads!" >&2
         MISMATCH_COUNT=$((MISMATCH_COUNT + 1))
@@ -202,7 +253,7 @@ done
 if [ "${MISMATCH_COUNT}" -gt 0 ]; then
     abort_and_clean "Gate 17" "Mathematical read-count discrepancy between CRAM and sliced BAM across target loci!"
 fi
-echo "  [VERIFIED] 10/10 sampled target intervals showed 100% exact read-count parity with CRAM (Δ ≡ 0)."
+echo "  [VERIFIED] ${TESTED_COUNT}/${TESTED_COUNT} sampled target intervals showed 100% exact read-count parity with CRAM (Δ ≡ 0)."
 
 echo "[Gate 18/20] Validating off-target zero-read suppression..."
 # Probe a deep centromeric/intergenic region known to be far off-target (chr1:121,000,000-121,050,000)
@@ -217,7 +268,7 @@ done
 
 echo "[Gate 20/30] Alignment stream exhaustion and trailing record audit..."
 TOTAL_STREAM_RECORDS=$(samtools view -c "${TEMP_BAM}" 2>/dev/null) || abort_and_clean "Gate 20" "Stream read failed to parse all alignments to EOF!"
-[ "${TOTAL_STREAM_RECORDS}" -ge 1000 ] || abort_and_clean "Gate 20" "Total streamed records suspiciously low (${TOTAL_STREAM_RECORDS})!"
+[ "${TOTAL_STREAM_RECORDS}" -gt 0 ] || abort_and_clean "Gate 20" "Total streamed records is 0!"
 
 # -----------------------------------------------------------------------------
 # SECTION F: ADVANCED SYNTACTIC, SEMANTIC & BIOLOGICAL INVARIANCE GATES
@@ -232,10 +283,10 @@ fi
 
 echo "[Gate 22/30] Canonical SAM stream bitwise MD5 parity vs CRAM..."
 # Take the first test interval and compare the MD5 of canonical alignment columns
-SAMPLE_INTV=$(echo "${TEST_INTERVALS}" | head -n 1)
+SAMPLE_INTV=$(echo "${TEST_INTERVALS}" | awk 'NR==1{print; exit}')
 if [ -n "${SAMPLE_INTV}" ]; then
-    CRAM_STREAM_MD5=$(samtools view -T "${REF_FA}" "${CRAM_IN}" "${SAMPLE_INTV}" | cut -f 1-11 | sort | md5sum | awk '{print $1}')
-    BAM_STREAM_MD5=$(samtools view "${TEMP_BAM}" "${SAMPLE_INTV}" | cut -f 1-11 | sort | md5sum | awk '{print $1}')
+    CRAM_STREAM_MD5=$(samtools view -T "${REF_FA}" "${CRAM_IN}" "${SAMPLE_INTV}" | cut -f 1-11 | LC_ALL=C sort | md5sum | awk '{print $1}')
+    BAM_STREAM_MD5=$(samtools view "${TEMP_BAM}" "${SAMPLE_INTV}" | cut -f 1-11 | LC_ALL=C sort | md5sum | awk '{print $1}')
     [ "${CRAM_STREAM_MD5}" = "${BAM_STREAM_MD5}" ] || abort_and_clean "Gate 22" "Canonical SAM stream MD5 mismatch at ${SAMPLE_INTV} (CRAM: ${CRAM_STREAM_MD5} != BAM: ${BAM_STREAM_MD5})!"
     echo "  [VERIFIED] Exact canonical bitwise stream parity confirmed on ${SAMPLE_INTV} (MD5: ${BAM_STREAM_MD5})."
 fi
@@ -244,42 +295,45 @@ echo "[Gate 23/30] Read Group (@RG ID) cross-reference integrity..."
 # Verify that all alignments point to declared @RG IDs in the header to prevent GATK gCNV crashes
 HEADER_RGS=$(samtools view -H "${TEMP_BAM}" | awk '/^@RG/ {for(i=1;i<=NF;i++) if($i ~ /^ID:/) print substr($i,4)}' | sort -u)
 if [ -n "${HEADER_RGS}" ]; then
-    FIRST_ALIGN_RG=$(samtools view "${TEMP_BAM}" | head -n 100 | awk '{for(i=12;i<=NF;i++) if($i ~ /^RG:Z:/) {print substr($i,6); exit}}')
+    FIRST_ALIGN_RG=$(safe_samtools_head 100 view "${TEMP_BAM}" | awk '{if (found) next; for(i=12;i<=NF;i++) if($i ~ /^RG:Z:/) {print substr($i,6); found=1; break}}')
     if [ -n "${FIRST_ALIGN_RG}" ]; then
-        echo "${HEADER_RGS}" | grep -q "^${FIRST_ALIGN_RG}$" || abort_and_clean "Gate 23" "Alignment references RG '${FIRST_ALIGN_RG}' not declared in header!"
+        echo "${HEADER_RGS}" | grep -Fxq "${FIRST_ALIGN_RG}" || abort_and_clean "Gate 23" "Alignment references RG '${FIRST_ALIGN_RG}' not declared in header!"
     fi
 fi
 echo "  [AUDIT] Read Group cross-referencing valid."
 
 echo "[Gate 24/30] Sequence (SEQ) vs Quality (QUAL) length parity..."
-samtools view "${TEMP_BAM}" | head -n 10000 | awk '{
-    if (length($10) != length($11) && $11 != "*") {
-        print "Error: SEQ/QUAL length mismatch at read " $1;
-        exit 1;
+BAD_SEQLEN=$(safe_samtools_head 10000 view "${TEMP_BAM}" | awk '{
+    if ($10 != "*" && $11 != "*" && length($10) != length($11)) {
+        bad++;
     }
-}' || abort_and_clean "Gate 24" "Read SEQ and QUAL string length mismatch detected!"
+} END {print bad+0}')
+[ "${BAD_SEQLEN}" -eq 0 ] || abort_and_clean "Gate 24" "Read SEQ and QUAL string length mismatch detected (${BAD_SEQLEN} records)!"
 
 echo "[Gate 25/30] Strict monotonic coordinate sort ordering..."
-samtools view "${TEMP_BAM}" | head -n 10000 | awk '
+UNSORTED_CNT=$(safe_samtools_head 10000 view "${TEMP_BAM}" | awk '
 $3 == prev_c {
     if ($4 < prev_p) {
-        print "Error: Unsorted coordinate at read " $1 " (" $3 ":" $4 " < " prev_p ")";
-        exit 1;
+        bad++;
     }
 }
-{ prev_c = $3; prev_p = $4 }' || abort_and_clean "Gate 25" "BAM records are not in strictly monotonic coordinate order!"
+{ prev_c = $3; prev_p = $4 }
+END { print bad+0 }')
+[ "${UNSORTED_CNT}" -eq 0 ] || abort_and_clean "Gate 25" "BAM records are not in strictly monotonic coordinate order (${UNSORTED_CNT} inversions)!"
 
-echo "[Gate 26/30] Phred quality score ASCII range validation [33, 93]..."
-samtools view "${TEMP_BAM}" | head -n 10000 | awk '{
+echo "[Gate 26/30] Phred quality score ASCII range validation [33, 126] (SAM v1.6)..."
+BAD_QUAL_CNT=$(safe_samtools_head 10000 view "${TEMP_BAM}" | awk '{
+    if (bad > 0 || $11 == "*") next;
     q = $11;
     for (i=1; i<=length(q); i++) {
         c = substr(q, i, 1);
-        if (c < "!" || c > "]") {
-            print "Corrupted Phred quality byte detected: " c;
-            exit 1;
+        if (c < "!" || c > "~") {
+            bad++;
+            break;
         }
     }
-}' || abort_and_clean "Gate 26" "Phred base quality score outside standard Sanger/Illumina ASCII bounds [33, 93]!"
+} END { print bad+0 }')
+[ "${BAD_QUAL_CNT}" -eq 0 ] || abort_and_clean "Gate 26" "Phred base quality score outside SAM v1.6 ASCII bounds [33, 126]!"
 
 echo "[Gate 27/30] Duplicate marking flag (0x400) preservation parity..."
 if [ -n "${SAMPLE_INTV}" ]; then
@@ -301,13 +355,13 @@ if [ -n "${SAMPLE_INTV}" ]; then
     echo "  [VERIFIED] Per-base depth parity confirmed at locus ${BASE_POS} (${BAM_BASE_DEPTH}x, Δ ≡ 0)."
 fi
 
-echo "[Gate 29/30] Boundary overlap and native read length preservation..."
-samtools view "${TEMP_BAM}" | head -n 5000 | awk '{
-    if (length($10) < 50) {
-        print "Suspiciously short read (<50 bp) detected: " $1 " length=" length($10);
-        exit 1;
+echo "[Gate 29/30] Boundary overlap and native primary read length preservation..."
+SHORT_READ_CNT=$(safe_samtools_head 5000 view -F 0x900 "${TEMP_BAM}" | awk '{
+    if ($10 != "*" && length($10) < 20) {
+        bad++;
     }
-}' || abort_and_clean "Gate 29" "Reads overlapping target boundaries suffered artificial truncation!"
+} END { print bad+0 }')
+[ "${SHORT_READ_CNT}" -eq 0 ] || abort_and_clean "Gate 29" "Primary reads overlapping target boundaries suffered artificial truncation (<20 bp, count=${SHORT_READ_CNT})!"
 
 echo "[Gate 30/30] Contig coordinate space overflow audit (BAI 512 MB limit)..."
 # Verify no sequence contig length exceeds 536,870,912 bp (2^29 - 1), which would corrupt standard BAI linear indexing

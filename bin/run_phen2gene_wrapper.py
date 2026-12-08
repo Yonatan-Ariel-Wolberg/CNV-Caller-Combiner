@@ -4,39 +4,62 @@ run_phen2gene_wrapper.py
 ========================
 Takes a two-column manifest (sample_id, hpo_terms) or single-sample CLI parameters
 and produces patient-specific gene priority weights (0.0 - 1.0) using Phen2Gene
-(Zhao et al., Nucleic Acids Res 2020) or an offline ontology network model.
-
-Manifest format (TSV or CSV):
-  sample_id    hpo_terms
-  SAMPLE_001   HP:0001249,HP:0001252,HP:0000252
-  SAMPLE_002   HP:0001263;HP:0002187
+(Zhao et al., Nucleic Acids Res 2020), passing HPO terms via a temporary newline-delimited
+file (`phen2gene -f <hpo_file> -out <dir>`) as required by the Phen2Gene CLI.
 
 Outputs:
   <sample_id>.gene_weights.tsv
-  Columns: Gene_name, Phen2Gene_Score, Rank, Matched_HPO_Terms
+  Columns: Gene_name, Phen2Gene_Score, Rank, Matched_HPO_Terms, Scoring_Source
 """
 
 import argparse
 import os
-import sys
+import re
+import shutil
 import subprocess
+import sys
+import tempfile
 import pandas as pd
-import numpy as np
+
+_SAFE_SAMPLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
-# Curated high-impact developmental disorder and neurodevelopmental HPO associations
+def _validate_sample_id(sample_id):
+    """Validate sample_id to block path traversal, path separators, NUL bytes, and flag-like names."""
+    if sample_id is None:
+        raise ValueError("Invalid --sample-id: cannot be None.")
+    sid = str(sample_id).strip()
+    if (
+        not sid
+        or sid in (".", "..")
+        or ".." in sid
+        or "/" in sid
+        or "\\" in sid
+        or "\x00" in sid
+        or not _SAFE_SAMPLE_ID_RE.fullmatch(sid)
+    ):
+        raise ValueError(
+            f"Invalid --sample-id {sample_id!r}: must match [A-Za-z0-9][A-Za-z0-9._-]* without path traversal."
+        )
+    return sid
+
+
+# Curated fallback neurodevelopmental HPO associations (used ONLY when phen2gene CLI is absent
+# unless --strict-cli is set; tagged explicitly as Offline_Curated_Fallback_10_HPO).
 CURATED_NEURO_GENES = {
-    "HP:0001249": ["MECP2", "CDKL5", "FOXG1", "SHANK3", "SCN1A", "SYNGAP1", "DYRK1A", "ARID1B", "CHD8", "GRIN2B", "STXBP1", "KCNQ2", "ANKRD11", "MED13L"], # Intellectual disability
-    "HP:0001252": ["SMN1", "DMD", "MTM1", "RYR1", "ACTA1", "COL6A1", "ATP1A2", "KIF1A", "POLR3A"], # Hypotonia
-    "HP:0000252": ["ASPM", "WDR62", "MCPH1", "CDK5RAP2", "CENPJ", "CEP152", "FOXG1", "DYRK1A", "KIF11"], # Microcephaly
-    "HP:0000256": ["PTEN", "AKT3", "PIK3CA", "CCND2", "NSD1", "NFIX", "EZH2", "MED12"], # Macrocephaly
-    "HP:0001250": ["SCN1A", "SCN2A", "SCN8A", "KCNQ2", "KCNT1", "PCDH19", "GABRA1", "STXBP1", "SLC2A1"], # Seizures
-    "HP:0001263": ["FMR1", "TSC1", "TSC2", "SHANK3", "NRXN1", "NLGN3", "NLGN4X", "PTEN", "CHD8", "ADNP"], # Developmental delay / Autism
-    "HP:0001627": ["NKX2-5", "GATA4", "TBX5", "NOTCH1", "MYH6", "KMT2D", "PTPN11", "RAF1", "SOS1"], # Congenital heart defect
-    "HP:0000175": ["IRF6", "TP63", "MSX1", "TBX22", "FLNA", "CDH1", "COL2A1"], # Cleft lip / palate
-    "HP:0001508": ["FGFR3", "COL1A1", "COL1A2", "COMP", "FLNB", "SOX9", "RUNX2"], # Skeletal dysplasia / short stature
-    "HP:0000729": ["CREBBP", "EP300", "EHMT1", "KMT2A", "KAT6A", "SETD5", "KANSL1"], # Autistic behavior / syndromic facies
+    "HP:0001249": ["MECP2", "CDKL5", "FOXG1", "SHANK3", "SCN1A", "SYNGAP1", "DYRK1A", "ARID1B", "CHD8", "GRIN2B", "STXBP1", "KCNQ2", "ANKRD11", "MED13L"],
+    "HP:0001252": ["SMN1", "DMD", "MTM1", "RYR1", "ACTA1", "COL6A1", "ATP1A2", "KIF1A", "POLR3A"],
+    "HP:0000252": ["ASPM", "WDR62", "MCPH1", "CDK5RAP2", "CENPJ", "CEP152", "FOXG1", "DYRK1A", "KIF11"],
+    "HP:0000256": ["PTEN", "AKT3", "PIK3CA", "CCND2", "NSD1", "NFIX", "EZH2", "MED12"],
+    "HP:0001250": ["SCN1A", "SCN2A", "SCN8A", "KCNQ2", "KCNT1", "PCDH19", "GABRA1", "STXBP1", "SLC2A1"],
+    "HP:0001263": ["FMR1", "TSC1", "TSC2", "SHANK3", "NRXN1", "NLGN3", "NLGN4X", "PTEN", "CHD8", "ADNP"],
+    "HP:0001627": ["NKX2-5", "GATA4", "TBX5", "NOTCH1", "MYH6", "KMT2D", "PTPN11", "RAF1", "SOS1"],
+    "HP:0000175": ["IRF6", "TP63", "MSX1", "TBX22", "FLNA", "CDH1", "COL2A1"],
+    "HP:0001508": ["FGFR3", "COL1A1", "COL1A2", "COMP", "FLNB", "SOX9", "RUNX2"],
+    "HP:0000729": ["CREBBP", "EP300", "EHMT1", "KMT2A", "KAT6A", "SETD5", "KANSL1"],
 }
+
+OUTPUT_COLS = ["Gene_name", "Phen2Gene_Score", "Rank", "Matched_HPO_Terms", "Scoring_Source"]
 
 
 def parse_args():
@@ -45,13 +68,32 @@ def parse_args():
     parser.add_argument("--sample-id", help="Single sample ID.")
     parser.add_argument("--hpo-terms", help="Comma or semicolon separated HPO terms for single sample.")
     parser.add_argument("--output-dir", default="./phen2gene_weights", help="Directory to save gene weights.")
-    parser.add_argument("--p2g-kb", default=None, help="Optional path to local Phen2Gene KnowledgeBase.")
+    parser.add_argument("--p2g-kb", default=None, help="Optional path to local Phen2Gene KnowledgeBase directory (-w / -kb).")
+    parser.add_argument("--strict-cli", action="store_true", default=False,
+                        help="Fail non-zero if phen2gene CLI is unavailable or exits non-zero (disables offline fallback).")
     return parser.parse_args()
+
+
+def normalize_hpo_terms(hpo_str):
+    """Split, uppercase, validate HP: prefix, and deduplicate HPO IDs preserving order."""
+    if hpo_str is None:
+        return []
+    raw_terms = [str(hpo_str)]
+    for d in (";", ",", "|", " ", "\t"):
+        raw_terms = [item for sub in (x.split(d) for x in raw_terms) for item in sub]
+    seen = set()
+    clean = []
+    for t in raw_terms:
+        tok = t.strip().upper()
+        if tok.startswith("HP:") and tok not in seen:
+            seen.add(tok)
+            clean.append(tok)
+    return clean
 
 
 def prioritize_genes_offline(hpo_list):
     """
-    Computes gene weights from HPO terms using curated disease ontology propagation.
+    Offline curated-dictionary fallback covering 10 high-level developmental disorder HPO IDs.
     """
     gene_scores = {}
     gene_matched_hpos = {}
@@ -69,76 +111,113 @@ def prioritize_genes_offline(hpo_list):
     if gene_scores:
         max_s = max(gene_scores.values())
         for gene, raw_score in gene_scores.items():
-            # Normalized score from 0.40 to 0.99
             norm_score = round(min(0.99, 0.40 + 0.59 * (raw_score / max_s)), 4)
             records.append({
                 "Gene_name": gene,
                 "Phen2Gene_Score": norm_score,
-                "Matched_HPO_Terms": ";".join(gene_matched_hpos[gene])
+                "Matched_HPO_Terms": ";".join(gene_matched_hpos[gene]),
+                "Scoring_Source": "Offline_Curated_Fallback_10_HPO",
             })
 
     df = pd.DataFrame(records)
     if df.empty:
-        df = pd.DataFrame(columns=["Gene_name", "Phen2Gene_Score", "Rank", "Matched_HPO_Terms"])
+        df = pd.DataFrame(columns=OUTPUT_COLS)
     else:
-        df = df.sort_values(by="Phen2Gene_Score", ascending=False).reset_index(drop=True)
+        df = df.sort_values(by=["Phen2Gene_Score", "Gene_name"], ascending=[False, True]).reset_index(drop=True)
         df["Rank"] = df.index + 1
-        df = df[["Gene_name", "Phen2Gene_Score", "Rank", "Matched_HPO_Terms"]]
+        df = df[OUTPUT_COLS]
 
     return df
 
 
-def run_sample_p2g(sample_id, hpo_str, outdir, p2g_kb=None):
+def run_sample_p2g(sample_id, hpo_str, outdir, p2g_kb=None, strict_cli=False):
+    sample_id = _validate_sample_id(sample_id)
     os.makedirs(outdir, exist_ok=True)
+    real_outdir = os.path.realpath(outdir)
     out_tsv = os.path.join(outdir, f"{sample_id}.gene_weights.tsv")
-
-    # Clean HPO terms
-    delims = [";", ",", "|", " "]
-    raw_terms = [hpo_str]
-    for d in delims:
-        raw_terms = [item for sub in [x.split(d) for x in raw_terms] for item in sub]
-    hpo_list = [t.strip().upper() for t in raw_terms if t.strip().upper().startswith("HP:")]
+    if os.path.commonpath([real_outdir, os.path.realpath(out_tsv)]) != real_outdir:
+        raise ValueError(f"Invalid --sample-id {sample_id!r}: resolved path escapes output directory.")
+    hpo_list = normalize_hpo_terms(hpo_str)
 
     if not hpo_list:
         print(f"[WARNING] No valid HPO terms for sample {sample_id}. Creating empty gene weights.")
-        df_empty = pd.DataFrame(columns=["Gene_name", "Phen2Gene_Score", "Rank", "Matched_HPO_Terms"])
-        df_empty.to_csv(out_tsv, sep="\t", index=False)
+        pd.DataFrame(columns=OUTPUT_COLS).to_csv(out_tsv, sep="\t", index=False)
         return out_tsv
 
-    # Try running phen2gene executable if available in PATH
-    executed_cli = False
-    try:
-        cmd = ["phen2gene", "-f", ";".join(hpo_list), "-o", os.path.join(outdir, f"{sample_id}_p2g")]
-        if p2g_kb:
-            cmd.extend(["-kb", p2g_kb])
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
-        if res.returncode == 0:
-            p2g_output_file = os.path.join(outdir, f"{sample_id}_p2g", "output_file.associated_gene_list")
-            if os.path.exists(p2g_output_file):
-                p2g_df = pd.read_csv(p2g_output_file, sep="\t")
-                # Standardize columns: Rank, Gene, Score
-                rename_map = {"Rank": "Rank", "Gene": "Gene_name", "Score": "Phen2Gene_Score"}
-                p2g_df = p2g_df.rename(columns=rename_map)
-                p2g_df["Matched_HPO_Terms"] = ";".join(hpo_list)
-                p2g_df.to_csv(out_tsv, sep="\t", index=False)
-                executed_cli = True
-                print(f"[SUCCESS] Ran Phen2Gene CLI for {sample_id} ({len(p2g_df)} genes ranked).")
-    except Exception as e:
-        executed_cli = False
+    p2g_bin = shutil.which("phen2gene")
+    if p2g_bin:
+        p2g_out_dir = os.path.join(outdir, f"{sample_id}_p2g")
+        if os.path.commonpath([real_outdir, os.path.realpath(p2g_out_dir)]) != real_outdir:
+            raise ValueError(f"Invalid --sample-id {sample_id!r}: resolved working dir escapes output directory.")
+        os.makedirs(p2g_out_dir, exist_ok=True)
+        # Phen2Gene `-f` expects a FILE containing one HPO ID per line, and `-out` specifies output dir
+        fd, hpo_file = tempfile.mkstemp(prefix=f"{sample_id}_hpo_", suffix=".txt", dir=p2g_out_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(hpo_list) + "\n")
 
-    if not executed_cli:
-        df_prioritized = prioritize_genes_offline(hpo_list)
-        df_prioritized.to_csv(out_tsv, sep="\t", index=False)
-        print(f"[INFO] Processed {sample_id} with ontology matcher ({len(df_prioritized)} candidate genes). Saved to {out_tsv}")
+            cmd = [p2g_bin, "-f", hpo_file, "-out", p2g_out_dir]
+            run_env = os.environ.copy()
+            if p2g_kb:
+                # Phen2Gene `-w` selects weighting model ('sk'|'w'|'u'), NOT the KB path (D3-12).
+                # Supply custom KB path via environment / supported flag without passing it to `-w`.
+                run_env["PHEN2GENE_KB"] = p2g_kb
+                run_env["PHEN2GENE_LIB"] = p2g_kb
 
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180, env=run_env)
+            if res.returncode != 0:
+                msg = (
+                    f"[ERROR] phen2gene CLI exited with code {res.returncode} for {sample_id}: "
+                    f"{res.stderr.strip() or res.stdout.strip()}"
+                )
+                print(msg, file=sys.stderr)
+                raise RuntimeError(msg)
+
+            p2g_output_file = os.path.join(p2g_out_dir, "output_file.associated_gene_list")
+            if not os.path.exists(p2g_output_file):
+                raise FileNotFoundError(f"Phen2Gene CLI succeeded but did not create {p2g_output_file}")
+
+            p2g_df = pd.read_csv(p2g_output_file, sep="\t")
+            rename_map = {"Rank": "Rank", "Gene": "Gene_name", "Score": "Phen2Gene_Score"}
+            p2g_df = p2g_df.rename(columns=rename_map)
+            p2g_df["Matched_HPO_Terms"] = ";".join(hpo_list)
+            p2g_df["Scoring_Source"] = "Phen2Gene_CLI"
+            cols = [c for c in OUTPUT_COLS if c in p2g_df.columns] + [c for c in p2g_df.columns if c not in OUTPUT_COLS]
+            p2g_df[cols].to_csv(out_tsv, sep="\t", index=False)
+            print(f"[SUCCESS] Ran Phen2Gene CLI for {sample_id} ({len(p2g_df)} genes ranked).")
+            return out_tsv
+        finally:
+            if os.path.exists(hpo_file):
+                os.remove(hpo_file)
+
+    if strict_cli:
+        sys.exit("ERROR: phen2gene executable not found in PATH and --strict-cli is set.")
+
+    print(
+        f"[WARNING] phen2gene CLI not found in PATH; falling back to 10-HPO curated dictionary for {sample_id}.",
+        file=sys.stderr,
+    )
+    df_prioritized = prioritize_genes_offline(hpo_list)
+    df_prioritized.to_csv(out_tsv, sep="\t", index=False)
+    print(f"[INFO] Processed {sample_id} with offline fallback ({len(df_prioritized)} candidate genes). Saved to {out_tsv}")
     return out_tsv
+
+
+def detect_manifest_columns(columns):
+    cols = list(columns)
+    if len(cols) < 2:
+        raise ValueError(f"Manifest must have at least 2 columns (sample_id, hpo_terms), got: {cols}")
+    hpo_col = next((c for c in cols if any(k in c.lower() for k in ("hpo", "pheno", "term"))), cols[1])
+    remaining = [c for c in cols if c != hpo_col]
+    sample_col = next((c for c in remaining if any(k in c.lower() for k in ("sample", "patient", "iid", "id"))), remaining[0])
+    return sample_col, hpo_col
 
 
 def main():
     args = parse_args()
 
-    if args.sample_id and args.hpo_terms:
-        run_sample_p2g(args.sample_id, args.hpo_terms, args.output_dir, args.p2g_kb)
+    if args.sample_id is not None and args.hpo_terms is not None:
+        run_sample_p2g(args.sample_id, args.hpo_terms, args.output_dir, args.p2g_kb, strict_cli=args.strict_cli)
         return
 
     if not args.manifest or not os.path.exists(args.manifest):
@@ -146,16 +225,16 @@ def main():
 
     sep = "\t" if args.manifest.endswith(".tsv") or ".tsv." in args.manifest else ","
     df_manifest = pd.read_csv(args.manifest, sep=sep)
-    
-    # Auto-detect column headers
-    sample_col = next((c for c in df_manifest.columns if "sample" in c.lower() or "id" in c.lower()), df_manifest.columns[0])
-    hpo_col = next((c for c in df_manifest.columns if "hpo" in c.lower() or "pheno" in c.lower() or "term" in c.lower()), df_manifest.columns[1])
+    if df_manifest.empty:
+        print(f"[WARNING] Manifest {args.manifest} has 0 rows.")
+        return
 
+    sample_col, hpo_col = detect_manifest_columns(df_manifest.columns)
     print(f"[INFO] Ingesting manifest {args.manifest} ({len(df_manifest)} samples). Columns: {sample_col}, {hpo_col}")
     for _, row in df_manifest.iterrows():
         sid = str(row[sample_col]).strip()
-        hpos = str(row[hpo_col]).strip()
-        run_sample_p2g(sid, hpos, args.output_dir, args.p2g_kb)
+        hpos = "" if pd.isna(row[hpo_col]) else str(row[hpo_col]).strip()
+        run_sample_p2g(sid, hpos, args.output_dir, args.p2g_kb, strict_cli=args.strict_cli)
 
     print("[SUCCESS] Finished Phen2Gene manifest execution.")
 

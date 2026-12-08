@@ -14,7 +14,16 @@
 # =============================================================================
 
 # Exit immediately if a command fails, unset variable, or pipe failure
-set -euo pipefail
+# --- Shared CNV-Caller-Combiner Bash error trap & CNV_DEBUG=1 trace ---
+_CNV_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${_CNV_BIN_DIR}/lib/common_debug.sh" ]]; then
+    # shellcheck source=lib/common_debug.sh
+    source "${_CNV_BIN_DIR}/lib/common_debug.sh"
+    cnv_strict_mode
+else
+    set -Eeuo pipefail
+fi
+# ----------------------------------------------------------------------
 
 # --- Step 1: Download the original hg19 file from CLAMMS ---
 echo "Downloading clamms_special_regions.bed (hg19)..."
@@ -29,13 +38,16 @@ chmod +x liftOver
 echo "Downloading chain file..."
 wget -qO hg19ToHg38.over.chain.gz http://hgdownload.cse.ucsc.edu/goldenpath/hg19/liftOver/hg19ToHg38.over.chain.gz
 
-# --- Step 4: Run the conversion ---
+# --- Step 4: Normalize chr-prefix for UCSC hg19ToHg38 chain & run liftOver ---
 echo "Converting coordinates to hg38..."
+awk 'BEGIN{FS=OFS="\t"} !/^#/ && NF>=3 { if ($1 !~ /^chr/) $1="chr"$1; print }' \
+  clamms_special_regions_hg19.bed > clamms_special_regions_hg19.ucsc.bed
 ./liftOver \
-  clamms_special_regions_hg19.bed \
+  clamms_special_regions_hg19.ucsc.bed \
   hg19ToHg38.over.chain.gz \
   clamms_special_regions_hg38.tmp.bed \
   unmapped_regions.bed
+rm -f clamms_special_regions_hg19.ucsc.bed
 
 # Sort the liftover output by chromosome and numeric start coordinate
 LC_ALL=C sort -k1,1 -k2,2n clamms_special_regions_hg38.tmp.bed > clamms_special_regions_hg38.bed

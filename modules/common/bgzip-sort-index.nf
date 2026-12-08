@@ -26,7 +26,7 @@ def get_canonical_caller(String dir_suffix, String tool_annot) {
 process BGZIP_SORT_INDEX_VCF {
     tag "${vcf_file.simpleName}"
     label 'bcftools'
-    publishDir { "${params.outdir}/${dir_suffix}/vcfs" }, mode: 'copy', overwrite: true
+    publishDir { "${params.outdir}/${dir_suffix}/vcfs" }, mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path vcf_file
@@ -40,11 +40,11 @@ process BGZIP_SORT_INDEX_VCF {
     script:
     def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
     def sample_name = vcf_file.name
-        .replaceAll(/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH).*/, '')
-        .replaceAll(/\.(raw\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth).*/, '')
-        .replaceAll(/(\.sorted|\.filtered|\.cnv|\.annotated)*\.(vcf|vcf\.gz)$/, '')
-        .replaceAll(/\.vcf$/, '')
-        .replaceAll(/\.md$/, '')
+        .replaceAll(/(?i)_(CANOES|CLAMMS|XHMM|CNVKIT|GATK[-_]?GCNV|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*/, '')
+        .replaceAll(/(?i)\.(raw\.)?(canoes|clamms|xhmm|cnvkit|gatk[-_]?gcnv|gcnv|dragen|exomedepth|svaba).*/, '')
+        .replaceAll(/(?i)(\.sorted|\.filtered|\.cnv|\.annotated)*\.(vcf|vcf\.gz)$/, '')
+        .replaceAll(/(?i)\.vcf$/, '')
+        .replaceAll(/(?i)\.md$/, '')
     def sorted_gz = "${sample_name}.raw.${caller}.cnv.vcf.gz"
     """
     #!/bin/bash
@@ -52,28 +52,45 @@ process BGZIP_SORT_INDEX_VCF {
 
     printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
 
-    echo "${sample_name}" > sample_id.txt
-    bcftools reheader -s sample_id.txt "${vcf_file}" -o reheadered.vcf
+    n_samples=\$(bcftools query -l "${vcf_file}" 2>/dev/null | wc -l || echo 0)
+    if [ "\${n_samples}" -eq 1 ]; then
+        echo "${sample_name}" > sample_id.txt
+        bcftools reheader -s sample_id.txt "${vcf_file}" -o reheadered.vcf
+    else
+        bcftools view "${vcf_file}" -O v -o reheadered.vcf
+    fi
 
-    bcftools query -f '%CHROM\\t%POS0\\t%END\\n' reheadered.vcf | \\
-        awk -v tool="${tool_annot}" 'BEGIN{OFS="\\t"} {print \$1, \$2, \$3, tool}' | \\
-        sort -k1,1 -k2,2n | \\
-        bgzip -c > ${sample_name}_tool_annot.bed.gz
-    tabix -p bed ${sample_name}_tool_annot.bed.gz
+    # Build uncompressed BED first so empty-VCF check is not fooled by bgzip's 28-byte EOF block
+    # and handle missing/non-numeric END (e.g. BND records) safely.
+    bcftools query -f '%CHROM\\t%POS0\\t%END\\n' reheadered.vcf 2>/dev/null | \\
+        awk -v tool="${tool_annot}" 'BEGIN{OFS="\\t"} NF>=2 {
+            s = \$2 + 0;
+            e = (NF >= 3 && \$3 ~ /^[0-9]+\$/ && (\$3 + 0) > s) ? (\$3 + 0) : (s + 1);
+            print \$1, s, e, tool;
+        }' | \\
+        LC_ALL=C sort -k1,1 -k2,2n -k3,3n -u > ${sample_name}_tool_annot.bed || true
 
-    bcftools annotate \\
-        -a ${sample_name}_tool_annot.bed.gz \\
-        -c CHROM,FROM,TO,INFO/TOOL \\
-        -h extra_header.txt \\
-        reheadered.vcf \\
-        -O v -o ${sample_name}_annotated.vcf
+    if [ -s ${sample_name}_tool_annot.bed ]; then
+        bgzip -c ${sample_name}_tool_annot.bed > ${sample_name}_tool_annot.bed.gz
+        tabix -p bed ${sample_name}_tool_annot.bed.gz
+        bcftools annotate \\
+            -a ${sample_name}_tool_annot.bed.gz \\
+            -c CHROM,FROM,TO,INFO/TOOL \\
+            -h extra_header.txt \\
+            reheadered.vcf \\
+            -O z -o ${sample_name}_annotated.vcf.gz
+    else
+        bcftools annotate \\
+            -h extra_header.txt \\
+            reheadered.vcf \\
+            -O z -o ${sample_name}_annotated.vcf.gz
+    fi
 
-    bgzip -c ${sample_name}_annotated.vcf > ${sample_name}_annotated.vcf.gz
     bcftools sort ${sample_name}_annotated.vcf.gz -o ${sorted_gz} -O z
     tabix -p vcf ${sorted_gz}
 
-    rm -f ${sample_name}_tool_annot.bed.gz ${sample_name}_tool_annot.bed.gz.tbi \\
-          ${sample_name}_annotated.vcf ${sample_name}_annotated.vcf.gz reheadered.vcf sample_id.txt
+    rm -f ${sample_name}_tool_annot.bed ${sample_name}_tool_annot.bed.gz ${sample_name}_tool_annot.bed.gz.tbi \\
+          ${sample_name}_annotated.vcf.gz reheadered.vcf sample_id.txt extra_header.txt
     """
 }
 
@@ -82,7 +99,7 @@ process BGZIP_SORT_INDEX_VCF {
 process BGZIP_SORT_INDEX_TUPLE_VCF {
     tag "${sample_id}"
     label 'bcftools'
-    publishDir { "${params.outdir}/${dir_suffix}/vcfs" }, mode: 'copy', overwrite: true
+    publishDir { "${params.outdir}/${dir_suffix}/vcfs" }, mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(vcf_file)
@@ -96,7 +113,7 @@ process BGZIP_SORT_INDEX_TUPLE_VCF {
 
     script:
     def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
-    clean_sample_id = sample_id.toString().replaceAll(/\.md$/, '')
+    clean_sample_id = sample_id.toString().replaceAll(/(?i)\.md$/, '')
     def sorted_gz = "${clean_sample_id}.raw.${caller}.cnv.vcf.gz"
     """
     #!/bin/bash
@@ -104,28 +121,43 @@ process BGZIP_SORT_INDEX_TUPLE_VCF {
 
     printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
 
-    echo "${clean_sample_id}" > sample_id.txt
-    bcftools reheader -s sample_id.txt "${vcf_file}" -o reheadered.vcf
+    n_samples=\$(bcftools query -l "${vcf_file}" 2>/dev/null | wc -l || echo 0)
+    if [ "\${n_samples}" -eq 1 ]; then
+        echo "${clean_sample_id}" > sample_id.txt
+        bcftools reheader -s sample_id.txt "${vcf_file}" -o reheadered.vcf
+    else
+        bcftools view "${vcf_file}" -O v -o reheadered.vcf
+    fi
 
-    bcftools query -f '%CHROM\\t%POS0\\t%END\\n' reheadered.vcf | \\
-        awk -v tool="${tool_annot}" 'BEGIN{OFS="\\t"} {print \$1, \$2, \$3, tool}' | \\
-        sort -k1,1 -k2,2n | \\
-        bgzip -c > ${clean_sample_id}_tool_annot.bed.gz
-    tabix -p bed ${clean_sample_id}_tool_annot.bed.gz
+    bcftools query -f '%CHROM\\t%POS0\\t%END\\n' reheadered.vcf 2>/dev/null | \\
+        awk -v tool="${tool_annot}" 'BEGIN{OFS="\\t"} NF>=2 {
+            s = \$2 + 0;
+            e = (NF >= 3 && \$3 ~ /^[0-9]+\$/ && (\$3 + 0) > s) ? (\$3 + 0) : (s + 1);
+            print \$1, s, e, tool;
+        }' | \\
+        LC_ALL=C sort -k1,1 -k2,2n -k3,3n -u > ${clean_sample_id}_tool_annot.bed || true
 
-    bcftools annotate \\
-        -a ${clean_sample_id}_tool_annot.bed.gz \\
-        -c CHROM,FROM,TO,INFO/TOOL \\
-        -h extra_header.txt \\
-        reheadered.vcf \\
-        -O v -o ${clean_sample_id}_annotated.vcf
+    if [ -s ${clean_sample_id}_tool_annot.bed ]; then
+        bgzip -c ${clean_sample_id}_tool_annot.bed > ${clean_sample_id}_tool_annot.bed.gz
+        tabix -p bed ${clean_sample_id}_tool_annot.bed.gz
+        bcftools annotate \\
+            -a ${clean_sample_id}_tool_annot.bed.gz \\
+            -c CHROM,FROM,TO,INFO/TOOL \\
+            -h extra_header.txt \\
+            reheadered.vcf \\
+            -O z -o ${clean_sample_id}_annotated.vcf.gz
+    else
+        bcftools annotate \\
+            -h extra_header.txt \\
+            reheadered.vcf \\
+            -O z -o ${clean_sample_id}_annotated.vcf.gz
+    fi
 
-    bgzip -c ${clean_sample_id}_annotated.vcf > ${clean_sample_id}_annotated.vcf.gz
     bcftools sort ${clean_sample_id}_annotated.vcf.gz -o ${sorted_gz} -O z
     tabix -p vcf ${sorted_gz}
 
-    rm -f ${clean_sample_id}_tool_annot.bed.gz ${clean_sample_id}_tool_annot.bed.gz.tbi \\
-          ${clean_sample_id}_annotated.vcf ${clean_sample_id}_annotated.vcf.gz reheadered.vcf sample_id.txt
+    rm -f ${clean_sample_id}_tool_annot.bed ${clean_sample_id}_tool_annot.bed.gz ${clean_sample_id}_tool_annot.bed.gz.tbi \\
+          ${clean_sample_id}_annotated.vcf.gz reheadered.vcf sample_id.txt extra_header.txt
     """
 }
 
@@ -134,7 +166,7 @@ process BGZIP_SORT_INDEX_TUPLE_VCF {
 process BGZIP_SORT_INDEX_SV_TUPLE_VCF {
     tag "${sample_id}"
     label 'bcftools'
-    publishDir { "${params.outdir}/${dir_suffix}" }, mode: 'copy', overwrite: true
+    publishDir { "${params.outdir}/${dir_suffix}" }, mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(vcf_file)
@@ -148,7 +180,7 @@ process BGZIP_SORT_INDEX_SV_TUPLE_VCF {
 
     script:
     def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
-    clean_sample_id = sample_id.toString().replaceAll(/\.md$/, '')
+    clean_sample_id = sample_id.toString().replaceAll(/(?i)\.md$/, '')
     def sorted_gz = "${clean_sample_id}.raw.${caller}.sv.vcf.gz"
     """
     #!/bin/bash
@@ -156,15 +188,26 @@ process BGZIP_SORT_INDEX_SV_TUPLE_VCF {
 
     printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
 
-    echo "${clean_sample_id}" > sample_id.txt
-    bcftools reheader -s sample_id.txt "${vcf_file}" -o reheadered.vcf
+    n_samples=\$(bcftools query -l "${vcf_file}" 2>/dev/null | wc -l || echo 0)
+    if [ "\${n_samples}" -eq 1 ]; then
+        echo "${clean_sample_id}" > sample_id.txt
+        bcftools reheader -s sample_id.txt "${vcf_file}" -o reheadered.vcf
+    else
+        bcftools view "${vcf_file}" -O v -o reheadered.vcf
+    fi
 
+    # Check uncompressed BED non-emptiness BEFORE bgzip (avoids 28-byte EOF false positive)
+    # and coerce missing/dot END on BND breakend records to POS0 + 1.
     bcftools query -f '%CHROM\\t%POS0\\t%END\\n' reheadered.vcf 2>/dev/null | \\
-        awk -v tool="${tool_annot}" 'BEGIN{OFS="\\t"} {print \$1, \$2, \$3, tool}' | \\
-        sort -k1,1 -k2,2n | \\
-        bgzip -c > ${clean_sample_id}_tool_annot.bed.gz || true
+        awk -v tool="${tool_annot}" 'BEGIN{OFS="\\t"} NF>=2 {
+            s = \$2 + 0;
+            e = (NF >= 3 && \$3 ~ /^[0-9]+\$/ && (\$3 + 0) > s) ? (\$3 + 0) : (s + 1);
+            print \$1, s, e, tool;
+        }' | \\
+        LC_ALL=C sort -k1,1 -k2,2n -k3,3n -u > ${clean_sample_id}_tool_annot.bed || true
 
-    if [ -s ${clean_sample_id}_tool_annot.bed.gz ]; then
+    if [ -s ${clean_sample_id}_tool_annot.bed ]; then
+        bgzip -c ${clean_sample_id}_tool_annot.bed > ${clean_sample_id}_tool_annot.bed.gz
         tabix -p bed ${clean_sample_id}_tool_annot.bed.gz
         bcftools annotate \\
             -a ${clean_sample_id}_tool_annot.bed.gz \\
@@ -173,15 +216,18 @@ process BGZIP_SORT_INDEX_SV_TUPLE_VCF {
             reheadered.vcf \\
             -O z -o ${sorted_gz}
     else
-        bgzip -c reheadered.vcf > ${sorted_gz}
+        bcftools annotate \\
+            -h extra_header.txt \\
+            reheadered.vcf \\
+            -O z -o ${sorted_gz}
     fi
 
     bcftools sort ${sorted_gz} -o ${sorted_gz}.tmp -O z
     mv ${sorted_gz}.tmp ${sorted_gz}
     tabix -p vcf ${sorted_gz}
 
-    rm -f ${clean_sample_id}_tool_annot.bed.gz ${clean_sample_id}_tool_annot.bed.gz.tbi \\
-          reheadered.vcf sample_id.txt
+    rm -f ${clean_sample_id}_tool_annot.bed ${clean_sample_id}_tool_annot.bed.gz ${clean_sample_id}_tool_annot.bed.gz.tbi \\
+          reheadered.vcf sample_id.txt extra_header.txt
     """
 }
 
@@ -190,7 +236,7 @@ process BGZIP_SORT_INDEX_SV_TUPLE_VCF {
 process BGZIP_SORT_INDEX_SV_VCF {
     tag "${vcf_file.simpleName}"
     label 'bcftools'
-    publishDir { "${params.outdir}/${dir_suffix}" }, mode: 'copy', overwrite: true
+    publishDir { "${params.outdir}/${dir_suffix}" }, mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path vcf_file
@@ -205,11 +251,11 @@ process BGZIP_SORT_INDEX_SV_VCF {
     script:
     def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
     sample_name = vcf_file.name
-        .replaceAll(/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*/, '')
-        .replaceAll(/\.(raw\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth|svaba).*/, '')
-        .replaceAll(/(\.sorted|\.filtered|\.cnv|\.sv|\.annotated)*\.(vcf|vcf\.gz)$/, '')
-        .replaceAll(/\.vcf$/, '')
-        .replaceAll(/\.md$/, '')
+        .replaceAll(/(?i)_(CANOES|CLAMMS|XHMM|CNVKIT|GATK[-_]?GCNV|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*/, '')
+        .replaceAll(/(?i)\.(raw\.)?(canoes|clamms|xhmm|cnvkit|gatk[-_]?gcnv|gcnv|dragen|exomedepth|svaba).*/, '')
+        .replaceAll(/(?i)(\.sorted|\.filtered|\.cnv|\.sv|\.annotated)*\.(vcf|vcf\.gz)$/, '')
+        .replaceAll(/(?i)\.vcf$/, '')
+        .replaceAll(/(?i)\.md$/, '')
     def sorted_gz = "${sample_name}.raw.${caller}.sv.vcf.gz"
     """
     #!/bin/bash
@@ -217,15 +263,24 @@ process BGZIP_SORT_INDEX_SV_VCF {
 
     printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
 
-    echo "${sample_name}" > sample_id.txt
-    bcftools reheader -s sample_id.txt "${vcf_file}" -o reheadered.vcf
+    n_samples=\$(bcftools query -l "${vcf_file}" 2>/dev/null | wc -l || echo 0)
+    if [ "\${n_samples}" -eq 1 ]; then
+        echo "${sample_name}" > sample_id.txt
+        bcftools reheader -s sample_id.txt "${vcf_file}" -o reheadered.vcf
+    else
+        bcftools view "${vcf_file}" -O v -o reheadered.vcf
+    fi
 
     bcftools query -f '%CHROM\\t%POS0\\t%END\\n' reheadered.vcf 2>/dev/null | \\
-        awk -v tool="${tool_annot}" 'BEGIN{OFS="\\t"} {print \$1, \$2, \$3, tool}' | \\
-        sort -k1,1 -k2,2n | \\
-        bgzip -c > ${sample_name}_tool_annot.bed.gz || true
+        awk -v tool="${tool_annot}" 'BEGIN{OFS="\\t"} NF>=2 {
+            s = \$2 + 0;
+            e = (NF >= 3 && \$3 ~ /^[0-9]+\$/ && (\$3 + 0) > s) ? (\$3 + 0) : (s + 1);
+            print \$1, s, e, tool;
+        }' | \\
+        LC_ALL=C sort -k1,1 -k2,2n -k3,3n -u > ${sample_name}_tool_annot.bed || true
 
-    if [ -s ${sample_name}_tool_annot.bed.gz ]; then
+    if [ -s ${sample_name}_tool_annot.bed ]; then
+        bgzip -c ${sample_name}_tool_annot.bed > ${sample_name}_tool_annot.bed.gz
         tabix -p bed ${sample_name}_tool_annot.bed.gz
         bcftools annotate \\
             -a ${sample_name}_tool_annot.bed.gz \\
@@ -234,14 +289,17 @@ process BGZIP_SORT_INDEX_SV_VCF {
             reheadered.vcf \\
             -O z -o ${sorted_gz}
     else
-        bgzip -c reheadered.vcf > ${sorted_gz}
+        bcftools annotate \\
+            -h extra_header.txt \\
+            reheadered.vcf \\
+            -O z -o ${sorted_gz}
     fi
 
     bcftools sort ${sorted_gz} -o ${sorted_gz}.tmp -O z
     mv ${sorted_gz}.tmp ${sorted_gz}
     tabix -p vcf ${sorted_gz}
 
-    rm -f ${sample_name}_tool_annot.bed.gz ${sample_name}_tool_annot.bed.gz.tbi \\
-          reheadered.vcf sample_id.txt
+    rm -f ${sample_name}_tool_annot.bed ${sample_name}_tool_annot.bed.gz ${sample_name}_tool_annot.bed.gz.tbi \\
+          reheadered.vcf sample_id.txt extra_header.txt
     """
 }

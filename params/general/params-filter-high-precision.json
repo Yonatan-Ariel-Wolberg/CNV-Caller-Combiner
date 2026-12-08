@@ -11,6 +11,7 @@
     "xhmm_min_size": 1000,
     "cnvkit_min_size": 10000,
     "cnvkit_min_probes": 5,
+    "cnvkit_abs_log2_min": 0.55,
     "gcnv_qs_del_min": 400,
     "gcnv_qs_dup_min": 400,
     "gcnv_single_interval_qs_min": 1000,

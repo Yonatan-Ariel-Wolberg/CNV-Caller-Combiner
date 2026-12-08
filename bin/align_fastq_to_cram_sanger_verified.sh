@@ -35,8 +35,13 @@ bash "${SCRIPT_DIR}/align_fastq_to_bam_sanger_verified.sh" \
 bash "${SCRIPT_DIR}/convert_bam_to_cram_verified.sh" \
     "${TMP_BAM}" "${REF_FASTA}" "${OUT_CRAM}" "${THREADS}"
 
-# Step 3: Clean up temporary intermediate BAM
-rm -f "${TMP_BAM}" "${TMP_BAM}.bai" "${TMP_BAM}.flagstat"
+# Step 3: Preserve Sanger telemetry artifacts under OUT_CRAM prefix & clean up temporary BAM
+for suffix in flagstat phix_metrics.tsv fastp.json fastp.html markdup_metrics.txt raw_fastq_qc.json; do
+    if [ -f "${TMP_BAM}.${suffix}" ]; then
+        mv -f "${TMP_BAM}.${suffix}" "${OUT_CRAM}.${suffix}"
+    fi
+done
+rm -f "${TMP_BAM}" "${TMP_BAM}.bai"
 
 echo "======================================================================"
 echo "[SUCCESS] DDD Africa / Sanger NPG FASTQ-to-CRAM Pipeline Complete!"

@@ -148,7 +148,26 @@ fi
 # --- PHASE 4: SANGER NPG BWA-MEM GENOMIC ALIGNMENT ---
 echo "[Gate 6/25] Validating Reference FASTA and BWA index structures..."
 [[ -f "${REF_FASTA}" ]] || { echo "FATAL: Reference FASTA missing: ${REF_FASTA}"; exit 19; }
-[[ -f "${REF_FASTA}.fai" ]] || samtools faidx "${REF_FASTA}"
+REAL_REF=$(readlink -f "${REF_FASTA}" 2>/dev/null || echo "${REF_FASTA}")
+if [[ ! -f "${REF_FASTA}.fai" ]]; then
+    if [[ -f "${REAL_REF}.fai" ]]; then
+        ln -sf "${REAL_REF}.fai" "${REF_FASTA}.fai"
+    else
+        samtools faidx "${REF_FASTA}"
+    fi
+fi
+for ext in bwt pac ann amb sa; do
+    if [[ ! -f "${REF_FASTA}.${ext}" ]] && [[ -f "${REAL_REF}.${ext}" ]]; then
+        ln -sf "${REAL_REF}.${ext}" "${REF_FASTA}.${ext}"
+    fi
+done
+for ext in bwt pac ann amb sa; do
+    [[ -f "${REF_FASTA}.${ext}" ]] || {
+        echo "  BWA index .${ext} missing; generating BWA indices..."
+        bwa index "${REF_FASTA}"
+        break
+    }
+done
 
 echo "[Gate 7/25] Aligning with BWA-MEM using Sanger NPG parameters (-K 100000000 -Y)..."
 RG_HEADER="@RG\tID:${SAMPLE_ID}\tSM:${SAMPLE_ID}\tPL:ILLUMINA\tLB:${SAMPLE_ID}"
@@ -198,10 +217,10 @@ SORT_ORDER=$(samtools view -H "${OUT_BAM}" | grep '^@HD' | tr '\t' '\n' | grep '
 [[ "${SORT_ORDER}" == "coordinate" ]] || { echo "FATAL: Expected @HD SO:coordinate, found: '${SORT_ORDER}'"; exit 21; }
 
 echo "[Gate 15/25] Verifying @RG read group integrity..."
-[[ -n "$(samtools view -H "${OUT_BAM}" | grep '^@RG' | head -n 1)" ]] || { echo "FATAL: Missing @RG header in BAM"; exit 22; }
+samtools view -H "${OUT_BAM}" | grep -q '^@RG' || { echo "FATAL: Missing @RG header in BAM"; exit 22; }
 
 echo "[Gate 16/25] Verifying @SQ contig sequence dictionary preservation..."
-[[ -n "$(samtools view -H "${OUT_BAM}" | grep '^@SQ' | head -n 1)" ]] || { echo "FATAL: Missing @SQ contigs in BAM"; exit 23; }
+samtools view -H "${OUT_BAM}" | grep -q '^@SQ' || { echo "FATAL: Missing @SQ contigs in BAM"; exit 23; }
 
 echo "[Gate 17/25] Auditing BAM file size and non-empty index..."
 if command -v stat >/dev/null 2>&1; then
@@ -250,7 +269,8 @@ echo "[Gate 23/25] Testing BAM decompression stream exhaustion..."
 samtools view -c "${OUT_BAM}" > /dev/null || { echo "FATAL: BAM stream decompression error"; exit 28; }
 
 echo "[Gate 24/25] Verifying MC, MQ, MD, and NM tags integrity..."
-TAG_CHECK=$( (samtools view "${OUT_BAM}" 2>/dev/null || true) | head -n 100 | grep -c -E "MD:Z:|NM:i:" || echo 0)
+TAG_CHECK=$( (samtools view "${OUT_BAM}" 2>/dev/null || true) | head -n 100 | grep -c -E "MD:Z:|NM:i:" || true )
+TAG_CHECK=${TAG_CHECK:-0}
 [[ "${TAG_CHECK}" -gt 0 ]] || { echo "WARNING: MD/NM tags not detected in sample records"; }
 echo "  Verified: Calibrated MD/NM tags verified in ${TAG_CHECK}/100 sample records."
 

@@ -1,44 +1,50 @@
 # GATK gCNV (Germline CNV Caller)
 
-## 1. Methodology & Algorithm
-The **Broad Institute GATK GermlineCNVCaller (gCNV)** is a state-of-the-art probabilistic framework for discovering copy-number variation from targeted sequencing depth:
-* **Hierarchical Bayesian Model**: Models read-depth observations as negative-binomial distributed variables conditioned on latent interval copy-number states, sample-specific sequencing depth, and continuous interval-specific bias factors (GC content, mappability, probe effects).
-* **Markov Chain Monte Carlo (MCMC) & Variational Inference**: Infers model parameters simultaneously across samples and intervals, learning systematic noise components without requiring external controls.
-* **Cohort Contig Ploidy Modeling**: Explicitly models allosome (chrX/chrY) and autosome copy-number ploidy per sample before interval calling using `DetermineGermlineContigPloidy`.
-* **Posterior Genotype Probabilities**: Assigns precise posterior probabilities to each copy number state, generating quality metrics (`QS`, `QSS`, and Phred-scaled likelihoods).
+## Methodology
+The **Broad Institute GATK GermlineCNVCaller (gCNV)** v4.6.2.0 is a hierarchical Bayesian probabilistic framework for germline exome CNV calling supporting both **COHORT** model training and **CASE** single-sample diagnostic projection:
+* **Contig Ploidy Modelling**: Estimates per-sample autosomal and allosomal (`chrX`/`chrY`) ploidy using `DetermineGermlineContigPloidy` with explicit Dirichlet priors and sex-metadata verification.
+* **Hierarchical Bayesian Variational Inference (ADVI)**: Models discrete interval read counts with latent copy-number states, GC/mappability bias curves, and sample-specific unexplained variance via PyMC / PyTensor variational inference across scattered interval shards.
+* **Dual-Mode Operation**: Builds reusable cohort denoising models (`COHORT` mode) and projects prospective clinical samples onto frozen models (`CASE` mode) without retraining.
+* **Posterior Quality Scoring**: Emits per-segment `QS` (quality score) and `NP` (number of intervals) metrics in per-sample genotyped VCFs.
 
 ---
 
-## 2. Nextflow Implementation & Processes
-The GATK gCNV pipeline module is encapsulated in `modules/callers/modules-gatk-gcnv.nf` and contains the following atomic processes:
+## Processes in this module
+Implemented in `modules/callers/modules-gatk-gcnv.nf` (subworkflow `GATK_GCNV`):
 
-| Process | Container / Label | Function |
+| Process | Label | Function |
 | :--- | :--- | :--- |
-| `GATK_PREPROCESS_INTERVALS` | `gatk` | Preprocesses and pads target BED intervals into Picard-style `.interval_list` format. |
-| `GATK_COLLECT_READ_COUNTS` | `gatk` | Collects per-interval read counts from BAM/CRAM alignments in `HDF5` format. |
-| `GATK_DETERMINE_PLOIDY` | `gatk` | Determines sample-level karyotypic sex and baseline contig ploidy distributions across the cohort. |
-| `GATK_SCATTER_INTERVALS` | `gatk` | Scatters interval lists across multiple shards for parallel Bayesian model fitting. |
-| `GATK_GERMLINE_CNV_CALLER` | `gatk` | Fits the hierarchical Bayesian model and infers copy-number states per shard. |
-| `GATK_POSTPROCESS_CALLS` | `gatk` | Merges sharded calls into unified per-sample VCFs with genotype likelihoods. |
-| `FORMAT_GCNV_VCF` | `python` | Standardizes GATK gCNV output attributes for consensus merging. |
+| `GENERATE_PLOIDY_PRIORS` | `gatk` | Generates baseline contig ploidy prior table for autosomes and sex chromosomes. |
+| `PREPROCESS_INTERVALS` | `gatk` | Pads (`params.padding = 250`) and formats target BED into `.interval_list`. |
+| `ANNOTATE_INTERVALS` | `gatk` | Annotates preprocessed intervals with GC content and optional mappability/segmental-duplication features. |
+| `COLLECT_READ_COUNTS` | `gatk` | Collects per-interval HDF5 read counts per sample (right-sized 2 CPUs / 8 GB RAM in `conf/resources.config`). |
+| `FILTER_INTERVALS` | `gatk` | Filters low-count and extreme-GC intervals across the cohort. |
+| `DETERMINE_PLOIDY_COHORT` | `gatk` | Infers cohort baseline contig ploidy model and sample ploidy calls. |
+| `SCATTER_INTERVALS` | `gatk` | Partitions filtered intervals into shards (`params.scatter_count = 5000`) for parallel ADVI inference. |
+| `GERMLINE_CNV_CALLER_COHORT` | `gatk` | Fits hierarchical Bayesian gCNV models per interval shard (8 CPUs, linear OOM escalation, opt-in local `scratch`). |
+| `POSTPROCESS_CALLS` | `gatk` | Combines sharded posteriors into unified per-sample genotyped VCFs (`genotyped-segments-*.vcf.gz`). |
+| `ENFORCE_SEX_METADATA` | `gatk` | Verifies consistency between inferred contig ploidy and sample sex metadata. |
+| `DETERMINE_PLOIDY_CASE` | `gatk` | Projects prospective diagnostic samples against a frozen ploidy model (CASE mode). |
+| `GERMLINE_CNV_CALLER_CASE` | `gatk` | Runs CASE-mode Bayesian CNV inference against frozen cohort shards. |
+| `POSTPROCESS_CALLS_CASE` | `gatk` | Emits per-sample genotyped segment VCFs in CASE mode. |
 
 ---
 
-## 3. Inputs and Reference Requirements
-* **Alignments**: Coordinate-sorted, indexed BAM files (`.bam` + `.bai`).
-* **Target Intervals**: Target BED file defining captured exons.
-* **Reference Genome**: GRCh38/hg38 FASTA file with `.fai` and `.dict` files.
-* **Ploidy Priors Table**: Baseline contig ploidy prior specifications for autosomes and allosomes.
+## Required parameters
+* `workflow`: `gcnv` (or invoked automatically within `local` / `full` / `diagnostic`)
+* `--samplesheet`: Tab-delimited cohort samplesheet (`sample_id`, `bam`, `bai`).
+* `--ref`: Reference genome FASTA with `.fai` and `.dict` files.
+* `--probes`: Capture target BED file.
+* `--outdir`: Output directory.
+
+### Optional tuning & quality filter parameters
+* `--bin_length`: Bin size in bp (`0` for exome targets; `>0` for WGS).
+* `--padding`: Target interval padding in bp (default: `250`).
+* `--scatter_count`: Max intervals per ADVI shard (default: `5000`; `biobank=2500`).
+* `--gcnv_qs_del_min`, `--gcnv_qs_dup_min`, `--gcnv_single_interval_qs_min`: Quality cutoffs (`balanced=100/50/100`, `high_precision=400/400/1000`, `max_sensitivity=50/20/50`).
 
 ---
 
-## 4. Key Parameters & Quality Thresholds
-* `params.filter_gcnv_qscore`: Quality score threshold (default: `>= 30`).
-* `params.filter_gcnv_probes`: Minimum number of supporting intervals (default: `>= 3`).
-* `params.filter_gcnv_min_size`: Minimum event length in base pairs (default: `1000 bp`).
-
----
-
-## 5. Output Files
-* `out_GCNV/raw/<SAMPLE_ID>.gcnv.raw.vcf.gz`: Unfiltered VCF containing all candidate segments.
-* `out_GCNV/filtered/<SAMPLE_ID>.gcnv.filtered.vcf.gz`: Quality-filtered and normalized callset.
+## Output Files
+* `out_GCNV/postprocessed/<SAMPLE_ID>.gcnv.vcf.gz` (+ `.tbi`): Genotyped per-sample segment VCFs.
+* `out_GCNV/cohort_model/` & `out_GCNV/ploidy_model/`: Reusable frozen models for prospective `diagnostic` CASE runs.

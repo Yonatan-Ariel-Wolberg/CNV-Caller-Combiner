@@ -674,8 +674,8 @@ flowchart TD
     end
 
     subgraph Variant_Annotation ["Step 2: Comprehensive Variant Annotation (RUN_ANNOTSV)"]
-        RUN_ANNOTSV["RUN_ANNOTSV (modules/annotation/annotation.nf)
-Container: phelelani/annotsv:3.4.2
+        RUN_ANNOTSV["RUN_ANNOTSV (modules/annotation/annotsv.nf)
+Container: phelelani/annotsv:3.5.10
 - Dual-Level Record Formatting:
   1. Full Event Record (split = 0): Aggregate Overlap
   2. Transcripts Record (split = 1): Per-Gene Exonic Overlap

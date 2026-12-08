@@ -1,0 +1,39 @@
+{
+  "title": "CNV-Caller-Combiner: Portable Multi-Caller Exome CNV Discovery, CatBoost Prioritisation, and Clinical ACMG Interpretation Workflow",
+  "upload_type": "software",
+  "version": "1.0.0",
+  "description": "A fully containerised 2-Part, 8-Phase, 20-Stage Nextflow DSL2 workflow integrating six local germline exome CNV callers (CANOES, CLAMMS, CNVkit, ExomeDepth, GATK-gCNV, XHMM), optional cloud DRAGEN, SvABA breakpoint refinement, adjusted Lander-Waterman quality normalisation, Truvari/SURVIVOR consensus merging, chromosome-agnostic CatBoost prioritisation, adaptive internal allele frequency gating, dual AnnotSV/ClassifyCNV ACMG scoring, and offline SeeNV/IGV clinical visualisation.",
+  "license": "MIT",
+  "access_right": "open",
+  "creators": [
+    {
+      "name": "Wolberg, Yonatan Ariel",
+      "affiliation": "Division of Human Genetics, School of Pathology, Faculty of Health Sciences, University of the Witwatersrand, Johannesburg, South Africa"
+    },
+    {
+      "name": "Lombard, Zané",
+      "affiliation": "Division of Human Genetics, School of Pathology, Faculty of Health Sciences, University of the Witwatersrand, Johannesburg, South Africa"
+    },
+    {
+      "name": "Hazelhurst, Scott",
+      "affiliation": "Sydney Brenner Institute for Molecular Bioscience, University of the Witwatersrand, Johannesburg, South Africa"
+    }
+  ],
+  "keywords": [
+    "Bioinformatics",
+    "Copy Number Variation",
+    "Whole-Exome Sequencing",
+    "Nextflow",
+    "CatBoost",
+    "Clinical Genomics",
+    "ACMG",
+    "Pangenome"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    }
+  ]
+}

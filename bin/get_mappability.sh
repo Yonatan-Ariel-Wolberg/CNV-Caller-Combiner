@@ -14,7 +14,16 @@
 # =============================================================================
 
 # Exit immediately if a command exits with a non-zero status, unset variable, or pipe failure
-set -euo pipefail
+# --- Shared CNV-Caller-Combiner Bash error trap & CNV_DEBUG=1 trace ---
+_CNV_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${_CNV_BIN_DIR}/lib/common_debug.sh" ]]; then
+    # shellcheck source=lib/common_debug.sh
+    source "${_CNV_BIN_DIR}/lib/common_debug.sh"
+    cnv_strict_mode
+else
+    set -Eeuo pipefail
+fi
+# ----------------------------------------------------------------------
 
 # --- Variables ---
 # Read length passed as parameter (defaults to 75 if not provided)

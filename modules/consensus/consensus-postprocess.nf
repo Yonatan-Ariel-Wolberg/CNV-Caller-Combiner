@@ -1,7 +1,34 @@
+#!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: consensus-postprocess.nf (Inter-Sample Cohort Merging, Sanitisation & Flattening)
+ * =================================================================================================
+ * Purpose:
+ *   Aggregates intra-sample refined consensus VCFs across an entire cohort into a single unified
+ *   multi-sample VCF via metadata-preserving reciprocal-overlap (>=50%, same-SVTYPE) clustering,
+ *   flattens cohort calls into a per-sample TSV for adaptive allele-frequency filtering, and
+ *   slices rare cohort VCFs back into carrier-only per-sample diagnostic files.
+ *
+ * Processes & Subworkflows:
+ *   - RUN_MERGE_CONSENSUS_COHORT : Metadata-preserving RO inter-sample merge (merge_consensus_cohort.py).
+ *   - BGZIP_INDEX_COHORT         : Coordinate-sort, bgzip, and tabix-index the cohort VCF.
+ *   - MERGE_CONSENSUS_COHORT     : Subworkflow chaining RO cohort merge -> sort/bgzip/tabix.
+ *   - SPLIT_COHORT_VCF           : Extracts carrier-only per-sample rare VCFs from the cohort VCF.
+ *   - SANITIZE_COHORT_VCF        : Normalises malformed single-dot GT tokens without conflating ./. with 0/0.
+ *   - BCFTOOLS_FLATTEN_COHORT    : Emits 6-column cohort_cnvs_by_sample.tsv (GT="alt" + SURVIVOR %TY fallback).
+ *
+ * Author/Context: CNV-Caller-Combiner Nextflow DSL2 Pipeline (Phase 3 Stage 8 & Phase 5 Stage 13)
+ * =================================================================================================
+ */
+
+// -----------------------------------------------------------------------------
+// Stage 8a: Merge per-sample refined consensus VCFs across the full cohort
+//           using metadata-preserving bilateral reciprocal-overlap clustering
+// -----------------------------------------------------------------------------
 process RUN_MERGE_CONSENSUS_COHORT {
-    label 'survivor'
+    label 'pysam'
 
     input:
     path vcfs
@@ -10,27 +37,30 @@ process RUN_MERGE_CONSENSUS_COHORT {
     path 'cohort_merged.raw.vcf', emit: raw_vcf
 
     script:
+    def min_ro      = params.get('cohort_min_recip_overlap', 0.50)
+    def min_sv_size = params.get('cohort_min_sv_size', 1)
     """
-    # Create the list of VCFs to merge
+    set -euo pipefail
     > vcf_list.txt
     for vcf in ${vcfs}; do
-        if [[ "\$vcf" == *.gz ]]; then
-            uncompressed="\${vcf%.gz}"
-            gunzip -c "\$vcf" > "\$uncompressed"
-            echo "\$uncompressed" >> vcf_list.txt
-        else
-            echo "\$vcf" >> vcf_list.txt
-        fi
+        [[ "\$vcf" == *.tbi || "\$vcf" == *.csi ]] && continue
+        echo "\$vcf" >> vcf_list.txt
     done
 
-    # Merge cohort-wide using SURVIVOR with configurable inter-sample distance (default 10,000 bp for refined calls)
-    SURVIVOR merge vcf_list.txt ${params.get('survivor_inter_distance', 10000)} 1 1 0 0 30 cohort_merged.raw.vcf
+    python3 ${projectDir}/bin/merge_consensus_cohort.py \\
+        --vcf-list vcf_list.txt \\
+        --output-vcf cohort_merged.raw.vcf \\
+        --min-recip-overlap ${min_ro} \\
+        --min-sv-size ${min_sv_size}
     """
 }
 
+// -----------------------------------------------------------------------------
+// Stage 8b: Sort, compress (BGZF), and tabix-index the inter-sample cohort VCF
+// -----------------------------------------------------------------------------
 process BGZIP_INDEX_COHORT {
     label 'bcftools'
-    publishDir "${params.outdir}/consensus_cohort", mode: 'copy'
+    publishDir "${params.outdir}/consensus_cohort", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     path raw_vcf
@@ -44,17 +74,21 @@ process BGZIP_INDEX_COHORT {
     script:
     def final_name = "cohort.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"
     """
-    bcftools sort -O z -o ${final_name} ${raw_vcf}
-    tabix -f -p vcf ${final_name}
-    cp ${final_name} cohort.cnv.vcf.gz
+    set -euo pipefail
+    bcftools sort -O z -o "${final_name}" "${raw_vcf}"
+    tabix -f -p vcf "${final_name}"
+    cp "${final_name}" cohort.cnv.vcf.gz
     tabix -f -p vcf cohort.cnv.vcf.gz
-    cp ${raw_vcf} cohort_merged.vcf
+    cp "${raw_vcf}" cohort_merged.vcf
     """
 }
 
+// -----------------------------------------------------------------------------
+// Subworkflow: Complete Stage 8 inter-sample merge + indexing wrapper
+// -----------------------------------------------------------------------------
 workflow MERGE_CONSENSUS_COHORT {
     take:
-        vcfs
+        vcfs    // Collected list of per-sample refined consensus VCFs
 
     main:
         RUN_MERGE_CONSENSUS_COHORT(vcfs)
@@ -65,10 +99,13 @@ workflow MERGE_CONSENSUS_COHORT {
         merged_tbi = BGZIP_INDEX_COHORT.out.merged_tbi
 }
 
+// -----------------------------------------------------------------------------
+// Utility: Slice a cohort VCF back into carrier-only per-sample rare VCFs
+// -----------------------------------------------------------------------------
 process SPLIT_COHORT_VCF {
     label 'bcftools'
     tag "${sample_id}"
-    publishDir "${params.outdir}/split_rare_vcfs", mode: 'copy'
+    publishDir "${params.outdir}/split_rare_vcfs", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     tuple val(sample_id), path(cohort_vcf)
@@ -78,14 +115,30 @@ process SPLIT_COHORT_VCF {
 
     script:
     """
-    bcftools view -s ${sample_id} ${cohort_vcf} -o ${sample_id}_rare.vcf || touch ${sample_id}_rare.vcf
+    set -euo pipefail
+    bcftools query -l "${cohort_vcf}" > vcf_samples.txt
+    bcftools view -h "${cohort_vcf}" > vcf_header.txt
+    if grep -Fxq "${sample_id}" vcf_samples.txt; then
+        if grep -q '^##FORMAT=<ID=TY,' vcf_header.txt; then
+            bcftools view -s "${sample_id}" -i 'GT="alt" || (FMT/TY!="NaN" && FMT/TY!="." && FMT/TY!="" && FMT/TY!="0/0")' "${cohort_vcf}" -O v -o "${sample_id}_rare.vcf"
+        else
+            bcftools view -s "${sample_id}" -i 'GT="alt"' "${cohort_vcf}" -O v -o "${sample_id}_rare.vcf"
+        fi
+    else
+        # Sample not present in cohort VCF header: emit valid header-only VCF (never 0-byte file)
+        awk -v sid="${sample_id}" 'BEGIN{OFS="\\t"} /^#CHROM/ {print \$1,\$2,\$3,\$4,\$5,\$6,\$7,\$8,\$9,sid; next} {print}' vcf_header.txt > "${sample_id}_rare.vcf"
+    fi
+    rm -f vcf_samples.txt vcf_header.txt
     """
 }
 
+// -----------------------------------------------------------------------------
+// Stage 13a: Sanitise malformed bare '.' genotypes without conflating ./. with 0/0
+// -----------------------------------------------------------------------------
 process SANITIZE_COHORT_VCF {
     label 'bcftools'
     tag "${run_name}"
-    publishDir "${params.outdir}/consensus_cohort", mode: 'copy'
+    publishDir "${params.outdir}/consensus_cohort", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     tuple val(run_name), path(merged_vcf)
@@ -95,20 +148,28 @@ process SANITIZE_COHORT_VCF {
 
     script:
     """
-    # Replace non-standard genotype strings like "./." or "." with "0/0"
-    # This prevents Downstream bcftools query/awk flattening failures
-    if [[ "${merged_vcf}" == *.gz ]]; then
-        bcftools view "${merged_vcf}" | sed -E 's/\\t\\.\\/\\.:/\\t0\\/0:/g; s/\\t\\.:/\\t0\\/0:/g' > cohort_merged_sanitized.vcf
-    else
-        sed -E 's/\\t\\.\\/\\.:/\\t0\\/0:/g; s/\\t\\.:/\\t0\\/0:/g' ${merged_vcf} > cohort_merged_sanitized.vcf
-    fi
+    set -euo pipefail
+    # Normalise bare single-dot missing genotype tokens ('.' -> './.') without falsely turning
+    # missing genotypes ('./.') into confirmed homozygous-reference ('0/0') calls.
+    bcftools view "${merged_vcf}" \\
+        | awk 'BEGIN{OFS="\\t"} /^#/ {print; next} NF>0 {
+            for (i=10; i<=NF; i++) {
+                if (\$i == ".") \$i = "./.";
+                else if (\$i ~ /^\\.:/) sub(/^\\.:/, "./.:", \$i);
+            }
+            print;
+        }' > cohort_merged_sanitized.vcf
     """
 }
 
+// -----------------------------------------------------------------------------
+// Stage 13b: Flatten multi-sample cohort VCF into carrier-level TSV rows
+//            Supports standard GT="alt" cohort VCFs AND legacy SURVIVOR %TY VCFs
+// -----------------------------------------------------------------------------
 process BCFTOOLS_FLATTEN_COHORT {
     label 'bcftools'
     tag "${run_name}"
-    publishDir "${params.outdir}/consensus_cohort", mode: 'copy'
+    publishDir "${params.outdir}/consensus_cohort", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     tuple val(run_name), path(merged_vcf)
@@ -118,9 +179,46 @@ process BCFTOOLS_FLATTEN_COHORT {
 
     script:
     """
-    bcftools query -f '[%CHROM\t%POS\t%INFO/END\t%INFO/SVTYPE\t%SAMPLE\t%GT\t%TY\n]' ${merged_vcf} \
-        | awk 'BEGIN{OFS="\t"} \$7 != "NaN" && \$7 != "0/0" && \$7 != "0" && \$7 != "." && \$7 != "" {print \$1, \$2, \$3, \$4, \$5, \$6}' \
-        > cohort_cnvs_by_sample.tsv
+    set -euo pipefail
+    bcftools view -h "${merged_vcf}" > vcf_header.txt
+    if grep -q '^##FORMAT=<ID=TY,' vcf_header.txt; then
+        # Legacy SURVIVOR cohort VCF: check both GT alt alleles and SURVIVOR FORMAT/TY
+        bcftools query -f '[%CHROM\\t%POS\\t%INFO/END\\t%INFO/SVTYPE\\t%SAMPLE\\t%GT\\t%TY\\t%INFO/SVLEN\\n]' "${merged_vcf}" \\
+            | awk 'BEGIN{OFS="\\t"} {
+                is_alt = (\$6 ~ /[1-9]/);
+                has_ty = (\$7 != "NaN" && \$7 != "0/0" && \$7 != "0" && \$7 != "." && \$7 != "");
+                if (!is_alt && !has_ty) next;
+                end_v = \$3;
+                if (end_v == "." || end_v == "" || (end_v + 0) <= (\$2 + 0)) {
+                    svl = \$8; sub(/,.*/, "", svl);
+                    if (svl ~ /^-?[0-9]+(\\.[0-9]+)?\$/) {
+                        svl_abs = (svl + 0 < 0) ? -(svl + 0) : (svl + 0);
+                        end_v = int(\$2 + svl_abs);
+                    } else {
+                        end_v = int(\$2 + 1);
+                    }
+                }
+                gt_out = is_alt ? \$6 : "0/1";
+                print \$1, \$2, end_v, \$4, \$5, gt_out;
+            }' > cohort_cnvs_by_sample.tsv
+    else
+        # Standard metadata-preserving RO cohort VCF (uses GT="alt" + INFO/SVTYPE)
+        bcftools query -f '[%CHROM\\t%POS\\t%INFO/END\\t%INFO/SVTYPE\\t%SAMPLE\\t%GT\\t%INFO/SVLEN\\n]' "${merged_vcf}" \\
+            | awk 'BEGIN{OFS="\\t"} \$6 ~ /[1-9]/ {
+                end_v = \$3;
+                if (end_v == "." || end_v == "" || (end_v + 0) <= (\$2 + 0)) {
+                    svl = \$7; sub(/,.*/, "", svl);
+                    if (svl ~ /^-?[0-9]+(\\.[0-9]+)?\$/) {
+                        svl_abs = (svl + 0 < 0) ? -(svl + 0) : (svl + 0);
+                        end_v = int(\$2 + svl_abs);
+                    } else {
+                        end_v = int(\$2 + 1);
+                    }
+                }
+                print \$1, \$2, end_v, \$4, \$5, \$6;
+            }' > cohort_cnvs_by_sample.tsv
+    fi
+    rm -f vcf_header.txt
     """
 }
 

@@ -91,6 +91,15 @@ run_suite() {
     local profile="$5"
     local extra_args="${6:-}"
 
+    # Skip suites whose final performance report has already been generated
+    if [ -s "${BASE_OUTDIR}/${out_subdir}/performance_metrics_comprehensive_report.md" ] && \
+       [ -s "${BASE_OUTDIR}/${out_subdir}/quality_metrics_comprehensive_report.md" ]; then
+        echo "=========================================================================="
+        echo " SKIPPING ALREADY-COMPLETED: ${phase_name} (${out_subdir})"
+        echo "=========================================================================="
+        return 0
+    fi
+
     echo "=========================================================================="
     echo " RUNNING: ${phase_name}"
     echo " Merger: ${merger} | Profile: ${profile}"

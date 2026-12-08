@@ -29,6 +29,14 @@ import sys
 import pandas as pd
 import numpy as np
 
+_BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+try:
+    from lib.interval_utils import IntervalIndex
+except Exception:
+    IntervalIndex = None
+
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -42,6 +50,10 @@ def parse_args():
                         help='Capture target BED file (CHR, START, STOP[, ...])')
     parser.add_argument('--map_file', '--map-file', default=None,
                         help='Optional Sample ID mapping file')
+    parser.add_argument('--cohort_samples', '--cohort-samples', default=None,
+                        help='Optional file (1 sample ID per line, TSV/CSV first column, or samplesheet) or comma-separated list defining the evaluated cohort sample universe')
+    parser.add_argument('--restrict_to_truth_samples', '--restrict-to-truth-samples', action='store_true', default=False,
+                        help='Restrict evaluated sample universe strictly to samples present in truth_bed (or cohort_samples & truth_bed when both provided)')
     parser.add_argument('--reciprocal_overlap', type=float, default=0.50,
                         help='Minimum bilateral reciprocal overlap threshold (default: 0.50)')
     parser.add_argument('--unilateral_overlap', type=float, default=0.50,
@@ -76,88 +88,275 @@ def norm_chrom(c):
 
 
 def norm_type(t):
-    """Normalize CNV copy-state to DEL, DUP, or CNV."""
+    """Normalize CNV copy-state to DEL, DUP, or CNV (0=DEL, 1=DUP)."""
     s = str(t).strip().upper()
-    if 'DEL' in s or s in ('1', '0', 'LOSS'):
-        return 'DEL'
-    if 'DUP' in s or s in ('3', '4', 'GAIN'):
+    if 'DUP' in s or s in ('1', '1.0', '3', '4', 'GAIN', 'DUPLICATION'):
         return 'DUP'
+    if 'DEL' in s or s in ('0', '0.0', 'LOSS', 'DELETION'):
+        return 'DEL'
     return 'CNV'
 
 
+def load_cohort_samples(cohort_arg, id_map=None):
+    """Load an explicit evaluated cohort sample universe from a file or comma-separated list."""
+    if not cohort_arg:
+        return None
+    raw_ids = []
+    if os.path.exists(cohort_arg) and os.path.isfile(cohort_arg):
+        header_tokens = {'sample', 'sample_id', 'sampleid', 'id', 'bam', 'cram'}
+        with open(cohort_arg, 'r', encoding='utf-8', errors='replace') as fh:
+            for line_idx, line in enumerate(fh):
+                s = line.strip()
+                if not s or s.startswith('#'):
+                    continue
+                if '\t' in s:
+                    tok = s.split('\t')[0].strip()
+                elif ',' in s:
+                    tok = s.split(',')[0].strip()
+                else:
+                    tok = s.split()[0].strip()
+                if line_idx == 0 and tok.lower() in header_tokens:
+                    continue
+                if tok:
+                    raw_ids.append(tok)
+    else:
+        for tok in str(cohort_arg).split(','):
+            t = tok.strip()
+            if t:
+                raw_ids.append(t)
+    if not raw_ids:
+        return None
+    if id_map:
+        return sorted({id_map.get(s, s) for s in raw_ids})
+    return sorted(set(raw_ids))
+
+
+def _is_ucsc_meta_line(stripped_line):
+    """Return True for comments, blank lines, and UCSC BED browser/track directives."""
+    if not stripped_line or stripped_line.startswith('#'):
+        return True
+    first_tok = stripped_line.split(None, 1)[0].lower()
+    return first_tok in ('browser', 'track')
+
+
 def load_bed_file(bed_file):
-    """Load target capture probes BED file."""
+    """Load target capture probes BED file, skipping UTF-8 BOM, UCSC track/browser headers,
+    and rows with negative, non-integer, or inverted coordinates."""
     if not bed_file or not os.path.exists(bed_file) or os.path.getsize(bed_file) == 0:
         return pd.DataFrame(columns=['chr', 'start', 'end'])
+    rows = []
     try:
-        df = pd.read_csv(bed_file, sep='\t', header=None, comment='#', usecols=[0, 1, 2])
-        df.columns = ['chr', 'start', 'end']
-        df['chr'] = df['chr'].apply(norm_chrom)
-        df['start'] = pd.to_numeric(df['start'], errors='coerce').fillna(0).astype(int)
-        df['end'] = pd.to_numeric(df['end'], errors='coerce').fillna(0).astype(int)
-        return df
+        with open(bed_file, 'r', encoding='utf-8-sig', errors='replace') as fh:
+            for raw_line in fh:
+                line = raw_line.rstrip('\r\n').lstrip('\ufeff')
+                if _is_ucsc_meta_line(line.strip()):
+                    continue
+                parts = line.split('\t')
+                if len(parts) < 3:
+                    continue
+                chrom = norm_chrom(parts[0])
+                if not chrom:
+                    continue
+                try:
+                    start = int(parts[1].strip())
+                    end = int(parts[2].strip())
+                except ValueError:
+                    continue
+                if start < 0 or end <= start:
+                    continue
+                rows.append((chrom, start, end))
+        if not rows:
+            return pd.DataFrame(columns=['chr', 'start', 'end'])
+        return pd.DataFrame(rows, columns=['chr', 'start', 'end'])
     except Exception:
         return pd.DataFrame(columns=['chr', 'start', 'end'])
 
 
 def load_cnv_file(cnv_file, id_map=None):
     """Load 5-column CNV BED file (CHR, START, STOP, CNV_TYPE, SAMPLE_ID)."""
+    empty_cols = ['chr', 'start', 'end', 'cnv_type', 'sample', 'sample_norm']
     if not cnv_file or not os.path.exists(cnv_file) or os.path.getsize(cnv_file) == 0:
-        return pd.DataFrame(columns=['chr', 'start', 'end', 'cnv_type', 'sample', 'sample_norm'])
+        return pd.DataFrame(columns=empty_cols)
+    rows = []
     try:
-        df = pd.read_csv(cnv_file, sep='\t', header=None, comment='#', keep_default_na=False)
-        # Handle cases with fewer than 5 columns
-        if df.shape[1] < 5:
-            for c in range(df.shape[1], 5):
-                df[c] = ""
-        df = df.iloc[:, :5]
-        df.columns = ['chr', 'start', 'end', 'cnv_type', 'sample']
-        df['chr'] = df['chr'].apply(norm_chrom)
-        df['start'] = pd.to_numeric(df['start'], errors='coerce').fillna(0).astype(int)
-        df['end'] = pd.to_numeric(df['end'], errors='coerce').fillna(0).astype(int)
-        df['cnv_type'] = df['cnv_type'].apply(norm_type)
-        df['sample'] = df['sample'].astype(str).str.strip()
-
-        # Apply ID mapping if provided
-        if id_map:
-            df['sample_norm'] = df['sample'].apply(lambda s: id_map.get(s, s))
-        else:
-            df['sample_norm'] = df['sample']
-
-        # Filter invalid spans
-        df = df[df['end'] > df['start']].reset_index(drop=True)
-        return df
+        with open(cnv_file, 'r', encoding='utf-8-sig', errors='replace') as fh:
+            for raw_line in fh:
+                line = raw_line.rstrip('\r\n').lstrip('\ufeff')
+                if _is_ucsc_meta_line(line.strip()):
+                    continue
+                parts = line.split('\t')
+                if len(parts) < 3:
+                    continue
+                chrom = norm_chrom(parts[0])
+                if not chrom:
+                    continue
+                try:
+                    start = int(parts[1].strip())
+                    end = int(parts[2].strip())
+                except ValueError:
+                    continue
+                if start < 0 or end <= start:
+                    continue
+                raw_type = parts[3] if len(parts) > 3 else ""
+                sample = parts[4].strip() if len(parts) > 4 else ""
+                sample_norm = id_map.get(sample, sample) if id_map else sample
+                rows.append((chrom, start, end, norm_type(raw_type), sample, sample_norm))
+        if not rows:
+            return pd.DataFrame(columns=empty_cols)
+        return pd.DataFrame(rows, columns=empty_cols)
     except Exception:
-        return pd.DataFrame(columns=['chr', 'start', 'end', 'cnv_type', 'sample', 'sample_norm'])
+        return pd.DataFrame(columns=empty_cols)
 
 
 def build_probes_lookup(probes_df):
-    """Build fast spatial search index for capture probes."""
+    """Build exact per-chromosome IntervalIndex for capture probes (AUD-082)."""
     probes_by_chr = {}
     for chrom, grp in probes_df.groupby('chr'):
-        sorted_p = grp.sort_values('start')
-        probes_by_chr[str(chrom)] = {
-            'starts': sorted_p['start'].tolist(),
-            'ends': sorted_p['end'].tolist(),
-            'indices': sorted_p.index.tolist()
-        }
+        sorted_p = grp.sort_values(['start', 'end'])
+        starts = sorted_p['start'].tolist()
+        ends = sorted_p['end'].tolist()
+        indices = sorted_p.index.tolist()
+        if IntervalIndex is not None:
+            probes_by_chr[str(chrom)] = IntervalIndex(list(zip(starts, ends)), payloads=indices)
+        else:
+            probes_by_chr[str(chrom)] = {'starts': starts, 'ends': ends, 'indices': indices}
     return probes_by_chr
 
 
-def count_overlapping_probes(chrom, start, end, probes_lookup):
-    """Count number of capture probes overlapping interval."""
+def _query_probe_indices(chrom, start, end, probes_lookup):
+    """Return exact set of probe indices strictly overlapping half-open [start, end) (AUD-082)."""
     c_str = str(chrom)
-    if c_str not in probes_lookup:
+    if c_str not in probes_lookup or end <= start:
+        return set()
+    entry = probes_lookup[c_str]
+    if IntervalIndex is not None and isinstance(entry, IntervalIndex):
+        return set(entry.query_payloads(start, end))
+    matched = set()
+    for s, e, pid in zip(entry['starts'], entry['ends'], entry['indices']):
+        if s >= end:
+            break
+        if e > start:
+            matched.add(pid)
+    return matched
+
+
+def count_overlapping_probes(chrom, start, end, probes_lookup):
+    """Count number of capture probes strictly overlapping half-open [start, end) (AUD-082)."""
+    c_str = str(chrom)
+    if c_str not in probes_lookup or end <= start:
         return 0
-    p_info = probes_lookup[c_str]
-    starts = p_info['starts']
-    ends = p_info['ends']
-    idx = bisect.bisect_left(ends, start)
-    count = 0
-    while idx < len(starts) and starts[idx] < end:
-        count += 1
-        idx += 1
-    return count
+    entry = probes_lookup[c_str]
+    if IntervalIndex is not None and isinstance(entry, IntervalIndex):
+        return entry.count_overlaps(start, end)
+    return len(_query_probe_indices(chrom, start, end, probes_lookup))
+
+
+def resolve_evaluated_samples(truth_df, callset_df, cohort_samples=None, restrict_to_truth_samples=False):
+    """
+    Resolve the evaluated sample universe without silently dropping zero-call truth-carrier
+    samples (which previously biased sensitivity upward via `t_samps & c_samps`, D4-01).
+
+    Precedence:
+      1. If `cohort_samples` is explicitly provided:
+           - restrict_to_truth_samples=True & truth non-empty -> cohort_samples & truth_samples
+           - otherwise -> exact `cohort_samples`
+      2. Else if `restrict_to_truth_samples=True` & truth non-empty:
+           - exact `truth_samples` (preserving every truth carrier even with 0 calls)
+      3. Default (no explicit cohort manifest):
+           - `truth_samples | callset_samples` (never drops 0-call truth carriers or
+             false-positive-only non-carrier cohort samples)
+    """
+    t_samps = set(truth_df['sample_norm'].unique()) if (truth_df is not None and not truth_df.empty) else set()
+    c_samps = set(callset_df['sample_norm'].unique()) if (callset_df is not None and not callset_df.empty) else set()
+
+    if cohort_samples:
+        cohort_set = set(cohort_samples)
+        if restrict_to_truth_samples and t_samps:
+            inter = cohort_set & t_samps
+            return sorted(inter) if inter else sorted(cohort_set)
+        return sorted(cohort_set)
+
+    if restrict_to_truth_samples and t_samps:
+        return sorted(t_samps)
+
+    return sorted(t_samps | c_samps)
+
+
+def categorize_probes(probes_df, truth_df, callset_df, cohort_samples=None, restrict_to_truth_samples=False):
+    """
+    Backward-compatible public probe classification helper (delegating exact interval
+    overlap lookup to build_probes_lookup / bin/lib/interval_utils.py; AUD-082).
+
+    Classifies each (sample, probe) pair across evaluated cohort samples as
+    'TP', 'FP', 'FN', or 'TN' with CNV copy-state concordance (DEL vs DUP).
+    Returns a list of category labels consumable by compute_metrics(categories).
+    """
+    if probes_df is None or probes_df.empty:
+        return []
+
+    probes_lookup = build_probes_lookup(probes_df)
+    probe_indices = list(probes_df.index)
+    eval_samples = resolve_evaluated_samples(
+        truth_df, callset_df,
+        cohort_samples=cohort_samples,
+        restrict_to_truth_samples=restrict_to_truth_samples,
+    )
+    if not eval_samples:
+        return ['TN'] * len(probe_indices)
+
+    categories = []
+    for s in eval_samples:
+        s_tdf = truth_df[truth_df['sample_norm'] == s] if (truth_df is not None and not truth_df.empty) else pd.DataFrame()
+        s_cdf = callset_df[callset_df['sample_norm'] == s] if (callset_df is not None and not callset_df.empty) else pd.DataFrame()
+
+        t_types_by_probe = {}
+        if not s_tdf.empty:
+            for _, row in s_tdf.iterrows():
+                matched = _query_probe_indices(row['chr'], int(row['start']), int(row['end']), probes_lookup)
+                for pid in matched:
+                    t_types_by_probe.setdefault(pid, set()).add(row['cnv_type'])
+
+        c_types_by_probe = {}
+        if not s_cdf.empty:
+            for _, row in s_cdf.iterrows():
+                matched = _query_probe_indices(row['chr'], int(row['start']), int(row['end']), probes_lookup)
+                for pid in matched:
+                    c_types_by_probe.setdefault(pid, set()).add(row['cnv_type'])
+
+        for pid in probe_indices:
+            t_set = t_types_by_probe.get(pid)
+            c_set = c_types_by_probe.get(pid)
+            if t_set:
+                if c_set and (t_set & c_set):
+                    categories.append('TP')
+                else:
+                    categories.append('FN')
+            elif c_set:
+                categories.append('FP')
+            else:
+                categories.append('TN')
+
+    return categories
+
+
+def compute_metrics(categories, beta=2):
+    """
+    Backward-compatible public wrapper computing classification metrics from a
+    sequence of 'TP'/'FP'/'FN'/'TN' probe category labels.
+    Returns (sens, prec, tp, tn, fp, fn, spec, f_beta, mcc).
+    """
+    if isinstance(categories, pd.Series):
+        vals = categories.tolist()
+    else:
+        vals = list(categories)
+    tp = sum(1 for x in vals if x == 'TP')
+    fp = sum(1 for x in vals if x == 'FP')
+    fn = sum(1 for x in vals if x == 'FN')
+    tn = sum(1 for x in vals if x == 'TN')
+    sens, prec, tp, tn, fp, fn, spec, f_beta, mcc, _, _ = compute_metrics_from_counts(
+        tp, fp, fn, tn, beta=beta
+    )
+    return sens, prec, tp, tn, fp, fn, spec, f_beta, mcc
 
 
 def compute_metrics_from_counts(tp, fp, fn, tn, beta=2):
@@ -177,28 +376,54 @@ def compute_metrics_from_counts(tp, fp, fn, tn, beta=2):
     return sens, prec, tp, tn, fp, fn, spec, f_beta, mcc, fpr, fnr
 
 
-def evaluate_calls_sample_aware(truth_df, callset_df, probes_lookup, min_ro=0.50, min_unilat=0.50):
+def evaluate_calls_sample_aware(
+    truth_df,
+    callset_df,
+    probes_lookup,
+    min_ro=0.50,
+    min_unilat=0.50,
+    min_probe_overlap=1,
+    cohort_samples=None,
+    restrict_to_truth_samples=False,
+):
     """
     Evaluates candidate CNV calls taking into account:
-      - Sample ID matching
+      - Evaluated cohort sample universe & target-overlapping truth filtering (AUD-085, D4-01)
       - CNV copy-state matching (DEL vs DUP)
-      - Target probe intersection
-      - Reciprocal overlap / unilateral containment
+      - --min_probe_overlap enforcement (AUD-085)
+      - Evaluating ALL overlapping truth intervals without premature break (AUD-085)
     """
     if truth_df.empty and callset_df.empty:
-        return {'tp_calls': 0, 'fp_calls': 0, 'fn_truth': 0, 'detected_truth': 0, 'sens': 0.0, 'prec': 0.0, 'f1': 0.0, 'f2': 0.0}
+        return {'tp_calls': 0, 'fp_calls': 0, 'fn_truth': 0, 'detected_truth': 0, 'total_truth': 0, 'total_calls': 0, 'sens': 0.0, 'prec': 0.0, 'f1': 0.0, 'f2': 0.0}
+
+    min_p = max(1, int(min_probe_overlap))
+    eval_samples = set(resolve_evaluated_samples(
+        truth_df, callset_df,
+        cohort_samples=cohort_samples,
+        restrict_to_truth_samples=restrict_to_truth_samples,
+    ))
+
+    # Filter truth events to evaluated cohort samples AND target-overlapping intervals (AUD-085)
+    truth_eval_rows = []
+    for idx, r in truth_df.iterrows():
+        if r['sample_norm'] not in eval_samples:
+            continue
+        if count_overlapping_probes(r['chr'], int(r['start']), int(r['end']), probes_lookup) >= min_p:
+            truth_eval_rows.append((idx, r))
 
     # Index truth by (sample_norm, chrom, cnv_type)
     truth_dict = {}
-    for idx, r in truth_df.iterrows():
+    for idx, r in truth_eval_rows:
         k = (r['sample_norm'], r['chr'], r['cnv_type'])
         truth_dict.setdefault(k, []).append((int(r['start']), int(r['end']), idx))
+
+    call_eval_df = callset_df[callset_df['sample_norm'].isin(eval_samples)] if not callset_df.empty else callset_df
 
     tp_calls = 0
     fp_calls = 0
     detected_truth_indices = set()
 
-    for _, r in callset_df.iterrows():
+    for _, r in call_eval_df.iterrows():
         c_chrom = r['chr']
         c_start = int(r['start'])
         c_end = int(r['end'])
@@ -206,10 +431,8 @@ def evaluate_calls_sample_aware(truth_df, callset_df, probes_lookup, min_ro=0.50
         c_type = r['cnv_type']
         c_sample = r['sample_norm']
 
-        # Enforce that call intersects capture probes
         n_probes = count_overlapping_probes(c_chrom, c_start, c_end, probes_lookup)
-        if n_probes < 1:
-            # Off-target call outside capture footprint
+        if n_probes < min_p:
             fp_calls += 1
             continue
 
@@ -217,6 +440,7 @@ def evaluate_calls_sample_aware(truth_df, callset_df, probes_lookup, min_ro=0.50
         matched = False
 
         if k in truth_dict:
+            # Evaluate ALL overlapping truth intervals (no premature break; AUD-085)
             for t_start, t_end, t_idx in truth_dict[k]:
                 t_len = max(1, t_end - t_start)
                 ov_start = max(c_start, t_start)
@@ -227,34 +451,24 @@ def evaluate_calls_sample_aware(truth_df, callset_df, probes_lookup, min_ro=0.50
                     ro_c = ov / c_len
                     ro_t = ov / t_len
 
-                    # 1. Bilateral reciprocal overlap
                     is_bilat = (ro_c >= min_ro and ro_t >= min_ro)
-
-                    # 2. Unilateral exome containment on broad truth events
                     is_unilat = (ro_c >= min_unilat and (t_len >= c_len or ro_t >= 0.10))
-
-                    # 3. Target probe-verified overlap
-                    is_probe_supported = False
-                    if c_chrom in probes_lookup:
-                        p_info = probes_lookup[c_chrom]
-                        pidx = bisect.bisect_left(p_info['ends'], ov_start)
-                        if pidx < len(p_info['starts']) and p_info['starts'][pidx] < ov_end:
-                            is_probe_supported = True
+                    is_probe_supported = count_overlapping_probes(c_chrom, ov_start, ov_end, probes_lookup) >= min_p
 
                     if is_bilat or is_unilat or (is_probe_supported and ro_c >= 0.20):
                         matched = True
                         detected_truth_indices.add(t_idx)
-                        break
 
         if matched:
             tp_calls += 1
         else:
             fp_calls += 1
 
-    fn_truth = len(truth_df) - len(detected_truth_indices)
+    total_truth_n = len(truth_eval_rows)
     detected_count = len(detected_truth_indices)
+    fn_truth = max(0, total_truth_n - detected_count)
     prec = tp_calls / max(1, (tp_calls + fp_calls)) if (tp_calls + fp_calls) > 0 else 0.0
-    sens = detected_count / max(1, len(truth_df)) if len(truth_df) > 0 else 0.0
+    sens = detected_count / max(1, total_truth_n) if total_truth_n > 0 else 0.0
     f1 = 2 * (prec * sens) / (prec + sens) if (prec + sens) > 0 else 0.0
     f2 = 5 * (prec * sens) / (4 * prec + sens) if (4 * prec + sens) > 0 else 0.0
 
@@ -263,8 +477,8 @@ def evaluate_calls_sample_aware(truth_df, callset_df, probes_lookup, min_ro=0.50
         'fp_calls': fp_calls,
         'fn_truth': fn_truth,
         'detected_truth': detected_count,
-        'total_truth': len(truth_df),
-        'total_calls': len(callset_df),
+        'total_truth': total_truth_n,
+        'total_calls': len(call_eval_df),
         'sens': sens,
         'prec': prec,
         'f1': f1,
@@ -272,52 +486,34 @@ def evaluate_calls_sample_aware(truth_df, callset_df, probes_lookup, min_ro=0.50
     }
 
 
-def evaluate_probes_sample_aware(truth_df, callset_df, probes_df, probes_lookup):
+def evaluate_probes_sample_aware(
+    truth_df, callset_df, probes_df, probes_lookup,
+    cohort_samples=None, restrict_to_truth_samples=False,
+):
     """
-    Evaluates target capture probes per-sample and per-type across the cohort:
-      TP: Probe overlapped by truth and callset (same sample, same CNV type).
-      FP: Probe overlapped by callset but not truth.
-      FN: Probe overlapped by truth but not callset.
-      TN: Probe unaffected in sample.
+    Evaluates target capture probes per-sample and per-type across evaluated cohort samples (AUD-082, AUD-085, D4-01).
     """
     total_target_probes = len(probes_df)
     if total_target_probes == 0:
         return compute_metrics_from_counts(0, 0, 0, 0)
 
-    # Collect cohort samples evaluated
-    cohort_samples = sorted(list(set(truth_df['sample_norm']).union(set(callset_df['sample_norm']))))
-    if not cohort_samples:
+    eval_samples = resolve_evaluated_samples(
+        truth_df, callset_df,
+        cohort_samples=cohort_samples,
+        restrict_to_truth_samples=restrict_to_truth_samples,
+    )
+    if not eval_samples:
         return compute_metrics_from_counts(0, 0, 0, total_target_probes)
 
     sample_tp, sample_fp, sample_fn, sample_tn = 0, 0, 0, 0
 
     def get_probe_indices_for_spans(chrom, spans):
-        c_str = str(chrom)
-        if c_str not in probes_lookup:
-            return set()
-        p_info = probes_lookup[c_str]
-        starts = p_info['starts']
-        ends = p_info['ends']
-        indices = p_info['indices']
-        n_p = len(starts)
         matched = set()
         for s, e in spans:
-            idx = bisect.bisect_left(ends, s)
-            for i in range(idx - 1, -1, -1):
-                if starts[i] >= e:
-                    continue
-                if ends[i] > s:
-                    matched.add(indices[i])
-                if starts[i] < s - 50000:
-                    break
-            for i in range(idx, n_p):
-                if starts[i] >= e:
-                    break
-                if ends[i] > s:
-                    matched.add(indices[i])
+            matched.update(_query_probe_indices(chrom, int(s), int(e), probes_lookup))
         return matched
 
-    for s in cohort_samples:
+    for s in eval_samples:
         s_tdf = truth_df[truth_df['sample_norm'] == s]
         s_cdf = callset_df[callset_df['sample_norm'] == s]
 
@@ -336,7 +532,7 @@ def evaluate_probes_sample_aware(truth_df, callset_df, probes_df, probes_lookup)
             tp = len(t_probes & c_probes)
             fp = len(c_probes - t_probes)
             fn = len(t_probes - c_probes)
-            tn = total_target_probes - (tp + fp + fn)
+            tn = max(0, total_target_probes - (tp + fp + fn))
 
             sample_tp += tp
             sample_fp += fp
@@ -346,50 +542,34 @@ def evaluate_probes_sample_aware(truth_df, callset_df, probes_df, probes_lookup)
     return compute_metrics_from_counts(sample_tp, sample_fp, sample_fn, sample_tn)
 
 
-def evaluate_probes_stratified(truth_stratum_df, truth_total_df, callset_stratum_df, callset_total_df, probes_df, probes_lookup):
+def evaluate_probes_stratified(
+    truth_stratum_df, truth_total_df, callset_stratum_df, callset_total_df,
+    probes_df, probes_lookup, cohort_samples=None, restrict_to_truth_samples=False,
+):
     """
-    Evaluates target capture probes for a specific size stratum with strict mathematical additivity:
-      - Recall: Measures coverage of stratum truth probes (truth_stratum_df) by the COMPLETE callset (callset_total_df),
-        preventing boundary fragmentation / segment padding from artificially collapsing stratified sensitivity.
-      - Precision: Measures accuracy of stratum caller calls (callset_stratum_df) against the COMPLETE truth set (truth_total_df).
+    Evaluates target capture probes for a specific size stratum with strict mathematical additivity (AUD-082, AUD-085, D4-01).
     """
     total_target_probes = len(probes_df)
     if total_target_probes == 0:
         return compute_metrics_from_counts(0, 0, 0, 0)
 
-    cohort_samples = sorted(list(set(truth_total_df['sample_norm']).union(set(callset_total_df['sample_norm']))))
-    if not cohort_samples:
+    eval_samples = resolve_evaluated_samples(
+        truth_total_df, callset_total_df,
+        cohort_samples=cohort_samples,
+        restrict_to_truth_samples=restrict_to_truth_samples,
+    )
+    if not eval_samples:
         return compute_metrics_from_counts(0, 0, 0, total_target_probes)
 
     sample_tp, sample_fp, sample_fn, sample_tn = 0, 0, 0, 0
 
     def get_probe_indices_for_spans(chrom, spans):
-        c_str = str(chrom)
-        if c_str not in probes_lookup:
-            return set()
-        p_info = probes_lookup[c_str]
-        starts = p_info['starts']
-        ends = p_info['ends']
-        indices = p_info['indices']
-        n_p = len(starts)
         matched = set()
         for s, e in spans:
-            idx = bisect.bisect_left(ends, s)
-            for i in range(idx - 1, -1, -1):
-                if starts[i] >= e:
-                    continue
-                if ends[i] > s:
-                    matched.add(indices[i])
-                if starts[i] < s - 50000:
-                    break
-            for i in range(idx, n_p):
-                if starts[i] >= e:
-                    break
-                if ends[i] > s:
-                    matched.add(indices[i])
+            matched.update(_query_probe_indices(chrom, int(s), int(e), probes_lookup))
         return matched
 
-    for s in cohort_samples:
+    for s in eval_samples:
         s_tdf_stratum = truth_stratum_df[truth_stratum_df['sample_norm'] == s]
         s_tdf_total = truth_total_df[truth_total_df['sample_norm'] == s]
         s_cdf_stratum = callset_stratum_df[callset_stratum_df['sample_norm'] == s]
@@ -420,7 +600,7 @@ def evaluate_probes_stratified(truth_stratum_df, truth_total_df, callset_stratum
             tp = len(t_probes_strat & c_probes_tot)
             fp = len(c_probes_strat - t_probes_tot)
             fn = len(t_probes_strat - c_probes_tot)
-            tn = total_target_probes - (tp + fp + fn)
+            tn = max(0, total_target_probes - (tp + fp + fn))
 
             sample_tp += tp
             sample_fp += fp
@@ -465,23 +645,37 @@ def main():
 
     truth_cnv = load_cnv_file(args.truth_bed, id_map=id_map)
     callset_cnv = load_cnv_file(args.callset_bed, id_map=id_map)
+    cohort_samples = load_cohort_samples(args.cohort_samples, id_map=id_map)
+    restrict_truth = bool(args.restrict_to_truth_samples)
 
     # -------------------------------------------------------------------------
     # 1. SAMPLE-AWARE, TYPE-CONCORDANT PROBE-LEVEL EVALUATION
     # -------------------------------------------------------------------------
-    m_total = evaluate_probes_sample_aware(truth_cnv, callset_cnv, probes_df, probes_lookup)
+    m_total = evaluate_probes_sample_aware(
+        truth_cnv, callset_cnv, probes_df, probes_lookup,
+        cohort_samples=cohort_samples, restrict_to_truth_samples=restrict_truth,
+    )
 
     truth_small = filter_by_size(truth_cnv, 0, 10000)
     call_small = filter_by_size(callset_cnv, 0, 10000)
-    m_small = evaluate_probes_stratified(truth_small, truth_cnv, call_small, callset_cnv, probes_df, probes_lookup)
+    m_small = evaluate_probes_stratified(
+        truth_small, truth_cnv, call_small, callset_cnv, probes_df, probes_lookup,
+        cohort_samples=cohort_samples, restrict_to_truth_samples=restrict_truth,
+    )
 
     truth_mid = filter_by_size(truth_cnv, 10000, 100000)
     call_mid = filter_by_size(callset_cnv, 10000, 100000)
-    m_mid = evaluate_probes_stratified(truth_mid, truth_cnv, call_mid, callset_cnv, probes_df, probes_lookup)
+    m_mid = evaluate_probes_stratified(
+        truth_mid, truth_cnv, call_mid, callset_cnv, probes_df, probes_lookup,
+        cohort_samples=cohort_samples, restrict_to_truth_samples=restrict_truth,
+    )
 
     truth_large = filter_by_size(truth_cnv, 100000, float('inf'))
     call_large = filter_by_size(callset_cnv, 100000, float('inf'))
-    m_large = evaluate_probes_stratified(truth_large, truth_cnv, call_large, callset_cnv, probes_df, probes_lookup)
+    m_large = evaluate_probes_stratified(
+        truth_large, truth_cnv, call_large, callset_cnv, probes_df, probes_lookup,
+        cohort_samples=cohort_samples, restrict_to_truth_samples=restrict_truth,
+    )
 
     # -------------------------------------------------------------------------
     # 2. VARIANT-CENTRIC / CALL-LEVEL EVALUATION
@@ -489,7 +683,10 @@ def main():
     c_eval = evaluate_calls_sample_aware(
         truth_cnv, callset_cnv, probes_lookup,
         min_ro=args.reciprocal_overlap,
-        min_unilat=args.unilateral_overlap
+        min_unilat=args.unilateral_overlap,
+        min_probe_overlap=args.min_probe_overlap,
+        cohort_samples=cohort_samples,
+        restrict_to_truth_samples=restrict_truth,
     )
 
     sens_tot, prec_tot, tp_tot, tn_tot, fp_tot, fn_tot, spec_tot, f2_tot, mcc_tot, fpr_tot, fnr_tot = m_total

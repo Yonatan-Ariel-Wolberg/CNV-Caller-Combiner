@@ -121,12 +121,13 @@ class TestSplitVcf:
         )
 
     def test_chr_prefix_added(self, split_vcf_script):
-        """SPLIT_VCF must add 'chr' prefix to the CHROM column of output VCFs
-        so that downstream tools and the final VCF have consistent chromosome names."""
-        assert "chr" in split_vcf_script and ("!~ /^chr/" in split_vcf_script or
-                                               "!~/^chr/" in split_vcf_script), (
-            "SPLIT_VCF must add 'chr' prefix to CHROM field when it is absent "
-            "(e.g., via awk with $1 !~ /^chr/)"
+        """SPLIT_VCF must resolve CHROM chr-prefixing against reference FAI (preserving GRCh37/GRCh38 parity)."""
+        assert "chr" in split_vcf_script and (
+            "!~ /^chr/" in split_vcf_script
+            or "!~/^chr/" in split_vcf_script
+            or "use_chr_prefix" in split_vcf_script
+        ), (
+            "SPLIT_VCF must resolve CHROM chr-prefixing consistently against the reference FAI"
         )
 
     def test_splits_by_sample_using_bcftools_query(self, split_vcf_script):
@@ -165,9 +166,12 @@ class TestCalcGcXhmm:
     def test_skips_at_headers(self, calc_gc_script):
         """CALC_GC_XHMM must skip SAM-style '@'-prefixed header lines from
         GATK AnnotateIntervals output."""
-        assert "grep -v" in calc_gc_script and '"^@"' in calc_gc_script, (
+        assert (
+            ("grep -v" in calc_gc_script and '"^@"' in calc_gc_script)
+            or ("!/^@/" in calc_gc_script)
+        ), (
             "CALC_GC_XHMM must skip '@'-prefixed header lines in gc.tmp "
-            "(e.g., grep -v '^@')"
+            "(e.g., awk '!/^@/' or grep -v '^@')"
         )
 
     def test_skips_contig_header(self, calc_gc_script):
@@ -243,4 +247,92 @@ class TestXhmmWorkflow:
         )
         assert "sorted_vcf_index" in wf, (
             "XHMM workflow emit block must include sorted_vcf_index"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Groovy triple-double-quote escaping tests for embedded Python blocks
+# ---------------------------------------------------------------------------
+
+def _groovy_unescape_triple_double_quote(raw_text):
+    """Simulate Groovy escape interpolation inside a Nextflow \"\"\" script block."""
+    out = []
+    i = 0
+    n = len(raw_text)
+    escapes = {
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "\\": "\\",
+        "$": "$",
+        '"': '"',
+        "'": "'",
+    }
+    while i < n:
+        ch = raw_text[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw_text[i + 1]
+            if nxt == "\n":
+                i += 2
+                continue
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_embedded_python(rendered_script):
+    """Extract embedded python3 -c '...' or <<'PYEOF' ... PYEOF snippets."""
+    snippets = []
+    for m in re.finditer(r"python3\s+-c\s+'(.*?)'", rendered_script, re.DOTALL):
+        snippets.append(m.group(1))
+    for m in re.finditer(r"<<'PYEOF'\n(.*?)\nPYEOF", rendered_script, re.DOTALL):
+        snippets.append(m.group(1))
+    return snippets
+
+
+class TestXhmmEmbeddedPythonGroovyEscaping:
+    """Prevent Groovy \"\"\" escape interpolation from breaking embedded Python."""
+
+    @pytest.mark.parametrize("process_name", ["COMBINE_DOC", "FILTER_SAMPLES", "RUN_PCA"])
+    def test_embedded_python_parses_after_groovy_unescape(self, module_text, process_name):
+        import ast
+
+        body = _extract_process(module_text, process_name)
+        assert body is not None, f"{process_name} not found in modules-xhmm.nf"
+        raw_script = _extract_script(body)
+        rendered = _groovy_unescape_triple_double_quote(raw_script)
+        snippets = _extract_embedded_python(rendered)
+        assert snippets, f"Expected embedded Python block in {process_name}"
+        for idx, code in enumerate(snippets):
+            try:
+                ast.parse(code)
+            except SyntaxError as exc:
+                pytest.fail(
+                    f"{process_name} embedded Python snippet #{idx} failed ast.parse "
+                    f"after Groovy triple-double-quote interpolation: {exc}"
+                )
+
+    def test_combine_doc_python_strips_md_suffix_at_runtime(self, module_text, tmp_path):
+        import subprocess
+        import sys
+
+        body = _extract_process(module_text, "COMBINE_DOC")
+        rendered = _groovy_unescape_triple_double_quote(_extract_script(body))
+        code = _extract_embedded_python(rendered)[0]
+        raw_in = tmp_path / "DATA.RD.raw.txt"
+        raw_in.write_text("Matrix\tchr1:1-10\nS1.md\t12.5\nS2\t15.0\nS3.md\n", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert (tmp_path / "DATA.RD.txt").read_text(encoding="utf-8") == (
+            "Matrix\tchr1:1-10\nS1\t12.5\nS2\t15.0\nS3\n"
         )

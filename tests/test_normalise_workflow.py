@@ -42,7 +42,12 @@ def nf_text():
 @pytest.fixture(scope='module')
 def main_text():
     with open(MAIN_NF) as fh:
-        return fh.read()
+        txt = fh.read()
+    utils_path = os.path.join(REPO_ROOT, 'lib', 'WorkflowUtils.groovy')
+    if os.path.isfile(utils_path):
+        with open(utils_path) as fh:
+            txt += '\n' + fh.read()
+    return txt
 
 
 # ===========================================================================

@@ -4,9 +4,18 @@
 # DESCRIPTION: Converts text SAM to coordinate-sorted, indexed BAM with
 #              12 forensic verification gates (BGZF EOF, sort order, idxstats).
 # ==============================================================================
-set -euo pipefail
+# --- Shared CNV-Caller-Combiner Bash error trap & CNV_DEBUG=1 trace ---
+_CNV_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${_CNV_BIN_DIR}/lib/common_debug.sh" ]]; then
+    # shellcheck source=lib/common_debug.sh
+    source "${_CNV_BIN_DIR}/lib/common_debug.sh"
+    cnv_strict_mode
+else
+    set -Eeuo pipefail
+fi
+# ----------------------------------------------------------------------
 
-if [ "$#" -lt 3 ]; then
+if [ "$#" -lt 2 ]; then
     echo "Usage: $0 <in_sam> <out_bam> [threads]"
     exit 1
 fi

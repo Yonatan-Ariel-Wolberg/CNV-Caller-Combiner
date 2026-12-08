@@ -46,10 +46,33 @@ import numpy as np
 import pandas as pd
 
 
+# --- Shared CNV-Caller-Combiner error-handling & exact interval utilities ---
+try:
+    _bin_dir = str(__import__('pathlib').Path(__file__).resolve().parent)
+    if _bin_dir not in __import__('sys').path:
+        __import__('sys').path.insert(0, _bin_dir)
+    from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
+    from lib.interval_utils import build_interval_index as _build_interval_index, count_overlaps as _count_overlaps
+except Exception:
+    _build_interval_index = None
+    _count_overlaps = None
+    def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
+            __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
+    def _cnv_run_diag(fn, *_a, **_kw):
+        return fn() or 0
+# ---------------------------------------------------------------------------
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Assess CNV callset quality metrics.")
     parser.add_argument("--vcf-files", nargs="+", required=True, help="Input VCF file(s) or glob pattern.")
     parser.add_argument("--stage-name", required=True, help="Descriptive name of the pipeline callset stage.")
+    parser.add_argument("--caller", default=None, help="Optional explicit caller name for caller-specific sample burden disqualification thresholds (auto-inferred from --stage-name if omitted).")
+    parser.add_argument("--outlier-threshold", type=float, default=None, help="Optional explicit per-sample call-count disqualification cutoff (overrides caller/adaptive Tukey fence).")
+    parser.add_argument("--hom-del-cutoff", type=int, default=20, help="Per-sample homozygous (1/1) deletion burst threshold for clinical quarantine flagging (default: 20).")
+    parser.add_argument("--del-dup-ratio-cutoff", type=float, default=5.0, help="Per-sample DEL:DUP polarity collapse threshold when DEL burden is elevated (default: 5.0).")
+    parser.add_argument("--aneuploidy-chrom-frac", type=float, default=0.70, help="Single-chromosome call concentration fraction protecting suspected aneuploidy from noise quarantine (default: 0.70).")
+    parser.add_argument("--output-quarantine-tsv", default=None, help="Optional TSV path listing flagged samples classified as POOR_QUALITY_LIBRARY_NOISE vs SUSPECTED_ANEUPLOIDY_OR_LOCALISED.")
     parser.add_argument("--stage-num", type=int, default=None, help="Stage sequence number across the 15-stage workflow (1-15).")
     parser.add_argument("--previous-stage-summary", default=None, help="Path to previous stage quality summary file or JSON.")
     parser.add_argument("--is-invariant-stage", action="store_true", default=False, help="Enforce non-decrease assertion (Delta N == 0, Delta Probes == 0).")
@@ -58,6 +81,72 @@ def parse_args():
     parser.add_argument("--output-csv", default=None, help="Optional detailed per-variant CSV path.")
     parser.add_argument("--output-json", default=None, help="Optional JSON summary path.")
     return parser.parse_args()
+
+
+# Caller- and stage-specific per-sample call-burden disqualification floors
+# Anchored in Babadi et al. (Nat. Genet. 2023, GATK-gCNV >200 raw / >35 QS>20),
+# Plagnol et al. (2012), Fromer et al. (2012), Backenroth et al. (2014),
+# Packer et al. (2016), Talevich et al. (2016), and empirical DDD-UK 90-exome distributions.
+CALLER_BURDEN_FLOORS = {
+    # caller_key: (raw_floor, filtered_floor)
+    "canoes": (30, 25),
+    "clamms": (50, 30),
+    "cnvkit": (30, 20),
+    "exomedepth": (300, 140),
+    "gcnv": (200, 55),
+    "xhmm": (250, 125),
+    "dragen_cnv": (500, 350),
+    "dragen_sv": (50, 50),
+    "svaba": (300, 300),
+    "rare_postmerge": (50, 50),
+    "generic": (200, 200),
+}
+
+
+def resolve_caller_burden_floor(stage_name, caller_override=None):
+    """
+    Resolve (caller_key, stage_tier, floor_calls) from --caller and --stage-name.
+    """
+    sname = (stage_name or "").lower()
+    raw_caller = (caller_override or "").strip().lower()
+    probe_text = f"{raw_caller} {sname}"
+
+    if any(tok in sname for tok in ("rare", "frequency", "iaf", "insilico", "catboost", "acmg", "annot")):
+        stage_tier = "rare_postmerge"
+    elif any(tok in sname for tok in ("quality_filtered", "filtered", "normalis", "normaliz", "merged", "refined", "consensus")):
+        stage_tier = "filtered"
+    elif "raw" in sname or "1_raw" in sname:
+        stage_tier = "raw"
+    else:
+        stage_tier = "filtered"
+
+    caller_key = "generic"
+    if "dragen" in probe_text and ("_sv" in probe_text or "dragen-sv" in probe_text or "dragen_sv" in probe_text or "manta" in probe_text):
+        caller_key = "dragen_sv"
+    elif "dragen" in probe_text:
+        caller_key = "dragen_cnv"
+    elif "svaba" in probe_text:
+        caller_key = "svaba"
+    elif "canoes" in probe_text:
+        caller_key = "canoes"
+    elif "clamms" in probe_text:
+        caller_key = "clamms"
+    elif "cnvkit" in probe_text:
+        caller_key = "cnvkit"
+    elif "exomedepth" in probe_text:
+        caller_key = "exomedepth"
+    elif "gcnv" in probe_text or "gatk" in probe_text:
+        caller_key = "gcnv"
+    elif "xhmm" in probe_text:
+        caller_key = "xhmm"
+    elif stage_tier == "rare_postmerge":
+        caller_key = "rare_postmerge"
+
+    raw_floor, filt_floor = CALLER_BURDEN_FLOORS[caller_key]
+    if stage_tier == "rare_postmerge" and caller_key == "generic":
+        return ("rare_postmerge", stage_tier, 50)
+    floor_val = raw_floor if stage_tier == "raw" else filt_floor
+    return (caller_key, stage_tier, floor_val)
 
 
 def audit_stage_attrition(stage_current, stage_previous, stage_num, is_invariant_stage=False):
@@ -90,6 +179,8 @@ def audit_stage_attrition(stage_current, stage_previous, stage_num, is_invariant
 
     return {
         'stage_num': stage_num,
+        'prev_variants': v_prev,
+        'prev_probes': p_prev,
         'variants': v_curr,
         'probes': p_curr,
         'variant_attrition_pct': attrition_variant_pct,
@@ -116,8 +207,12 @@ def parse_previous_stage_metrics(filepath):
                     line = line.strip()
                     if line.startswith('Total CNV Calls:'):
                         counts['variants'] = int(line.split(':', 1)[1].replace(',', '').strip())
-                    elif line.startswith('Total Evaluated Probes:') or line.startswith('Total Footprint Probes:'):
-                        counts['probes'] = int(line.split(':', 1)[1].replace(',', '').strip())
+                    elif (
+                        line.startswith('Total Evaluated Probes:')
+                        or line.startswith('Total Footprint Probes:')
+                        or line.startswith('Current Stage Footprint Probes:')
+                    ):
+                        counts['probes'] = int(line.split(':', 1)[1].split('(')[0].replace(',', '').strip())
                     elif 'Variants:' in line and '->' in line:
                         parts = line.split('->')
                         counts['variants'] = int(parts[1].split('(')[0].replace(',', '').strip())
@@ -136,7 +231,7 @@ def standardize_chrom(c):
 def load_probes(probes_bed_path):
     if not probes_bed_path or not os.path.exists(probes_bed_path):
         return None
-    probes_by_chrom = {}
+    raw_by_chrom = {}
     try:
         with open(probes_bed_path, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -152,15 +247,20 @@ def load_probes(probes_bed_path):
                     end = int(parts[2])
                 except ValueError:
                     continue
-                if chrom not in probes_by_chrom:
-                    probes_by_chrom[chrom] = {"starts": [], "ends": []}
-                probes_by_chrom[chrom]["starts"].append(start)
-                probes_by_chrom[chrom]["ends"].append(end)
+                if end <= start:
+                    continue
+                raw_by_chrom.setdefault(chrom, []).append((start, end))
 
-        for chrom in probes_by_chrom:
-            paired = sorted(zip(probes_by_chrom[chrom]["starts"], probes_by_chrom[chrom]["ends"]), key=lambda x: x[0])
-            probes_by_chrom[chrom]["starts"] = [p[0] for p in paired]
-            probes_by_chrom[chrom]["ends"] = [p[1] for p in paired]
+        probes_by_chrom = {}
+        for chrom, ivs in raw_by_chrom.items():
+            if _build_interval_index is not None:
+                probes_by_chrom[chrom] = _build_interval_index(ivs)
+            else:
+                paired = sorted(ivs)
+                probes_by_chrom[chrom] = {
+                    "starts": [p[0] for p in paired],
+                    "ends": [p[1] for p in paired],
+                }
         return probes_by_chrom
     except Exception as e:
         sys.stderr.write(f"Warning: Failed to load probes BED {probes_bed_path}: {e}\n")
@@ -168,36 +268,20 @@ def load_probes(probes_bed_path):
 
 
 def count_overlapping_probes(probes_by_chrom, chrom, start, end):
+    """Exact overlap count against 0-based BED intervals (AUD-082; zero 50 kb cutoff)."""
     if not probes_by_chrom or chrom not in probes_by_chrom:
         return None
-    starts = probes_by_chrom[chrom]["starts"]
-    ends = probes_by_chrom[chrom]["ends"]
-    n = len(starts)
-    if n == 0:
+    entry = probes_by_chrom[chrom]
+    if end <= start:
         return 0
-
-    idx = bisect_left(starts, start)
-    count = 0
-    # Search backwards (up to 50kb buffer for maximum target probe length)
-    for i in range(idx - 1, -1, -1):
-        if starts[i] >= end:
-            continue
-        if ends[i] > start:
-            count += 1
-        if starts[i] < start - 50000:
-            break
-
-    # Search forwards
-    for i in range(idx, n):
-        if starts[i] >= end:
-            break
-        if ends[i] > start:
-            count += 1
-
-    return count
+    if _count_overlaps is not None and not isinstance(entry, dict):
+        return _count_overlaps(entry, start, end)
+    starts = entry["starts"]
+    ends = entry["ends"]
+    return sum(1 for s, e in zip(starts, ends) if s < end and e > start)
 
 
-def parse_vcf_records(filepath, probes_by_chrom=None):
+def parse_vcf_records(filepath, probes_by_chrom=None, header_samples_out=None):
     records = []
     opener = gzip.open if filepath.endswith(".gz") else open
     sample_ids = []
@@ -210,8 +294,13 @@ def parse_vcf_records(filepath, probes_by_chrom=None):
                         parts = line.strip().split("\t")
                         if len(parts) > 9:
                             sample_ids = parts[9:]
-                        elif len(parts) == 10:
-                            sample_ids = [parts[9]]
+                        if header_samples_out is not None:
+                            if sample_ids:
+                                header_samples_out.update(sample_ids)
+                            else:
+                                fname_sample = os.path.basename(filepath).split(".")[0].split("_")[0]
+                                if fname_sample:
+                                    header_samples_out.add(fname_sample)
                     continue
 
                 parts = line.strip().split("\t")
@@ -227,29 +316,36 @@ def parse_vcf_records(filepath, probes_by_chrom=None):
                 ref = parts[3]
                 alt = parts[4]
                 qual_str = parts[5]
-                qual = float(qual_str) if qual_str != "." and qual_str != "" else None
+                try:
+                    qual = float(qual_str) if qual_str not in (".", "", "NA") else None
+                except ValueError:
+                    qual = None
                 filter_status = parts[6]
                 info = parts[7]
 
-                # Determine END coordinate
+                # Determine END coordinate (AUD-089: fallback to pos + svlen when END absent)
                 end = pos + max(1, len(ref))
+                has_explicit_end = False
                 svlen = None
                 svtype = "CNV"
 
-                # Parse INFO tags
                 for tag in info.split(";"):
                     if tag.startswith("END="):
                         try:
-                            end = int(tag.split("=")[1])
-                        except ValueError:
-                            pass
+                            end = int(tag.split("=", 1)[1])
+                            has_explicit_end = True
+                        except ValueError as _exc:
+                            _cnv_log_suppressed("assess_callset_quality_metrics.py:end", _exc)
                     elif tag.startswith("SVLEN="):
                         try:
-                            svlen = abs(int(tag.split("=")[1]))
-                        except ValueError:
-                            pass
+                            svlen = abs(int(tag.split("=", 1)[1].split(",")[0]))
+                        except ValueError as _exc:
+                            _cnv_log_suppressed("assess_callset_quality_metrics.py:svlen", _exc)
                     elif tag.startswith("SVTYPE="):
-                        svtype = tag.split("=")[1].strip().upper()
+                        svtype = tag.split("=", 1)[1].strip().upper()
+
+                if not has_explicit_end and svlen is not None and svlen > 0:
+                    end = pos + svlen
 
                 # Infer SVTYPE from ALT if needed
                 if alt in ("<DEL>", "DEL"):
@@ -264,26 +360,46 @@ def parse_vcf_records(filepath, probes_by_chrom=None):
 
                 length = svlen if (svlen is not None and svlen > 0) else max(1, end - pos)
 
-                # Overlapping probes
-                probe_count = count_overlapping_probes(probes_by_chrom, chrom, pos, end)
+                # Overlapping probes using 0-based BED query start (AUD-082 / AUD-089)
+                probe_count = count_overlapping_probes(probes_by_chrom, chrom, max(0, pos - 1), end)
 
-                # Associated samples
+                # Associated samples + homozygous deletion carriers (AUD-089: bounds-checked GT/CN extraction)
                 samples_with_variant = []
+                hom_del_samples = []
+                is_autosome = chrom not in ("chrX", "chrY", "chrM", "chrMT")
                 if len(parts) > 9 and sample_ids:
                     fmt_keys = parts[8].split(":")
                     gt_idx = fmt_keys.index("GT") if "GT" in fmt_keys else -1
+                    cn_idx = fmt_keys.index("CN") if "CN" in fmt_keys else -1
                     for s_idx, s_val in enumerate(parts[9:]):
                         if s_idx < len(sample_ids):
                             s_name = sample_ids[s_idx]
+                            s_fields = s_val.split(":")
+                            is_carrier = False
+                            is_hom_alt = False
                             if gt_idx >= 0:
-                                s_gt = s_val.split(":")[gt_idx]
-                                if s_gt not in ("0/0", "0|0", "./.", ".", "0"):
-                                    samples_with_variant.append(s_name)
+                                if gt_idx < len(s_fields):
+                                    s_gt = s_fields[gt_idx]
+                                    if s_gt not in ("0/0", "0|0", "./.", ".|.", ".", "0", ""):
+                                        is_carrier = True
+                                        alleles = [a for a in s_gt.replace("|", "/").split("/") if a not in ("", ".")]
+                                        if len(alleles) >= 2 and all(a != "0" for a in alleles):
+                                            is_hom_alt = True
                             else:
-                                if s_val not in ("./.", ".", ""):
-                                    samples_with_variant.append(s_name)
+                                if s_val not in ("./.", ".|.", ".", ""):
+                                    is_carrier = True
+                            if is_carrier:
+                                samples_with_variant.append(s_name)
+                                if svtype == "DEL":
+                                    if is_hom_alt:
+                                        hom_del_samples.append(s_name)
+                                    elif is_autosome and cn_idx >= 0 and cn_idx < len(s_fields):
+                                        try:
+                                            if int(float(s_fields[cn_idx])) == 0:
+                                                hom_del_samples.append(s_name)
+                                        except ValueError:
+                                            pass
                 else:
-                    # Single sample derived from filename
                     fname_sample = os.path.basename(filepath).split(".")[0].split("_")[0]
                     samples_with_variant = [fname_sample]
 
@@ -297,6 +413,7 @@ def parse_vcf_records(filepath, probes_by_chrom=None):
                     "filter": filter_status,
                     "probes": probe_count,
                     "samples": samples_with_variant,
+                    "hom_del_samples": hom_del_samples,
                     "num_samples": len(samples_with_variant)
                 })
 
@@ -306,9 +423,11 @@ def parse_vcf_records(filepath, probes_by_chrom=None):
     return records
 
 
-def compute_subset_metrics(sub_df, sample_ids_list, total_records):
+def compute_subset_metrics(sub_df, sample_ids_list, total_records, caller_floor=200.0, explicit_cutoff=None, stage_tier="filtered"):
+    """Computes size, probe, quality, and adaptive caller-aware sample burden metrics."""
     count = len(sub_df)
     if count == 0:
+        eff_cut = float(explicit_cutoff) if explicit_cutoff is not None else float(caller_floor)
         return {
             "count": 0,
             "pct": 0.0,
@@ -316,7 +435,10 @@ def compute_subset_metrics(sub_df, sample_ids_list, total_records):
             "footprint_mb": 0.0,
             "probe_median": 0.0, "probe_mean": 0.0, "single_probe_pct": 0.0, "multi_probe_pct": 0.0,
             "qual_min": 0.0, "qual_median": 0.0, "qual_mean": 0.0, "qual_max": 0.0,
-            "sample_mean": 0.0, "sample_median": 0.0, "sample_std": 0.0, "outlier_samples": 0
+            "sample_mean": 0.0, "sample_median": 0.0, "sample_std": 0.0,
+            "sample_p95": 0.0, "sample_max": 0,
+            "tukey_outer_fence": 0.0, "mad_5sigma_fence": 0.0,
+            "outlier_cutoff": eff_cut, "outlier_samples": 0, "outlier_sample_ids": []
         }
 
     pct = (count / total_records) * 100.0 if total_records > 0 else 0.0
@@ -357,12 +479,34 @@ def compute_subset_metrics(sub_df, sample_ids_list, total_records):
 
     counts_arr = list(sample_sub_counts.values()) if sample_sub_counts else []
     if counts_arr:
-        sample_mean = float(np.mean(counts_arr))
-        sample_median = float(np.median(counts_arr))
-        sample_std = float(np.std(counts_arr))
-        outlier_samples = sum(1 for c in counts_arr if c > 200)
+        arr_f = np.asarray(counts_arr, dtype=float)
+        sample_mean = float(np.mean(arr_f))
+        sample_median = float(np.median(arr_f))
+        sample_std = float(np.std(arr_f))
+        sample_p95 = float(np.percentile(arr_f, 95))
+        sample_max = int(np.max(arr_f))
+        q25, q75 = np.percentile(arr_f, [25, 75])
+        tukey_outer_fence = float(q75 + 3.0 * (q75 - q25))
+        mad = float(np.median(np.abs(arr_f - sample_median)))
+        mad_5sigma_fence = float(sample_median + 5.0 * 1.4826 * mad)
+        if explicit_cutoff is not None:
+            outlier_cutoff = float(explicit_cutoff)
+        elif stage_tier == "rare_postmerge":
+            # Clinical rare-CNV ceiling (<=50 rare IAF<1% calls) must never be inflated by a noisy batch
+            outlier_cutoff = float(caller_floor)
+        elif len(counts_arr) >= 5:
+            outlier_cutoff = max(float(caller_floor), tukey_outer_fence)
+        else:
+            outlier_cutoff = float(caller_floor)
+        outlier_sample_ids = sorted(s for s, c in sample_sub_counts.items() if c > outlier_cutoff)
+        outlier_samples = len(outlier_sample_ids)
     else:
-        sample_mean, sample_median, sample_std, outlier_samples = 0.0, 0.0, 0.0, 0
+        sample_mean = sample_median = sample_std = sample_p95 = 0.0
+        sample_max = 0
+        tukey_outer_fence = mad_5sigma_fence = 0.0
+        outlier_cutoff = float(explicit_cutoff) if explicit_cutoff is not None else float(caller_floor)
+        outlier_sample_ids = []
+        outlier_samples = 0
 
     return {
         "count": count,
@@ -374,7 +518,123 @@ def compute_subset_metrics(sub_df, sample_ids_list, total_records):
         "single_probe_pct": single_probe_pct, "multi_probe_pct": multi_probe_pct,
         "qual_min": qual_min, "qual_median": qual_median, "qual_mean": qual_mean, "qual_max": qual_max,
         "sample_mean": sample_mean, "sample_median": sample_median, "sample_std": sample_std,
-        "outlier_samples": outlier_samples
+        "sample_p95": sample_p95, "sample_max": sample_max,
+        "tukey_outer_fence": tukey_outer_fence, "mad_5sigma_fence": mad_5sigma_fence,
+        "outlier_cutoff": outlier_cutoff, "outlier_samples": outlier_samples,
+        "outlier_sample_ids": outlier_sample_ids
+    }
+
+
+def classify_sample_burden_anomalies(
+    df,
+    unique_samples,
+    caller_floor,
+    outlier_cutoff,
+    hom_del_cutoff=20,
+    del_dup_ratio_cutoff=5.0,
+    aneuploidy_chrom_frac=0.70,
+    min_scatter_chroms=3,
+):
+    """
+    Classify each sample into:
+      - PASS
+      - SUSPECTED_ANEUPLOIDY_OR_LOCALISED (flagged burden concentrated on 1 chrom >= 70%; protected from noise drop)
+      - POOR_QUALITY_LIBRARY_NOISE (excess burden, hom-DEL burst >20, or DEL:DUP >5:1 polarity collapse scattered across chroms)
+    """
+    per_sample = {
+        s: {"total": 0, "del": 0, "dup": 0, "hom_del": 0, "chroms": {}}
+        for s in unique_samples
+    }
+    if not df.empty:
+        has_hom = "hom_del_samples" in df.columns
+        for row in df.itertuples(index=False):
+            chrom = getattr(row, "chrom", "NA")
+            svt = getattr(row, "svtype", "CNV")
+            for s in getattr(row, "samples", []):
+                st = per_sample.setdefault(s, {"total": 0, "del": 0, "dup": 0, "hom_del": 0, "chroms": {}})
+                st["total"] += 1
+                if svt == "DEL":
+                    st["del"] += 1
+                elif svt == "DUP":
+                    st["dup"] += 1
+                st["chroms"][chrom] = st["chroms"].get(chrom, 0) + 1
+            if has_hom:
+                for hs in getattr(row, "hom_del_samples", []):
+                    st = per_sample.setdefault(hs, {"total": 0, "del": 0, "dup": 0, "hom_del": 0, "chroms": {}})
+                    st["hom_del"] += 1
+
+    # Polarity collapse only triggers when DEL burden is also non-trivially elevated
+    polarity_min_del = max(10, int(0.5 * float(caller_floor)))
+
+    classifications = []
+    poor_quality_ids = []
+    aneuploidy_ids = []
+    hom_del_burst_ids = []
+    polarity_collapse_ids = []
+
+    for s in sorted(per_sample.keys()):
+        st = per_sample[s]
+        tot = st["total"]
+        dels = st["del"]
+        dups = st["dup"]
+        hom_dels = st["hom_del"]
+        chrom_map = st["chroms"]
+        n_chroms = len(chrom_map)
+        if chrom_map and tot > 0:
+            dom_chrom, dom_cnt = max(chrom_map.items(), key=lambda kv: (kv[1], kv[0]))
+            dom_frac = dom_cnt / float(tot)
+        else:
+            dom_chrom, dom_frac = "NA", 0.0
+
+        dd_ratio = (dels / float(dups)) if dups > 0 else (float("inf") if dels > 0 else 0.0)
+        reasons = []
+        if tot > outlier_cutoff:
+            reasons.append(f"EXCESS_BURDEN({tot}>{outlier_cutoff:.1f})")
+        if hom_dels > hom_del_cutoff:
+            reasons.append(f"HOM_DEL_BURST({hom_dels}>{hom_del_cutoff})")
+            hom_del_burst_ids.append(s)
+        if dels >= polarity_min_del and (dups == 0 or dd_ratio > del_dup_ratio_cutoff):
+            ratio_lbl = "inf" if dd_ratio == float("inf") else f"{dd_ratio:.1f}"
+            reasons.append(f"POLARITY_COLLAPSE(DEL:DUP={ratio_lbl})")
+            polarity_collapse_ids.append(s)
+
+        if not reasons:
+            status = "PASS"
+        elif dom_frac >= aneuploidy_chrom_frac and hom_dels <= hom_del_cutoff:
+            status = "SUSPECTED_ANEUPLOIDY_OR_LOCALISED"
+            aneuploidy_ids.append(s)
+        elif n_chroms >= min_scatter_chroms or dom_frac < aneuploidy_chrom_frac:
+            status = "POOR_QUALITY_LIBRARY_NOISE"
+            poor_quality_ids.append(s)
+        else:
+            status = "SUSPECTED_ANEUPLOIDY_OR_LOCALISED"
+            aneuploidy_ids.append(s)
+
+        classifications.append({
+            "sample_id": s,
+            "status": status,
+            "reasons": ";".join(reasons) if reasons else "PASS",
+            "total_calls": tot,
+            "del_calls": dels,
+            "dup_calls": dups,
+            "hom_del_calls": hom_dels,
+            "del_dup_ratio": None if dd_ratio == float("inf") else round(dd_ratio, 3),
+            "dominant_chrom": dom_chrom,
+            "dominant_chrom_frac": round(dom_frac, 4),
+            "chroms_affected": n_chroms,
+        })
+
+    return {
+        "poor_quality_count": len(poor_quality_ids),
+        "aneuploidy_review_count": len(aneuploidy_ids),
+        "hom_del_burst_count": len(hom_del_burst_ids),
+        "polarity_collapse_count": len(polarity_collapse_ids),
+        "poor_quality_sample_ids": poor_quality_ids,
+        "aneuploidy_sample_ids": aneuploidy_ids,
+        "hom_del_cutoff": hom_del_cutoff,
+        "del_dup_ratio_cutoff": del_dup_ratio_cutoff,
+        "aneuploidy_chrom_frac": aneuploidy_chrom_frac,
+        "per_sample": classifications,
     }
 
 
@@ -402,14 +662,19 @@ def main():
     probes_by_chrom = load_probes(args.probes_bed)
 
     all_records = []
+    all_header_samples = set()
     sample_call_counts = {}
 
     for vcf in all_vcfs:
-        recs = parse_vcf_records(vcf, probes_by_chrom)
+        recs = parse_vcf_records(vcf, probes_by_chrom, header_samples_out=all_header_samples)
         all_records.extend(recs)
         for r in recs:
             for s in r["samples"]:
                 sample_call_counts[s] = sample_call_counts.get(s, 0) + 1
+
+    # Seed 0-call samples declared in VCF headers so per-sample burden statistics are unbiased (AUD-089)
+    for hs in sorted(all_header_samples):
+        sample_call_counts.setdefault(hs, 0)
 
     total_cnvs = len(all_records)
     if total_cnvs == 0:
@@ -420,17 +685,34 @@ def main():
         return
 
     df = pd.DataFrame(all_records)
-    unique_samples = list(sample_call_counts.keys())
+    unique_samples = sorted(sample_call_counts.keys())
     num_unique_samples = len(unique_samples)
 
     del_df = df[df["svtype"] == "DEL"]
     dup_df = df[df["svtype"] == "DUP"]
     other_df = df[~df["svtype"].isin(["DEL", "DUP"])]
 
-    # Compute subset metrics
-    tot_m = compute_subset_metrics(df, unique_samples, total_cnvs)
-    del_m = compute_subset_metrics(del_df, unique_samples, total_cnvs)
-    dup_m = compute_subset_metrics(dup_df, unique_samples, total_cnvs)
+    caller_key, stage_tier, caller_floor = resolve_caller_burden_floor(args.stage_name, args.caller)
+
+    # Compute subset metrics with caller-aware adaptive disqualification cutoff
+    tot_m = compute_subset_metrics(
+        df, unique_samples, total_cnvs, caller_floor=caller_floor, explicit_cutoff=args.outlier_threshold, stage_tier=stage_tier
+    )
+    del_m = compute_subset_metrics(
+        del_df, unique_samples, total_cnvs, caller_floor=caller_floor, explicit_cutoff=args.outlier_threshold, stage_tier=stage_tier
+    )
+    dup_m = compute_subset_metrics(
+        dup_df, unique_samples, total_cnvs, caller_floor=caller_floor, explicit_cutoff=args.outlier_threshold, stage_tier=stage_tier
+    )
+    anomaly_audit = classify_sample_burden_anomalies(
+        df,
+        unique_samples,
+        caller_floor=caller_floor,
+        outlier_cutoff=tot_m["outlier_cutoff"],
+        hom_del_cutoff=args.hom_del_cutoff,
+        del_dup_ratio_cutoff=args.del_dup_ratio_cutoff,
+        aneuploidy_chrom_frac=args.aneuploidy_chrom_frac,
+    )
     other_count = len(other_df)
     other_pct = (other_count / total_cnvs) * 100.0 if total_cnvs > 0 else 0.0
 
@@ -519,11 +801,21 @@ Mean Calls per Sample (DEL):    {del_m['sample_mean']:.1f}
 Mean Calls per Sample (DUP):    {dup_m['sample_mean']:.1f}
 Median Calls per Sample:        {tot_m['sample_median']:.1f}
 StdDev Calls per Sample:        {tot_m['sample_std']:.1f}
-Outlier Samples (>200 calls):   {tot_m['outlier_samples']}
+P95 / Max Calls per Sample:     {tot_m['sample_p95']:.1f} / {tot_m['sample_max']:,}
+Caller Burden Profile:          {caller_key} ({stage_tier}; floor={caller_floor})
+Adaptive Fences (Q75+3*IQR / Med+5*MAD): {tot_m['tukey_outer_fence']:.1f} / {tot_m['mad_5sigma_fence']:.1f}
+Disqualification Cutoff:        >{tot_m['outlier_cutoff']:.1f} calls/sample
+Outlier Samples (>{tot_m['outlier_cutoff']:.0f} calls): {tot_m['outlier_samples']}
+Poor-Quality Noise Quarantine:  {anomaly_audit['poor_quality_count']} (scattered library noise; hom-DEL>{args.hom_del_cutoff}: {anomaly_audit['hom_del_burst_count']}, DEL:DUP>{args.del_dup_ratio_cutoff:.1f}: {anomaly_audit['polarity_collapse_count']})
+Suspected Aneuploidy / Local:   {anomaly_audit['aneuploidy_review_count']} (>= {int(args.aneuploidy_chrom_frac*100)}% calls on 1 chrom; protected from noise drop)
 ================================================================================
 """
 
     curr_probes_count = int(df['probes'].sum()) if 'probes' in df.columns else 0
+    summary_text = summary_text.replace(
+        f"Multi-Probe Calls (>=3 probes): {tot_m['multi_probe_pct']:.1f}%",
+        f"Multi-Probe Calls (>=3 probes): {tot_m['multi_probe_pct']:.1f}%\nTotal Footprint Probes:         {curr_probes_count:,}",
+    )
     stage_current = {'variants': total_cnvs, 'probes': curr_probes_count}
     audit_telemetry = None
 
@@ -539,7 +831,7 @@ Outlier Samples (>200 calls):   {tot_m['outlier_samples']}
 6. Multi-Stage Telemetry & Attrition Invariant Audit
 --------------------------------------------------------------------------------
 Stage Number:                   {stage_num}
-Previous Stage Variants:        {audit_telemetry['variants']:,}
+Previous Stage Variants:        {audit_telemetry['prev_variants']:,}
 Current Stage Variants:         {total_cnvs:,} (Step Attrition: {audit_telemetry['variant_attrition_pct']:.2f}%)
 Current Stage Footprint Probes: {curr_probes_count:,} (Step Attrition: {audit_telemetry['probe_attrition_pct']:.2f}%)
 Invariant Verification:         {"[PASSED] Invariant Verified (Delta=0)" if args.is_invariant_stage else "Filtering Gate"}
@@ -549,6 +841,14 @@ Invariant Verification:         {"[PASSED] Invariant Verified (Delta=0)" if args
 
     with open(args.output_summary, "w", encoding="utf-8") as f:
         f.write(summary_text)
+
+    if args.output_quarantine_tsv:
+        q_rows = [r for r in anomaly_audit["per_sample"] if r["status"] != "PASS"]
+        q_cols = [
+            "sample_id", "status", "reasons", "total_calls", "del_calls", "dup_calls",
+            "hom_del_calls", "del_dup_ratio", "dominant_chrom", "dominant_chrom_frac", "chroms_affected",
+        ]
+        pd.DataFrame(q_rows, columns=q_cols).to_csv(args.output_quarantine_tsv, sep="\t", index=False)
 
     # Save detailed CSV if requested
     if args.output_csv:
@@ -569,6 +869,26 @@ Invariant Verification:         {"[PASSED] Invariant Verified (Delta=0)" if args
             "median_size_bp": tot_m["len_median"],
             "total_footprint_mb": tot_m["footprint_mb"],
             "samples_evaluated": num_unique_samples,
+            "sample_burden": {
+                "caller_profile": caller_key,
+                "stage_tier": stage_tier,
+                "caller_floor": caller_floor,
+                "mean_calls_per_sample": tot_m["sample_mean"],
+                "median_calls_per_sample": tot_m["sample_median"],
+                "p95_calls_per_sample": tot_m["sample_p95"],
+                "max_calls_per_sample": tot_m["sample_max"],
+                "tukey_outer_fence": tot_m["tukey_outer_fence"],
+                "mad_5sigma_fence": tot_m["mad_5sigma_fence"],
+                "disqualification_cutoff": tot_m["outlier_cutoff"],
+                "outlier_samples": tot_m["outlier_samples"],
+                "poor_quality_noise_samples": anomaly_audit["poor_quality_count"],
+                "suspected_aneuploidy_samples": anomaly_audit["aneuploidy_review_count"],
+                "hom_del_burst_samples": anomaly_audit["hom_del_burst_count"],
+                "polarity_collapse_samples": anomaly_audit["polarity_collapse_count"],
+                "hom_del_cutoff": args.hom_del_cutoff,
+                "del_dup_ratio_cutoff": args.del_dup_ratio_cutoff,
+                "aneuploidy_chrom_frac": args.aneuploidy_chrom_frac,
+            },
             "audit_telemetry": audit_telemetry
         }
         with open(args.output_json, "w", encoding="utf-8") as jf:
@@ -578,4 +898,4 @@ Invariant Verification:         {"[PASSED] Invariant Verified (Delta=0)" if args
 
 
 if __name__ == "__main__":
-    main()
+    __import__("sys").exit(_cnv_run_diag(main, "assess_callset_quality_metrics.py"))

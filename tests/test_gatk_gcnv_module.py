@@ -173,7 +173,7 @@ class TestGermlineCNVCaller:
         )
 
     def test_output_uses_interval_shard_parent_name(self, module_text):
-        """Output paths must reference interval_shard.parent.name for unique naming."""
+        """Output paths must derive unique shard naming from shard_prefix / interval_shard.parent.name."""
         proc_match = re.search(
             r"process GERMLINE_CNV_CALLER_COHORT\s*\{(.+?)(?=\nprocess |\nworkflow )",
             module_text,
@@ -181,8 +181,10 @@ class TestGermlineCNVCaller:
         )
         assert proc_match, "GERMLINE_CNV_CALLER_COHORT process not found"
         proc_body = proc_match.group(1)
-        assert "interval_shard.parent.name" in proc_body, (
-            "Output prefix must be derived from interval_shard.parent.name "
+        assert ("interval_shard.parent.name" in proc_body) or (
+            "shard_prefix" in proc_body and "parent.name" in module_text
+        ), (
+            "Output prefix must be derived from interval_shard.parent.name / shard_prefix "
             "to guarantee unique shard directory names."
         )
 
@@ -431,13 +433,17 @@ class TestGcnvNormaliseProcessShared:
         )
 
     def test_main_workflow_normalises_gatk_post_filtering(self):
-        """main.nf must invoke NORM_GCNV_FULL with 'GATK' and 'out_GCNV' on filtered data."""
+        """Orchestration (main.nf / subworkflows/phase2_calling.nf) must invoke NORM_GCNV_FULL with 'GATK' and 'out_GCNV' on filtered data."""
         main_nf = os.path.join(os.path.dirname(__file__), "..", "main.nf")
+        phase2_nf = os.path.join(os.path.dirname(__file__), "..", "subworkflows", "phase2_calling.nf")
         with open(main_nf) as fh:
             main_text = fh.read()
-        assert "NORM_GCNV_FULL" in main_text, "main.nf must define NORM_GCNV_FULL"
+        if os.path.isfile(phase2_nf):
+            with open(phase2_nf) as fh:
+                main_text += "\n" + fh.read()
+        assert "NORM_GCNV_FULL" in main_text, "orchestration must define NORM_GCNV_FULL"
         assert re.search(r"NORM_GCNV_FULL\([^)]*'GATK'[^)]*'out_GCNV'\)", main_text), (
-            "main.nf must invoke NORM_GCNV_FULL with 'GATK' and 'out_GCNV' after quality filtering"
+            "orchestration must invoke NORM_GCNV_FULL with 'GATK' and 'out_GCNV' after quality filtering"
         )
 
 
@@ -504,3 +510,47 @@ class TestGcnvParamValidation:
             "Validation error message for scatter_count must say "
             "'--scatter_count must be a positive integer for --workflow gcnv'"
         )
+
+
+class TestGatkGcnvCaseModeArguments:
+    """GATK 4.6.2.0 GermlineCNVCaller --run-mode CASE forbids COHORT-only hyperparameters
+    (GermlineCallingArgumentCollection.HIDDEN_ARGS_CASE_MODE and
+    GermlineDenoisingModelArgumentCollection.HIDDEN_ARGS_CASE_MODE)."""
+
+    FORBIDDEN_CASE_FLAGS = [
+        "--p-active",
+        "--class-coherence-length",
+        "--max-bias-factors",
+        "--interval-psi-scale",
+        "--log-mean-bias-standard-deviation",
+        "--init-ard-rel-unexplained-variance",
+        "--enable-bias-factors",
+        "--num-gc-bins",
+        "--gc-curve-standard-deviation",
+    ]
+
+    @pytest.fixture(scope="class")
+    def case_proc_body(self):
+        import os
+        import re
+        mod_path = os.path.join(os.path.dirname(__file__), "..", "modules", "callers", "modules-gatk-gcnv.nf")
+        with open(mod_path, encoding="utf-8") as fh:
+            text = fh.read()
+        m = re.search(r"process\s+GERMLINE_CNV_CALLER_CASE\s*\{(.*?)\n\}", text, re.S)
+        assert m, "GERMLINE_CNV_CALLER_CASE process block not found"
+        return m.group(1)
+
+    def test_case_mode_omits_all_forbidden_gatk462_flags(self, case_proc_body):
+        active_lines = [ln for ln in case_proc_body.splitlines() if not ln.strip().startswith("//")]
+        active_code = "\n".join(active_lines)
+        for flag in self.FORBIDDEN_CASE_FLAGS:
+            assert flag not in active_code, (
+                f"GERMLINE_CNV_CALLER_CASE must not pass GATK 4.6.2.0 COHORT-only flag {flag}"
+            )
+
+    def test_case_mode_keeps_valid_case_sensitivity_flags(self, case_proc_body):
+        active_lines = [ln for ln in case_proc_body.splitlines() if not ln.strip().startswith("//")]
+        active_code = "\n".join(active_lines)
+        assert "--run-mode CASE" in active_code
+        assert "--cnv-coherence-length" in active_code
+        assert "--sample-psi-scale" in active_code

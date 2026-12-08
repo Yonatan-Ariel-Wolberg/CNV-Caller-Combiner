@@ -4,7 +4,7 @@
 **Evaluation Regime:** {{EVAL_REGIME}}  
 **Target Probe Design:** {{TARGET_BED}} ({{TARGET_PROBES_COUNT}} probes)  
 **Gold-Standard Benchmark:** {{TRUTHSET_NAME}} ({{TRUTHSET_VARIANTS_COUNT}} variants, {{TRUTHSET_PROBES_COUNT}} positive probes)  
-**Evaluation Engine:** Target-Aware Probe-Level Contingency Mapping ([`evaluate_caller_performance.py`](file:///home/ywolberg/CNV-Caller-Combiner/bin/evaluate_caller_performance.py))  
+**Evaluation Engine:** Target-Aware Probe-Level Contingency Mapping ([`evaluate_caller_performance.py`](../bin/evaluate_caller_performance.py))  
 **Size Stratification Architecture:** 1) Small CNVs (<10 kb), 2) Mid-Size CNVs (10–100 kb), 3) Large CNVs (>=100 kb), 4) Total CNVs (All Sizes)  
 **Generation Timestamp:** {{TIMESTAMP}}  
 
@@ -13,22 +13,22 @@
 ## Executive Analytical Validity Summary
 
 > [!IMPORTANT]
-> **Domain Partitioning Standard:** In accordance with clinical validation guidelines, performance metric evaluations against orthogonal gold-standard benchmarks (array-CGH) strictly apply to **Analytical Validity (Stages 1 through 7)**. Clinical Utility stages (Stages 8 through 10) intentionally remove common benign variants and are tracked separately via diagnostic attrition funnels. All performance metrics (Recall, Precision, Specificity, FPR, FNR, $F_2$, MCC) are reported on a unified decimal scale of 0 to 1.
+> **Domain Partitioning Standard:** In accordance with clinical validation guidelines, performance metric evaluations against orthogonal gold-standard benchmarks (array-CGH) strictly apply to **Analytical Validity (Pipeline Stages 3–8 & 12; Evaluation Checkpoints 1–7)**. Clinical Utility stages (**Pipeline Stages 13–15; Evaluation Checkpoints 8–10**) intentionally remove common benign variants and are tracked separately via diagnostic attrition funnels. All performance metrics (Recall, Precision, Specificity, FPR, FNR, $F_2$, MCC) are reported on a unified decimal scale of 0 to 1.
 
-* **Top-Performing Single Caller (Total CNV $F_2$):** **{{TOP_CALLER_NAME}}** achieved the highest raw discovery potential with total $F_2 = \mathbf{{{TOP_CALLER_F2}}}}$, Recall of **{{TOP_CALLER_SENSITIVITY}}**, Precision of **{{TOP_CALLER_PRECISION}}**, Specificity of **{{TOP_CALLER_SPECIFICITY}}**, FPR of **{{TOP_CALLER_FPR}}**, and FNR of **{{TOP_CALLER_FNR}}**.
+* **Top-Performing Single Caller (Total CNV $F_2$):** **{{TOP_CALLER_NAME}}** achieved the highest raw discovery potential with total $F_2 = \mathbf{{{TOP_CALLER_F2}}}$, Recall of **{{TOP_CALLER_SENSITIVITY}}**, Precision of **{{TOP_CALLER_PRECISION}}**, Specificity of **{{TOP_CALLER_SPECIFICITY}}**, FPR of **{{TOP_CALLER_FPR}}**, and FNR of **{{TOP_CALLER_FNR}}**.
 * **Size-Dependent Algorithmic Specialization (Scale 0 to 1):**
   * **Small CNVs (<10 kb):** Highest focal sensitivity was delivered by **{{TOP_SMALL_CALLER}}** (Recall: **{{TOP_SMALL_SENSITIVITY}}**, Precision: **{{TOP_SMALL_PRECISION}}**, $F_2$: **{{TOP_SMALL_F2}}**, FPR: **{{TOP_SMALL_FPR}}**, FNR: **{{TOP_SMALL_FNR}}**), confirming depth-ratio beta-binomial/HMM specialization on 1–3 exon events.
   * **Mid-Size CNVs (10–100 kb):** Highest intermediate resolution was delivered by **{{TOP_MID_CALLER}}** (Recall: **{{TOP_MID_SENSITIVITY}}**, Precision: **{{TOP_MID_PRECISION}}**, $F_2$: **{{TOP_MID_F2}}**, FPR: **{{TOP_MID_FPR}}**, FNR: **{{TOP_MID_FNR}}**).
   * **Large CNVs (>=100 kb):** Multigenic and chromosomal events were captured by **{{TOP_LARGE_CALLER}}** (Recall: **{{TOP_LARGE_SENSITIVITY}}**, Precision: **{{TOP_LARGE_PRECISION}}**, $F_2$: **{{TOP_LARGE_F2}}**, FPR: **{{TOP_LARGE_FPR}}**, FNR: **{{TOP_LARGE_FNR}}**).
 * **Consensus Noise Suppression:** Enforcing multi-caller concordance ($k \ge 2$) reduced single-caller technical false-positive probes from **{{STAGE_1_FP_PROBES}}** down to **{{STAGE_4_FP_PROBES}}** (a **{{CONSENSUS_FP_REDUCTION}}%** reduction in false-positive probe volume) while preserving truth recovery.
-* **In Silico Prioritization Efficiency (CatBoost, Stage 7):** CatBoost Gradient Boosted Decision Trees trained under 5-fold `GroupKFold` patient isolation reached an analytical MCC of **{{CATBOOST_MCC}}** and an $F_2$ score of **{{CATBOOST_F2}}**.
+* **In Silico Prioritization Efficiency (CatBoost, Pipeline Stage 12 / Checkpoint 7):** CatBoost Gradient Boosted Decision Trees trained under 5-fold `GroupKFold` patient isolation reached an analytical MCC of **{{CATBOOST_MCC}}** and an $F_2$ score of **{{CATBOOST_F2}}**.
 
 ---
 
-## 1. Stage 1: Raw Discovery Performance Stratified by Size
+## 1. Pipeline Stage 3 (Checkpoint 1): Raw Discovery Performance Stratified by Size
 
 > [!NOTE]
-> Stage 1 evaluates raw, unconstrained variant discovery from each caller prior to quality filtering, alongside the Illumina DRAGEN Germline Enrichment v4.4.6 un-gated baseline.
+> Pipeline Stage 3 (Evaluation Checkpoint 1) evaluates raw, unconstrained variant discovery from each caller prior to quality filtering, alongside the Illumina DRAGEN Germline Enrichment v4.4.6 un-gated baseline.
 
 ### 1.1 Small CNVs (< 10 kb, Focal Exonic Alterations)
 {{TABLE_1_1_STAGE_1_SMALL_CALLERS}}
@@ -44,10 +44,10 @@
 
 ---
 
-## 2. Stage 2: Quality Score Filtered Performance Stratified by Size
+## 2. Pipeline Stage 4 (Checkpoint 2): Quality Score Filtered Performance Stratified by Size
 
 > [!NOTE]
-> Stage 2 applies caller-native quality score thresholds (e.g., Phred-scaled score gating, Bayes Factor $>10$, log2-ratio gating) to suppress low-confidence artifacts.
+> Pipeline Stage 4 (Evaluation Checkpoint 2) applies caller-native quality score thresholds (e.g., Phred-scaled score gating, Bayes Factor $>10$, log2-ratio gating) to suppress low-confidence artifacts.
 
 ### 2.1 Small CNVs (< 10 kb, Focal Exonic Alterations)
 {{TABLE_2_1_STAGE_2_SMALL_CALLERS}}
@@ -63,10 +63,10 @@
 
 ---
 
-## 3. Stage 3: Quality Score Normalised Performance Stratified by Size
+## 3. Pipeline Stage 5 (Checkpoint 3): Quality Score Normalised Performance Stratified by Size
 
 > [!NOTE]
-> Stage 3 applies Lander-Waterman Probe-Length Harmonisation:
+> Pipeline Stage 5 (Evaluation Checkpoint 3) applies Lander-Waterman Probe-Length Harmonisation:
 > $$\Phi(N_{\text{probes}}, L) = \sqrt{N_{\text{probes}}} \cdot \text{clip}\left(\sqrt{\frac{L / N_{\text{probes}}}{L_{\text{ref}}}}, 0.5, 2.0\right)$$
 > evaluating probe-adjusted calibrated quality scores across all six callers.
 
@@ -84,7 +84,7 @@
 
 ---
 
-## 4. Analytical Progression Across Progressive Stages (Stages 1–7) Stratified by Size
+## 4. Analytical Progression Across Pipeline Stages 3–15 (Checkpoints 1–10) Stratified by Size
 
 ### 4.1 Small CNVs (< 10 kb) Progression
 {{TABLE_4_1_SMALL_STAGE_PROGRESSION}}

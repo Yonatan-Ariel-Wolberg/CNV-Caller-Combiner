@@ -5,7 +5,13 @@
 #              denet-report HTML generator) for CNV-Caller-Combiner HPC telemetry.
 # ==============================================================================
 
-FROM rust:slim AS builder
+ARG DENET_VERSION=0.11.2
+
+FROM rust:1.83.0-slim-bookworm AS builder
+
+ARG DENET_VERSION
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -15,12 +21,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN rustup target add x86_64-unknown-linux-musl \
-    && cargo install --locked --target x86_64-unknown-linux-musl denet
+    && cargo install --locked --version "${DENET_VERSION}" --target x86_64-unknown-linux-musl denet
 
-FROM python:3.12-slim AS final
+FROM python:3.12.8-slim-bookworm AS final
+
+ARG DENET_VERSION
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 LABEL org.opencontainers.image.title="cnv-caller-combiner-denet" \
       org.opencontainers.image.description="Streaming process resource telemetry (static musl Rust CLI + Python bindings + denet-report) via github.com/btraven00/denet" \
+      org.opencontainers.image.version="${DENET_VERSION}" \
       org.opencontainers.image.authors="Yonatan Wolberg" \
       org.opencontainers.image.source="https://github.com/btraven00/denet"
 
@@ -29,15 +40,27 @@ ENV LANG=C.UTF-8 \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-COPY --from=builder /usr/local/cargo/bin/denet /usr/local/bin/denet
-
+# Install pinned Python bindings & report generator FIRST so pip can never overwrite the static musl CLI
 RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir 'denet[report]' \
-    && mkdir -p /workspace && chmod 0777 /workspace
+    && pip install --no-cache-dir "denet[report]==${DENET_VERSION}" \
+    && groupadd -g 10001 appuser \
+    && useradd -u 10001 -g 10001 -m -s /bin/bash appuser \
+    && mkdir -p /workspace \
+    && chown -R 10001:10001 /workspace \
+    && chmod 0755 /workspace
+
+# Copy statically linked musl Rust CLI AFTER pip install so /usr/local/bin/denet is guaranteed static
+COPY --from=builder /usr/local/cargo/bin/denet /usr/local/bin/denet
+
+RUN chmod 0755 /usr/local/bin/denet \
+    && /usr/local/bin/denet --version \
+    && python3 -c "import denet; print('denet Python bindings verified!')"
 
 WORKDIR /workspace
-ENTRYPOINT ["denet"]
+USER 10001:10001
+
+# Use CMD (NOT ENTRYPOINT) so Nextflow Docker/Podman/Cloud executors run `/bin/bash -ue .command.run` cleanly
+CMD ["denet", "--help"]

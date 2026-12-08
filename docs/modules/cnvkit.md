@@ -1,47 +1,43 @@
 # CNVkit (Copy Number Variation Toolkit)
 
-## 1. Methodology & Algorithm
-**CNVkit** is an advanced copy-number caller designed specifically for targeted hybridization capture sequencing. Unlike callers that solely evaluate on-target captured exons, CNVkit incorporates both **on-target** and **off-target** reads:
-* **Antitarget Generation**: Constructs off-target "antitarget" bins across non-captured genomic space (typically 100 kb bins), capturing reads from non-specific binding and surrounding regions.
-* **Dual Read-Depth Accounting**: Exploits off-target coverage to establish continuous copy-number profiles across large intergenic regions, resolving broad megabase-scale CNVs and whole-chromosome aneuploidies.
-* **Bias Correction**: Simultaneously corrects for GC content, sequence repeat content, target bin size, and genomic mappability using median-polish normalization against a pooled cohort reference.
-* **Segmentation**: Applies Circular Binary Segmentation (CBS) or Hidden Markov Models to partition normalized log2 depth ratios into distinct discrete copy-number segments.
-* **Call Genotyping**: Converts segment log2 ratios to integer copy numbers (CN = 0, 1, 2, 3, 4+) based on sample purity and ploidy expectations.
+## Methodology
+**CNVkit** (Talevich et al., *PLOS Computational Biology* 2016) models both **on-target** captured exons and **off-target** intronic/intergenic ("antitarget") reads to detect CNVs across scales from single exons to whole chromosome arms:
+* **Accessible Regions & Dual Binning**: Identifies sequenceable genome regions (`access`) and partitions intervals into on-target capture bins plus ~100 kb off-target antitarget bins (`autobin`). Because antitarget bins rely on off-target reads, CNVkit receives **un-sliced** whole-exome BAMs.
+* **Pooled Reference & Bias Correction**: Builds a cohort pooled reference (`reference`) correcting for GC content, sequence edge effects, and repeat/mappability density, producing normalised $\log_2$ depth ratios (`.cnr`).
+* **Circular Binary Segmentation (CBS) & Genotyping**: Segments $\log_2$ ratios into discrete copy-number regions (`.cns`), calls integer copy numbers, and exports standardised VCF 4.2 records.
 
 ---
 
-## 2. Nextflow Implementation & Processes
-The CNVkit module is encapsulated in `modules/callers/modules-cnvkit.nf` and contains the following atomic processes:
+## Processes in this module
+Implemented in `modules/callers/modules-cnvkit.nf` (subworkflow `CNVKIT`):
 
-| Process | Container / Label | Function |
+| Process | Label | Function |
 | :--- | :--- | :--- |
-| `CNVKIT_ACCESS` | `cnvkit` | Computes accessible genomic regions from reference FASTA, excluding sequencing assembly gaps (telomeres/centromeres). |
-| `CNVKIT_TARGET_ANTITARGET` | `cnvkit` | Generates on-target and off-target antitarget interval files from target BED and accessible regions. |
-| `CNVKIT_COVERAGE` | `cnvkit` | Measures on-target (`.targetcoverage.cnn`) and off-target (`.antitargetcoverage.cnn`) read depths per sample. |
-| `CNVKIT_REFERENCE` | `cnvkit` | Builds a pooled cohort reference baseline from control samples or flat-reference baseline. |
-| `CNVKIT_FIX` | `cnvkit` | Normalizes sample coverage ratios against reference baseline, correcting for GC and mappability biases (`.cnr`). |
-| `CNVKIT_SEGMENT` | `cnvkit` | Executes Circular Binary Segmentation (CBS) across log2 ratios to determine copy-number segments (`.cns`). |
-| `CNVKIT_CALL` | `cnvkit` | Assigns absolute integer copy numbers and generates VCF formatted output (`.vcf`). |
-| `BGZIP_SORT_INDEX_VCF` | `bcftools` | Compresses, sorts, and indexes per-sample VCF files. |
+| `GENERATE_ACCESS` | `cnvkit` | Computes sequence-accessible regions from the reference FASTA (`cnvkit.py access`). |
+| `AUTOBIN` | `cnvkit` | Generates target and off-target antitarget bin BEDs (`cnvkit.py autobin`). |
+| `COVERAGE` | `cnvkit` | Quantifies on-target (`.targetcoverage.cnn`) and antitarget (`.antitargetcoverage.cnn`) depth per sample (4 CPUs matching concurrent `-p 2` workers). |
+| `CREATE_POOLED_REFERENCE` | `cnvkit` | Builds a cohort pooled reference baseline (`.cnn`) from control/reference samples (`params.reference_samples` supported). |
+| `CALL_CNV` | `cnvkit` | Runs `cnvkit.py fix`, CBS `segment`, and integer copy-number `call` per sample. |
+| `EXPORT_RESULTS` | `cnvkit` | Exports called segments to VCF format (`cnvkit.py export vcf`). |
+| `FILTER_CNVKIT_CNVS` | `bcftools` | Filters diploid/non-variant records, sorts, bgzips, and indexes per-sample CNVkit VCFs. |
 
 ---
 
-## 3. Inputs and Reference Requirements
-* **Alignments**: Coordinate-sorted, indexed BAM files (`.bam` + `.bai`).
-* **Target Intervals**: Target BED file defining captured exons.
-* **Reference Genome**: GRCh38/hg38 FASTA file and `.fai` index.
+## Required parameters
+* `workflow`: `cnvkit` (or invoked automatically within `local` / `full`)
+* `--samplesheet`: Tab-delimited cohort samplesheet (`sample_id`, `bam`, `bai`).
+* `--ref`: Reference genome FASTA and `.fai` index.
+* `--probes`: Capture target BED file.
+* `--refflat`: RefFlat gene annotation file for target gene labelling.
+* `--outdir`: Output directory.
+
+### Quality filter parameters
+* `--cnvkit_min_size`: Minimum CNV size in bp (`balanced=5000`, `high_precision=10000`, `max_sensitivity=1000`).
+* `--cnvkit_min_probes`: Minimum supporting bins/probes (`balanced=3`, `high_precision=5`, `max_sensitivity=2`).
+* `--cnvkit_gq_threshold`: Genotype quality threshold (default: `1`).
 
 ---
 
-## 4. Key Parameters & Quality Thresholds
-* `params.cnvkit_method`: Segmentation method (default: `'cbs'`, option: `'hmm'`).
-* `params.filter_cnvkit_qscore`: Quality score threshold (default: `>= 30`).
-* `params.filter_cnvkit_probes`: Minimum number of supporting intervals (default: `>= 3`).
-* `params.filter_cnvkit_min_size`: Minimum length in base pairs (default: `1000 bp`).
-
----
-
-## 5. Output Files
-* `out_CNVKIT/raw/<SAMPLE_ID>.cnvkit.raw.vcf.gz`: Unfiltered VCF containing all candidate segments.
-* `out_CNVKIT/filtered/<SAMPLE_ID>.cnvkit.filtered.vcf.gz`: Quality-filtered and normalized callset.
-* `out_CNVKIT/segments/<SAMPLE_ID>.cns`: Detailed segment log2 ratios and integer copy numbers.
+## Output Files
+* `out_CNVKIT/<SAMPLE_ID>.cnvkit.vcf.gz` (+ `.tbi`): Filtered, sorted, indexed CNVkit VCFs.
+* `out_CNVKIT/*.cnr` / `*.cns`: Per-sample $\log_2$ ratio and segmented copy-number tables.

@@ -6,7 +6,7 @@
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
 #SBATCH --time=48:00:00
-#SBATCH --exclude=n05,n06,n18,n26,n28,n31
+#SBATCH --exclude=n05,n06,n11,n18,n26,n28,n31,n43
 #SBATCH --output=/spaces/ywolberg/1kgp_transferability_%j.out
 #SBATCH --error=/spaces/ywolberg/1kgp_transferability_%j.err
 
@@ -41,21 +41,24 @@ echo "Output Directory: ${OUTPUT_DIR}"
 echo "========================================================================"
 
 mkdir -p "${OUTPUT_DIR}" "${OUTPUT_DIR}/aligned_bams" "${OUTPUT_DIR}/cnv_calling" "${WORKDIR}"
-cd "${WORKSPACE_DIR}"
+cd "${OUTPUT_DIR}"
 
 # 1. HPC Environment Modules & Virtual Environment
+if [ -f /etc/profile.d/modules.sh ]; then
+    source /etc/profile.d/modules.sh
+fi
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
+export PATH="/opt/exp_soft/bioinf/nextflow/25.10:${PATH}"
 if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
     source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
 fi
 
-export NXF_OPTS="-Xms4g -Xmx16g"
+export NXF_OPTS="-Xms4g -Xmx16g -Djdk.lang.Process.launchMechanism=VFORK"
 export NXF_APPTAINER_CACHEDIR="/spaces/ywolberg/nxf_cache"
 export NXF_SINGULARITY_CACHEDIR="/spaces/ywolberg/nxf_cache"
 export NXF_ANSI_LOG=false
 
-# Clean any stale locks
-python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --force || true
+# Isolated launch directory (${OUTPUT_DIR}) prevents .nextflow/cache lock collisions with concurrent jobs in ${WORKSPACE_DIR}
 
 # 2. Check and synchronize FASTQ files
 TOTAL_SAMPLES=$(tail -n +2 "${MANIFEST}" | wc -l)
@@ -72,17 +75,24 @@ fi
 DOWNLOADED_FASTQS=$(ls -1 "${DATA_DIR}"/*_1.fastq.gz 2>/dev/null | wc -l || echo 0)
 echo "Verified downloaded FASTQ pairs: ${DOWNLOADED_FASTQS}/${TOTAL_SAMPLES}"
 
-# Synchronize clean FASTQs from AWS S3 mirror for any unaligned/corrupted samples
-echo "Running AWS S3 high-speed sync for missing/corrupted alignment targets..."
-bash "${WORKSPACE_DIR}/bin/sync_missing_1kgp_fastqs_s3.sh"
+# Synchronize ALL multi-run FASTQs per sample from AWS S3 mirror (upgrades partial single-run exomes
+# and quarantines stale partial BAMs outside aligned_bams/ while preserving already-complete BAMs)
+echo "Running AWS S3 multi-run high-speed sync for all 100 African 1KGP exomes..."
+python3 "${WORKSPACE_DIR}/bin/sync_1kgp_multirun_fastqs_s3.py" \
+    --sample-manifest "${MANIFEST}" \
+    --sequence-index "${DATA_DIR}/20130502.phase3.sequence.index" \
+    --write-runs-manifest "${DATA_DIR}/sample_fastq_runs.tsv" \
+    --dest-dir "${DATA_DIR}" \
+    --invalidate-bams-dir "${OUTPUT_DIR}/aligned_bams" \
+    --workers 8
 
 # 3. Align FASTQs to GRCh38 BAMs if needed
 BAM_SAMPLESHEET="${OUTPUT_DIR}/samplesheet_bams.tsv"
-EXISTING_BAMS=$(find "${OUTPUT_DIR}/aligned_bams" -name "*.bam" 2>/dev/null | wc -l || echo 0)
+EXISTING_BAMS=$(find "${OUTPUT_DIR}/aligned_bams" -maxdepth 1 -name "*.bam" 2>/dev/null | wc -l || echo 0)
 
 if [ "${EXISTING_BAMS}" -lt "${DOWNLOADED_FASTQS}" ]; then
-    echo "Aligning FASTQs to GRCh38 BAMs via Nextflow fastq_to_bam..."
-    nextflow run main.nf \
+    echo "Aligning FASTQs to GRCh38 BAMs via Nextflow fastq_to_bam (${EXISTING_BAMS}/${DOWNLOADED_FASTQS} currently present)..."
+    nextflow run "${WORKSPACE_DIR}/main.nf" \
         -profile "wits,medium" \
         --workflow fastq_to_bam \
         --input_dir "${DATA_DIR}" \
@@ -95,7 +105,7 @@ fi
 
 # Compile BAM Samplesheet
 echo -e "SampleID\tBAM\tBAI" > "${BAM_SAMPLESHEET}"
-find "${OUTPUT_DIR}/aligned_bams" -name "*.bam" | sort | while read -r bam; do
+find "${OUTPUT_DIR}/aligned_bams" -maxdepth 1 -name "*.bam" | sort | while read -r bam; do
     sname=$(basename "${bam}" .bam)
     bai="${bam}.bai"
     [ ! -f "${bai}" ] && bai="${bam%.bam}.bai"
@@ -109,8 +119,9 @@ echo "Compiled BAM samplesheet with ${BAM_COUNT} certified alignments: ${BAM_SAM
 echo "Launching Nextflow CNV-Caller-Combiner for 1KGP transferability..."
 echo "Executing: Optimal Consensus Quadrumvirate (k >= 2) + 6-Caller Union + CatBoost Classifier"
 
-nextflow run main.nf \
+nextflow run "${WORKSPACE_DIR}/main.nf" \
     -profile "wits,medium,balanced" \
+    -c "/spaces/ywolberg/1kgp_work/1kgp_exclude.config" \
     -params-file "${PARAMS_FILE}" \
     --workflow local \
     --merger_mode truvari \

@@ -10,7 +10,16 @@
 #   4. Emits a pre-configured reference_paths.json
 # ==============================================================================
 
-set -euo pipefail
+# --- Shared CNV-Caller-Combiner Bash error trap & CNV_DEBUG=1 trace ---
+_CNV_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${_CNV_BIN_DIR}/lib/common_debug.sh" ]]; then
+    # shellcheck source=lib/common_debug.sh
+    source "${_CNV_BIN_DIR}/lib/common_debug.sh"
+    cnv_strict_mode
+else
+    set -Eeuo pipefail
+fi
+# ----------------------------------------------------------------------
 
 DEST_DIR="./references"
 BUILD="GRCh38"
@@ -64,44 +73,48 @@ if [ ! -s "${CLAMMS_DIR}/clamms_special_regions.bed" ]; then
     }
 fi
 
-# 2. Setup XHMM parameters
+# 2. Setup XHMM parameters (official 1x9 tab-separated row expected by XHMM HMM)
 echo "==> [2/3] Setting up XHMM parameters..."
 XHMM_DIR="${DEST_DIR}/xhmm"
 mkdir -p "${XHMM_DIR}"
 if [ ! -s "${XHMM_DIR}/params.txt" ]; then
-    echo "  Configuring standard XHMM parameter matrix..."
-    cat << 'PARAM_EOF' > "${XHMM_DIR}/params.txt"
-1e-8    6    1e-8
-1e-8    6    1e-8
-100000  0.1  0.1
-100000  0.1  0.1
-PARAM_EOF
+    echo "  Configuring standard XHMM 1x9 parameter vector..."
+    printf '1e-08\t6\t70\t-3\t1.00\t0\t1.00\t3\t1.00\n' > "${XHMM_DIR}/params.txt"
 fi
 
-# 3. Setup Reference Genome FASTA & Indices
-echo "==> [3/3] Setting up Reference Genome..."
+# 3. Setup Reference Genome FASTA & Indices (build-aware GRCh38 vs GRCh37)
+echo "==> [3/3] Setting up Reference Genome (${BUILD})..."
 FASTA_DIR="${DEST_DIR}/fasta"
 mkdir -p "${FASTA_DIR}"
 
-REF_FASTA="${FASTA_DIR}/Homo_sapiens_assembly38.fasta"
-REF_FAI="${REF_FASTA}.fai"
-REF_DICT="${FASTA_DIR}/Homo_sapiens_assembly38.dict"
+if [ "${BUILD}" = "GRCh37" ] || [ "${BUILD}" = "hg19" ] || [ "${BUILD}" = "b37" ]; then
+    REF_FASTA="${FASTA_DIR}/human_g1k_v37.fasta"
+    REF_FAI="${REF_FASTA}.fai"
+    REF_DICT="${FASTA_DIR}/human_g1k_v37.dict"
+    FASTA_URL="https://storage.googleapis.com/genomics-public-data/resources/broad/hg19/v0/Homo_sapiens_assembly19.fasta"
+    FAI_URL="https://storage.googleapis.com/genomics-public-data/resources/broad/hg19/v0/Homo_sapiens_assembly19.fasta.fai"
+    DICT_URL="https://storage.googleapis.com/genomics-public-data/resources/broad/hg19/v0/Homo_sapiens_assembly19.dict"
+else
+    REF_FASTA="${FASTA_DIR}/Homo_sapiens_assembly38.fasta"
+    REF_FAI="${REF_FASTA}.fai"
+    REF_DICT="${FASTA_DIR}/Homo_sapiens_assembly38.dict"
+    FASTA_URL="https://storage.googleapis.com/genomics-public-data/resources/broad/hg38/v0/Homo_sapiens_assembly38.fasta"
+    FAI_URL="https://storage.googleapis.com/genomics-public-data/resources/broad/hg38/v0/Homo_sapiens_assembly38.fasta.fai"
+    DICT_URL="https://storage.googleapis.com/genomics-public-data/resources/broad/hg38/v0/Homo_sapiens_assembly38.dict"
+fi
 
 if [ "${DOWNLOAD_FASTA}" = true ]; then
     if [ ! -s "${REF_FASTA}" ]; then
-        echo "  Downloading Broad GATK GRCh38 FASTA (~3.1 GB)..."
-        curl -fSL "https://storage.googleapis.com/genomics-public-data/resources/broad/hg38/v0/Homo_sapiens_assembly38.fasta" \
-            -o "${REF_FASTA}"
+        echo "  Downloading Broad GATK ${BUILD} FASTA (~3.1 GB)..."
+        curl -fSL "${FASTA_URL}" -o "${REF_FASTA}"
     fi
     if [ ! -s "${REF_FAI}" ]; then
         echo "  Downloading FASTA index (.fai)..."
-        curl -fSL "https://storage.googleapis.com/genomics-public-data/resources/broad/hg38/v0/Homo_sapiens_assembly38.fasta.fai" \
-            -o "${REF_FAI}"
+        curl -fSL "${FAI_URL}" -o "${REF_FAI}"
     fi
     if [ ! -s "${REF_DICT}" ]; then
         echo "  Downloading sequence dictionary (.dict)..."
-        curl -fSL "https://storage.googleapis.com/genomics-public-data/resources/broad/hg38/v0/Homo_sapiens_assembly38.dict" \
-            -o "${REF_DICT}"
+        curl -fSL "${DICT_URL}" -o "${REF_DICT}"
     fi
 else
     echo "  Skipping FASTA download (--skip-fasta specified)."

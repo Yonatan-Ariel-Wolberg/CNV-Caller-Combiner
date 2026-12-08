@@ -154,9 +154,8 @@ class TestQualNormSourcing:
     separate normalize_q recomputation inside feature_extraction.py."""
 
     def test_reads_orig_qual(self, script_text):
-        assert 'orig.qual' in script_text, (
-            "feature_extraction must read QUAL_norm from orig.qual "
-            "(the QUAL field of the normalised per-caller VCF)"
+        assert 'orig.qual' in script_text or "'qual': float(rec.qual)" in script_text, (
+            "feature_extraction must read QUAL_norm from normalised per-caller VCF QUAL field"
         )
 
     def test_no_standalone_normalize_q_function(self, script_text):
@@ -795,13 +794,8 @@ class TestCallerOrderFromSurvivorHeader:
             )
 
     def test_dragen_pattern_matches_cnv_vcf_gz(self, fe):
-        """DRAGEN caller pattern must match ${sample_id}.cnv.vcf.gz filenames.
-
-        DRAGEN Germline Enrichment names its CNV VCF outputs as
-        ${sample_id}.cnv.vcf.gz.  The pattern for 'dragen' in
-        _CALLER_FILENAME_PATTERNS must recognise this naming convention.
-        """
-        import re as _re
+        """DRAGEN caller pattern must match explicit DRAGEN filenames without
+        false-positively hijacking other callers' *.cnv.vcf.gz provenance filenames."""
         dragen_pattern = None
         for name, pat in fe._CALLER_FILENAME_PATTERNS:
             if name == 'dragen':
@@ -809,16 +803,14 @@ class TestCallerOrderFromSurvivorHeader:
                 break
         assert dragen_pattern is not None, \
             "'dragen' entry not found in _CALLER_FILENAME_PATTERNS"
-        assert dragen_pattern.search('NA12878.cnv.vcf.gz'), (
-            "DRAGEN pattern must match 'NA12878.cnv.vcf.gz' "
-            "(DRAGEN Germline Enrichment output naming)"
-        )
-        assert dragen_pattern.search('SAMPLE.cnv.vcf'), (
-            "DRAGEN pattern must match 'SAMPLE.cnv.vcf'"
-        )
-        # Must still match the existing DRAGEN keyword in filenames
         assert dragen_pattern.search('PT01_DRAGEN_output.vcf.gz'), (
-            "DRAGEN pattern must still match filenames containing 'DRAGEN'"
+            "DRAGEN pattern must match filenames containing 'DRAGEN'"
+        )
+        assert dragen_pattern.search('NA12878.raw.dragen.cnv.vcf.gz'), (
+            "DRAGEN pattern must match provenance-named DRAGEN CNV VCFs"
+        )
+        assert not dragen_pattern.search('NA12878.raw.canoes.cnv.vcf.gz'), (
+            "DRAGEN pattern must NOT misclassify CANOES .cnv.vcf.gz files as DRAGEN"
         )
 
     def test_parses_sample_id_and_file(self, script_text):
@@ -1100,7 +1092,7 @@ class TestBuildMatchIdCallerMap:
             mock_pysam.VariantFile.return_value = mock_vcf
             result = fe._build_matchid_caller_map('/fake/collapsed.vcf')
 
-        assert result == {1: {'canoes'}}
+        assert result == {'1': {'canoes'}}
 
     def test_multiple_callers_same_matchid(self, fe):
         """Two records sharing the same MatchId are merged into one set."""
@@ -1127,7 +1119,7 @@ class TestBuildMatchIdCallerMap:
             mock_pysam.VariantFile.return_value = mock_vcf
             result = fe._build_matchid_caller_map('/fake/collapsed.vcf')
 
-        assert result == {5: {'canoes', 'dragen'}}
+        assert result == {'5': {'canoes', 'dragen'}}
 
     def test_different_matchids_stay_separate(self, fe):
         """Records with distinct MatchIds produce independent set entries."""
@@ -1158,15 +1150,15 @@ class TestBuildMatchIdCallerMap:
             mock_pysam.VariantFile.return_value = mock_vcf
             result = fe._build_matchid_caller_map('/fake/collapsed.vcf')
 
-        assert result == {1: {'canoes'}, 2: {'xhmm'}, 3: {'dragen'}}
+        assert result == {'1': {'canoes'}, '2': {'xhmm'}, '3': {'dragen'}}
 
     def test_matchid_cast_to_int(self, fe):
-        """MatchId values are cast to int before being used as dict keys."""
+        """MatchId values are normalized to canonical string keys (supporting Truvari v5 'chunk.idx')."""
         from unittest import mock
 
         def _info_get(field, default=None):
             if field == 'MatchId':
-                return '7'  # string value, must be cast to int
+                return '7'
             if field == 'TOOL':
                 return 'CNVKIT'
             return None
@@ -1182,8 +1174,8 @@ class TestBuildMatchIdCallerMap:
             mock_pysam.VariantFile.return_value = mock_vcf
             result = fe._build_matchid_caller_map('/fake/collapsed.vcf')
 
-        assert 7 in result
-        assert result[7] == {'cnvkit'}
+        assert '7' in result
+        assert result['7'] == {'cnvkit'}
 
     def test_all_supported_callers_recognised(self, fe):
         """Every caller in SUPPORTED_CALLERS must be matchable via a TOOL value."""
@@ -1221,11 +1213,12 @@ class TestBuildMatchIdCallerMap:
                 mock_pysam.VariantFile.return_value = mock_vcf
                 result = fe._build_matchid_caller_map('/fake/collapsed.vcf')
 
-            assert idx + 1 in result, (
-                f"MatchId {idx + 1} missing; TOOL='{tool_str}' not recognised as '{caller_name}'"
+            key = str(idx + 1)
+            assert key in result, (
+                f"MatchId {key} missing; TOOL='{tool_str}' not recognised as '{caller_name}'"
             )
-            assert caller_name in result[idx + 1], (
-                f"Expected '{caller_name}' for TOOL='{tool_str}', got {result[idx + 1]}"
+            assert caller_name in result[key], (
+                f"Expected '{caller_name}' for TOOL='{tool_str}', got {result[key]}"
             )
 
 
@@ -1288,17 +1281,18 @@ class TestCallerIndependentMetricsAndCoverage:
     and unification of log2_ratio, depth_ratio, and bin_weight columns."""
 
     def test_load_and_query_coverage_cnn(self, fe, tmp_path):
-        cnn_path = str(tmp_path / "sample.targetcoverage.cnn")
-        with open(cnn_path, "w") as f:
+        # Reference-normalized .cnr with 4 flanking probes inside harmonized +/- 0.5*len window [500, 2500)
+        cnr_path = str(tmp_path / "sample.cnr")
+        with open(cnr_path, "w") as f:
             f.write("chromosome\tstart\tend\tgene\tdepth\tlog2\n")
-            f.write("chr1\t100\t200\tG1\t50.0\t0.0\n")
-            f.write("chr1\t300\t400\tG2\t50.0\t0.0\n")
+            f.write("chr1\t600\t700\tG1\t50.0\t0.0\n")
+            f.write("chr1\t800\t900\tG2\t50.0\t0.0\n")
             f.write("chr1\t1000\t1500\tG3\t10.0\t-1.32\n")
             f.write("chr1\t1600\t2000\tG4\t12.0\t-1.06\n")
-            f.write("chr1\t2500\t2600\tG5\t50.0\t0.0\n")
-            f.write("chr1\t2800\t2900\tG6\t50.0\t0.0\n")
+            f.write("chr1\t2100\t2200\tG5\t50.0\t0.0\n")
+            f.write("chr1\t2300\t2400\tG6\t50.0\t0.0\n")
 
-        cov_data = fe._load_coverage_data(cnn_path)
+        cov_data = fe._load_coverage_data(cnr_path)
         assert "1" in cov_data or "chr1" in cov_data
 
         # Query CNV region [1000, 2000)
@@ -1311,13 +1305,13 @@ class TestCallerIndependentMetricsAndCoverage:
         assert rd_rat < 0.3  # CNV depth ~11, flank depth 50 -> rd_ratio ~ 0.22
 
     def test_feature_extraction_with_coverage_file_unified_columns(self, fe, tmp_path):
-        """Verify unified columns (log2_ratio, depth_ratio, bin_weight) and aliases."""
-        cnn_path = str(tmp_path / "sample.targetcoverage.cnn")
-        with open(cnn_path, "w") as f:
+        """Verify unified columns (log2_ratio, depth_ratio, bin_weight) and aliases on reference-normalized .cnr."""
+        cnr_path = str(tmp_path / "sample.cnr")
+        with open(cnr_path, "w") as f:
             f.write("chromosome\tstart\tend\tgene\tdepth\tlog2\tweight\n")
-            f.write("chr1\t100\t200\tG1\t100.0\t0.0\t1.0\n")
+            f.write("chr1\t600\t700\tG1\t100.0\t0.0\t1.0\n")
             f.write("chr1\t1000\t2000\tG2\t20.0\t-1.32\t0.85\n")
-            f.write("chr1\t3000\t3100\tG3\t100.0\t0.0\t1.0\n")
+            f.write("chr1\t2200\t2300\tG3\t100.0\t0.0\t1.0\n")
 
         import pysam
 
@@ -1342,7 +1336,7 @@ class TestCallerIndependentMetricsAndCoverage:
             vcf_path,
             merger_mode="survivor",
             tool_vcfs={},
-            coverage_file=cnn_path,
+            coverage_file=cnr_path,
         )
 
         assert len(df) == 1

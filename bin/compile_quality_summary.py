@@ -9,7 +9,19 @@ into unified Markdown and TSV comparison tables.
 import argparse
 import glob
 import os
+import re
 import sys
+
+
+def natural_stage_sort_key(filepath):
+    """Sort summary files naturally by numeric stage prefix (e.g. 1_, 2_, ..., 9_, 10_)."""
+    stage = os.path.basename(filepath).replace('_quality_summary.txt', '')
+    m = re.match(r'^(\d+)_(.*)$', stage)
+    if m:
+        stage_num = int(m.group(1))
+        rest = [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', m.group(2))]
+        return (0, stage_num, rest)
+    return (1, 0, [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', stage)])
 
 def parse_summary_file(filepath):
     stage = os.path.basename(filepath).replace('_quality_summary.txt', '')
@@ -67,7 +79,7 @@ def main():
     parser.add_argument("--output-tsv", default="all_stages_quality_metrics_summary.tsv", help="Output TSV table path.")
     args = parser.parse_args()
 
-    reports = sorted(glob.glob(args.pattern))
+    reports = sorted(glob.glob(args.pattern), key=natural_stage_sort_key)
     rows = [parse_summary_file(r) for r in reports]
 
     with open(args.output_md, 'w', encoding='utf-8') as f:
@@ -89,10 +101,23 @@ def main():
         for r in rows:
             f.write(f"| **{r['Stage']}** | {r['Median_Probes']} | {r['Median_Probes_DEL']} | {r['Median_Probes_DUP']} | {r['Mean_Calls_Sample']} | {r['Mean_Calls_DEL_Sample']} | {r['Mean_Calls_DUP_Sample']} |\n")
 
+    def _clean_tsv(val):
+        s = str(val).strip()
+        if re.fullmatch(r'-?\d{1,3}(,\d{3})+(\.\d+)?', s):
+            return s.replace(',', '')
+        return s
+
     with open(args.output_tsv, 'w', encoding='utf-8') as f:
         f.write('Stage\tTotal_Calls\tDEL\tDUP\tDEL_DUP_Ratio\tMedian_Size_bp\tMedian_Size_DEL_bp\tMedian_Size_DUP_bp\tTotal_Mb\tDEL_Mb\tDUP_Mb\tMedian_Probes\tMedian_Probes_DEL\tMedian_Probes_DUP\tMean_Calls_Per_Sample\tMean_Calls_DEL_Per_Sample\tMean_Calls_DUP_Per_Sample\n')
         for r in rows:
-            f.write(f"{r['Stage']}\t{r['Calls']}\t{r['DEL']}\t{r['DUP']}\t{r['DEL/DUP']}\t{r['Median_Size_bp']}\t{r['Median_Size_DEL_bp']}\t{r['Median_Size_DUP_bp']}\t{r['Total_Mb']}\t{r['DEL_Mb']}\t{r['DUP_Mb']}\t{r['Median_Probes']}\t{r['Median_Probes_DEL']}\t{r['Median_Probes_DUP']}\t{r['Mean_Calls_Sample']}\t{r['Mean_Calls_DEL_Sample']}\t{r['Mean_Calls_DUP_Sample']}\n")
+            vals = [
+                r['Stage'], r['Calls'], r['DEL'], r['DUP'], r['DEL/DUP'],
+                r['Median_Size_bp'], r['Median_Size_DEL_bp'], r['Median_Size_DUP_bp'],
+                r['Total_Mb'], r['DEL_Mb'], r['DUP_Mb'],
+                r['Median_Probes'], r['Median_Probes_DEL'], r['Median_Probes_DUP'],
+                r['Mean_Calls_Sample'], r['Mean_Calls_DEL_Sample'], r['Mean_Calls_DUP_Sample'],
+            ]
+            f.write("\t".join(_clean_tsv(v) for v in vals) + "\n")
 
 if __name__ == '__main__':
     main()

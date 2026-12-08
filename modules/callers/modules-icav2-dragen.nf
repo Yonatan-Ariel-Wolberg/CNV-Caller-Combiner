@@ -17,25 +17,23 @@ nextflow.enable.dsl=2
  *      - Implements tangent space projection against a Panel of Normals (PoN) or dynamically creates an
  *        in-run PoN (--cnv-enable-in-run-pon true), excluding extreme coverage outliers (.cnv.excluded_samples.txt.gz).
  *      - Models log2 coverage ratios across target bins using Heteroscedastic Segment Level Modeling (HSLM).
- *      - Emits post-normalization noise metrics: PMAD (Post-Normalisation Median Absolute Deviation) and
- *        Bin Count Sigma to assess residual coverage dispersion.
  *   2. DRAGEN SV Caller (Manta-derived):
  *      - Performs graph-based local de novo assembly of soft-clipped and split reads, discovering
  *        nucleotide-resolved breakends (BND), large deletions, insertions, tandem duplications, and inversions.
  *
  * PIPELINE WORKFLOW & ICAv2 CLOUD LIFECYCLE:
  * -------------------------------------------------------------------------------------------------
- * 1. Cloud Alignment Staging (UPLOAD_CRAM_FILES):
- *    Uploads local BAM/CRAM and index files to project data folders on ICAv2 with automated MD5 verification
- *    and deduplication (skipping previously uploaded files).
- * 2. Asynchronous Pipeline Launch (LAUNCH_ANALYSIS):
- *    Constructs analysis input JSON templates dynamically, binding cloud dataset IDs to the DRAGEN
- *    Germline Enrichment v4.4.6 pipeline definition, and initiates cloud execution.
- * 3. Telemetry Polling (MONITOR_ANALYSIS):
- *    Polls analysis status asynchronously (every 60s) until completion (SUCCEEDED, FAILED, ABORTED).
- * 4. Results Retrieval & Splitting (DOWNLOAD_ANALYSIS_OUTPUTS):
- *    Downloads callsets, QC logs, and metrics. Decouples output VCFs into separate DRAGEN_CNV and DRAGEN_SV
- *    channels to feed directly into the multi-caller consensus clustering engine.
+ * 1. Synchronous Cohort Size Gate (>= 5 samples required for in-run PoN before any cloud upload).
+ * 2. Cloud Alignment Staging (UPLOAD_CRAM_FILES):
+ *    Uploads local BAM/CRAM and index files to ICAv2 with strict status (.details.status // .status),
+ *    upload exit-code verification, and ^fil\.[a-zA-Z0-9]+$ ID validation.
+ * 3. Availability Verification (CHECK_FILE_STATUS):
+ *    Uses --max-items 0 and clean_json to verify every uploaded CRAM/CRAI ID is AVAILABLE.
+ * 4. Asynchronous Pipeline Launch & Telemetry Polling (START_ANALYSIS_BATCH, CHECK_ANALYSIS_STATUS):
+ *    Polls with transient API error resilience and exits non-zero on FAILED/ABORTED/TIMEOUT.
+ * 5. Run-Scoped Results Retrieval & Standardization (DOWNLOAD_ANALYSIS_OUTPUT -> BGZIP_SORT_INDEX_*):
+ *    Stages *.cnv.vcf.gz and *.sv.vcf.gz directly through Nextflow output channels into centralized
+ *    BGZIP_SORT_INDEX_VCF and BGZIP_SORT_INDEX_SV_VCF standardization (no redundant double-annotation).
  * =================================================================================================
  */
 
@@ -71,14 +69,13 @@ process UPLOAD_CRAM_FILES {
     def uploadPath = params.icaUploadPath
     def cramCode = params.cramAnalysisDataCode
     def craiCode = params.cramIndexAnalysisDataCode
-    // Support both CRAM/CRAI and BAM/BAI pairs; pair[0] is the primary file, pair[1] the index
     def (cram_file, crai_file) = cramPair
     """
     #!/bin/bash
     set -euo pipefail
 
     sleep \$((RANDOM % 15))
-    touch data_upload.txt
+    : > data_upload.txt
 
     clean_json() { sed -n '/^{/,\$p'; }
 
@@ -88,37 +85,54 @@ process UPLOAD_CRAM_FILES {
         local pid=\$3
         local fname=\$(basename "\$fpath")
 
-        local list_raw=\$(icav2 projectdata list --project-id "\$pid" --parent-folder "\$folder" --file-name "\$fname" --match-mode EXACT -o json 2>/dev/null || true)
-        local existing_id=\$(echo "\$list_raw" | clean_json | jq -r --arg n "\$fname" '.items[]? | select(.name == \$n) | .id' | head -n 1 || true)
-        local existing_status=\$(echo "\$list_raw" | clean_json | jq -r --arg n "\$fname" '.items[]? | select(.name == \$n) | .status' | head -n 1 || true)
+        local list_raw=\$(icav2 projectdata list --project-id "\$pid" --parent-folder "\$folder" --file-name "\$fname" --match-mode EXACT -o json 2>&1 || true)
+        local existing_id=\$(echo "\$list_raw" | clean_json | jq -r --arg n "\$fname" '.items[]? | select((.details.name // .name) == \$n) | .id // empty' 2>/dev/null | head -n 1 | tr -d '\\r[:space:]' || true)
+        local existing_status=\$(echo "\$list_raw" | clean_json | jq -r --arg n "\$fname" '.items[]? | select((.details.name // .name) == \$n) | (.details.status // .status // empty)' 2>/dev/null | head -n 1 | tr -d '\\r[:space:]' || true)
 
-        if [ -n "\$existing_id" ] && [ "\$existing_id" != "null" ]; then
-            if [ "\$existing_status" == "PARTIAL" ]; then
+        if [[ "\$existing_id" =~ ^fil\\.[a-zA-Z0-9]+\$ ]]; then
+            if [ "\$existing_status" = "PARTIAL" ] || [ "\$existing_status" = "DELETED" ]; then
+                echo "[DRAGEN UPLOAD] Removing incomplete/deleted existing object \$existing_id (status=\$existing_status) for \$fname" >&2
                 icav2 projectdata delete "\$existing_id" --project-id "\$pid" >/dev/null 2>&1 || true
             else
-                local chk=\$(icav2 projectdata get "\$existing_id" --project-id "\$pid" -o json 2>/dev/null || true)
-                if ! echo "\$chk" | grep -qE "NotFound|not found|404"; then
-                    echo "\$existing_id" | tr -d '[:space:]'
+                local chk_raw=\$(icav2 projectdata get "\$existing_id" --project-id "\$pid" -o json 2>&1 || true)
+                local chk_id=\$(echo "\$chk_raw" | clean_json | jq -r '.id // empty' 2>/dev/null | tr -d '\\r[:space:]' || true)
+                local chk_status=\$(echo "\$chk_raw" | clean_json | jq -r '(.details.status // .status // empty)' 2>/dev/null | tr -d '\\r[:space:]' || true)
+                if [ "\$chk_id" = "\$existing_id" ] && [ "\$chk_status" != "PARTIAL" ] && [ "\$chk_status" != "DELETED" ]; then
+                    echo "\$existing_id"
                     return 0
                 fi
             fi
         fi
 
         local real_fpath=\$(realpath "\$fpath")
-        local upload_raw=\$(timeout 3600 icav2 projectdata upload "\$real_fpath" "\$folder" --project-id "\$pid" -o json 2>&1 || true)
-
-        local new_id=\$(echo "\$upload_raw" | clean_json | jq -r '.id // empty' 2>/dev/null || true)
-        if [ -z "\$new_id" ] || [ "\$new_id" == "null" ]; then
-            new_id=\$(echo "\$upload_raw" | grep -o 'fil.[a-zA-Z0-9]*' | head -1 || true)
+        local rc=0
+        local upload_raw
+        upload_raw=\$(timeout 3600 icav2 projectdata upload "\$real_fpath" "\$folder" --project-id "\$pid" -o json 2>&1) || rc=\$?
+        if [ "\$rc" -ne 0 ]; then
+            echo "[DRAGEN UPLOAD ERROR] icav2 upload failed (rc=\$rc) for \$fname: \$upload_raw" >&2
+            return 1
         fi
 
-        echo "\$new_id" | tr -d '[:space:]'
+        local new_id=\$(echo "\$upload_raw" | clean_json | jq -r '.id // empty' 2>/dev/null | tr -d '\\r[:space:]' || true)
+        if [ -z "\$new_id" ] || [ "\$new_id" = "null" ]; then
+            new_id=\$(echo "\$upload_raw" | grep -oE 'fil\\.[a-zA-Z0-9]+' | head -n 1 | tr -d '\\r[:space:]' || true)
+        fi
+
+        if [[ ! "\$new_id" =~ ^fil\\.[a-zA-Z0-9]+\$ ]]; then
+            echo "[DRAGEN UPLOAD ERROR] Failed to parse valid ICAv2 file ID ('\$new_id') for \$fname. Raw output: \$upload_raw" >&2
+            return 1
+        fi
+
+        echo "\$new_id"
     }
 
     CRAM_ID=\$(get_or_upload_file "${cram_file}" "${uploadPath}" "${projectId}")
     CRAI_ID=\$(get_or_upload_file "${crai_file}" "${uploadPath}" "${projectId}")
 
-    if [ -z "\$CRAM_ID" ] || [ -z "\$CRAI_ID" ]; then exit 1; fi
+    if [[ ! "\$CRAM_ID" =~ ^fil\\.[a-zA-Z0-9]+\$ ]] || [[ ! "\$CRAI_ID" =~ ^fil\\.[a-zA-Z0-9]+\$ ]]; then
+        echo "[DRAGEN UPLOAD ERROR] Invalid CRAM_ID='\$CRAM_ID' or CRAI_ID='\$CRAI_ID' for sample ${sampleId}" >&2
+        exit 1
+    fi
 
     echo "sampleId:${sampleId}" >> data_upload.txt
     echo "${cramCode}:\$CRAM_ID" >> data_upload.txt
@@ -147,6 +161,7 @@ process GET_STATIC_FILES {
     def cramRefId = params.cramReferenceFileId
     """
     #!/bin/bash
+    set -euo pipefail
     cat ${dataFile} > data_static.txt
     echo "${refCode}:${refId}" >> data_static.txt
     echo "${bedCode}:${bedId}" >> data_static.txt
@@ -171,35 +186,63 @@ process CHECK_FILE_STATUS {
     def uploadPath = params.icaUploadPath
     def interval = params.fileStatusCheckInterval
     def limit = params.fileStatusCheckLimit
+    def cramCode = params.cramAnalysisDataCode
+    def craiCode = params.cramIndexAnalysisDataCode
     """
     #!/bin/bash
     set -euo pipefail
     cat ${dataFile} > data_checked.txt
 
+    clean_json() { sed -n '/^{/,\$p'; }
+
+    # Build authoritative list of all uploaded CRAM/CRAI file IDs from dataFile
+    grep -E "^(${cramCode}|${craiCode}):" "${dataFile}" \\
+        | cut -f2- -d: | tr -d '\\r[:space:]' | awk 'NF' | LC_ALL=C sort -u > expected_ids.txt
+    expected_count=\$(wc -l < expected_ids.txt)
+    if [ "\$expected_count" -eq 0 ]; then
+        echo "[DRAGEN ERROR] No uploaded CRAM/CRAI file IDs found in ${dataFile}." >&2
+        exit 1
+    fi
+
     check_count=0
     while true; do
         ((check_count+=1))
-        echo "Attempt \${check_count}/${limit}..."
+        echo "Attempt \${check_count}/${limit} (verifying \${expected_count} uploaded files)..."
 
-        # Simplified Check: Ask ICA to list ANY files in the folder that are NOT 'AVAILABLE'
-        # This uses 1 API call per loop instead of N, completely preventing rate limits.
-        not_ready=\$(icav2 projectdata list --project-id "${projectId}" --parent-folder "${uploadPath}" -o json 2>/dev/null | jq -r '.items[]? | select((.details.status // .status) != "AVAILABLE") | .name' || echo "API_ERROR")
+        rc=0
+        list_raw=\$(icav2 projectdata list --project-id "${projectId}" --parent-folder "${uploadPath}" --max-items 0 -o json 2>&1) || rc=\$?
+        list_json=\$(echo "\$list_raw" | clean_json)
 
-        if [ "\$not_ready" == "API_ERROR" ]; then
-            echo "Warning: API hiccup. Retrying..."
-        elif [ -z "\$not_ready" ]; then
-            echo "✓ All files in folder are AVAILABLE!"
-            break
+        if [ "\$rc" -ne 0 ] || [ -z "\$list_json" ]; then
+            echo "Warning: ICAv2 API hiccup during projectdata list (rc=\$rc). Retrying..." >&2
         else
-            echo "Files still syncing. Waiting..."
+            # Abort immediately if any expected file entered a terminal failed/deleted state
+            echo "\$list_json" | jq -r '.items[]? | select((.details.status // .status) == "FAILED" or (.details.status // .status) == "DELETED") | .id // empty' 2>/dev/null | LC_ALL=C sort -u > bad_ids.txt || : > bad_ids.txt
+            bad_matches=\$(comm -12 expected_ids.txt bad_ids.txt)
+            if [ -n "\$bad_matches" ]; then
+                echo "[DRAGEN ERROR] Uploaded files entered FAILED/DELETED state: \$bad_matches" >&2
+                exit 1
+            fi
+
+            # Verify every expected uploaded file ID is strictly AVAILABLE
+            echo "\$list_json" | jq -r '.items[]? | select((.details.status // .status) == "AVAILABLE") | .id // empty' 2>/dev/null | LC_ALL=C sort -u > avail_ids.txt || : > avail_ids.txt
+            missing_ids=\$(comm -23 expected_ids.txt avail_ids.txt)
+            if [ -z "\$missing_ids" ]; then
+                echo "All \${expected_count} uploaded files verified AVAILABLE in ICAv2."
+                break
+            else
+                n_missing=\$(echo "\$missing_ids" | wc -l)
+                echo "\${n_missing}/\${expected_count} uploaded files still syncing. Waiting..."
+            fi
         fi
 
-        if [ \${check_count} -ge ${limit} ]; then
-            echo "Timeout reached."
+        if [ "\${check_count}" -ge ${limit} ]; then
+            echo "[DRAGEN ERROR] Timeout waiting for uploaded files to become AVAILABLE." >&2
             exit 1
         fi
         sleep ${interval}
     done
+    rm -f expected_ids.txt avail_ids.txt bad_ids.txt
     """
 }
 
@@ -232,6 +275,8 @@ process START_ANALYSIS_BATCH {
     set -euo pipefail
     cat ${dataFile} > data_analysis.txt
 
+    clean_json() { sed -n '/^{/,\$p'; }
+
     # Validate minimum 5 samples required for in-run panel of normals
     sample_count=\$(grep -c "^${cramCode}:" data_analysis.txt || true)
     if [ "\$sample_count" -lt 5 ]; then
@@ -240,44 +285,53 @@ process START_ANALYSIS_BATCH {
     fi
     echo "Sample count: \$sample_count (minimum 5 satisfied for in-run panel of normals)"
 
-    ref_id=\$(grep '^${refCode}:' ${dataFile} | cut -f2- -d: | tr -d '[:space:]')
-    bed_id=\$(grep '^${bedCode}:' ${dataFile} | cut -f2- -d: | tr -d '[:space:]')
-    cram_ref_id=\$(grep '^${cramRefCode}:' ${dataFile} | cut -f2- -d: | tr -d '[:space:]')
+    ref_id=\$(grep '^${refCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
+    bed_id=\$(grep '^${bedCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
+    cram_ref_id=\$(grep '^${cramRefCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
 
-    cram_ids_list=\$(grep '^${cramCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r' | sort -u | paste -sd "," -)
-    crai_ids_list=\$(grep '^${craiCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r' | sort -u | paste -sd "," -)
+    cram_ids_list=\$(grep '^${cramCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]' | sort -u | paste -sd "," -)
+    crai_ids_list=\$(grep '^${craiCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]' | sort -u | paste -sd "," -)
 
     user_ref="${userRefPrefix}-batch"
 
-    analysis_response_raw=\$(icav2 projectpipelines start nextflow ${pipelineId} \
-        --project-id ${projectId} \
-        --user-reference "\${user_ref}" \
-        --storage-size ${storageSize} \
-        --input ${refCode}:\${ref_id} \
-        --input ${bedCode}:\${bed_id} \
-        --input ${cramRefCode}:\${cram_ref_id} \
-        --input ${cramCode}:\${cram_ids_list} \
-        --input ${craiCode}:\${crai_ids_list} \
-        --parameters enable_map_align:true \
-        --parameters enable_map_align_output:true \
-        --parameters output_format:CRAMv3.1 \
-        --parameters enable_duplicate_marking:true \
-        --parameters enable_variant_caller:true \
-        --parameters vc_emit_ref_confidence:GVCF \
-        --parameters vc_enable_vcf_output:true \
-        --parameters enable_cnv:true \
-        --parameters cnv_enable_in_run_pon:true \
-        --parameters cnv_enable_gcbias_correction:true \
-        --parameters enable_sv:true \
-        --parameters qc_coverage_report:cov_report \
-        --parameters qc_coverage_filters:"'mapq<20,bq<20'" \
-        --parameters qc_detect_contamination:true \
-        --parameters enable_variant_annotation:true \
-        --parameters samples_per_node:${samplesPerNode} 2>&1 || true)
+    rc=0
+    analysis_response_raw=\$(icav2 projectpipelines start nextflow ${pipelineId} \\
+        --project-id ${projectId} \\
+        --user-reference "\${user_ref}" \\
+        --storage-size ${storageSize} \\
+        --input ${refCode}:\${ref_id} \\
+        --input ${bedCode}:\${bed_id} \\
+        --input ${cramRefCode}:\${cram_ref_id} \\
+        --input ${cramCode}:\${cram_ids_list} \\
+        --input ${craiCode}:\${crai_ids_list} \\
+        --parameters enable_map_align:true \\
+        --parameters enable_map_align_output:true \\
+        --parameters output_format:CRAMv3.1 \\
+        --parameters enable_duplicate_marking:true \\
+        --parameters enable_variant_caller:true \\
+        --parameters vc_emit_ref_confidence:GVCF \\
+        --parameters vc_enable_vcf_output:true \\
+        --parameters enable_cnv:true \\
+        --parameters cnv_enable_in_run_pon:true \\
+        --parameters cnv_enable_gcbias_correction:true \\
+        --parameters enable_sv:true \\
+        --parameters qc_coverage_report:cov_report \\
+        --parameters qc_coverage_filters:"'mapq<20,bq<20'" \\
+        --parameters qc_detect_contamination:true \\
+        --parameters enable_variant_annotation:true \\
+        --parameters samples_per_node:${samplesPerNode} 2>&1) || rc=\$?
 
-    analysis_id=\$(echo "\$analysis_response_raw" | sed -n '/^{/,\$p' | jq -r ".id" 2>/dev/null || echo "")
+    if [ "\$rc" -ne 0 ]; then
+        echo "[DRAGEN LAUNCH ERROR] icav2 projectpipelines start failed (rc=\$rc): \$analysis_response_raw" >&2
+        exit 1
+    fi
 
-    if [ -z "\${analysis_id}" ] || [ "\${analysis_id}" == "null" ]; then exit 1; fi
+    analysis_id=\$(echo "\$analysis_response_raw" | clean_json | jq -r ".id // empty" 2>/dev/null | tr -d '\\r[:space:]' || true)
+
+    if [ -z "\${analysis_id}" ] || [ "\${analysis_id}" = "null" ]; then
+        echo "[DRAGEN LAUNCH ERROR] Could not parse analysis ID from response: \$analysis_response_raw" >&2
+        exit 1
+    fi
 
     echo "analysisId:\${analysis_id}" >> data_analysis.txt
     echo "analysisRef:\${user_ref}" >> data_analysis.txt
@@ -305,22 +359,43 @@ process CHECK_ANALYSIS_STATUS {
     #!/bin/bash
     set -euo pipefail
     cat ${dataFile} > data_status.txt
-    analysis_id=\$(grep '^analysisId:' ${dataFile} | cut -f2- -d: | tr -d '[:space:]')
-    check_count=0
 
+    clean_json() { sed -n '/^{/,\$p'; }
+
+    analysis_id=\$(grep '^analysisId:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
+    if [ -z "\${analysis_id}" ]; then
+        echo "[DRAGEN ERROR] Missing analysisId in ${dataFile}." >&2
+        exit 1
+    fi
+
+    check_count=0
     while true; do
         ((check_count+=1))
-        status_json=\$(icav2 projectanalyses get "\${analysis_id}" --project-id "${projectId}" -o json)
-        status=\$(echo "\${status_json}" | jq -r ".status" | tr -d '[:space:]')
 
-        if [[ "\${status}" == "SUCCEEDED" ]]; then
-            echo "analysisStatus:SUCCEEDED" >> data_status.txt; break
-        elif [[ "\${status}" == "FAILED" || "\${status}" == "FAILED_FINAL" || "\${status}" == "ABORTED" ]]; then
-            echo "analysisStatus:FAILED" >> data_status.txt; break
+        rc=0
+        status_raw=\$(icav2 projectanalyses get "\${analysis_id}" --project-id "${projectId}" -o json 2>&1) || rc=\$?
+        status=""
+        if [ "\$rc" -eq 0 ]; then
+            status=\$(echo "\${status_raw}" | clean_json | jq -r ".status // empty" 2>/dev/null | tr -d '\\r[:space:]' || true)
         fi
 
-        if [ \${check_count} -gt ${limit} ]; then
-            echo "analysisStatus:TIMEOUT" >> data_status.txt; break
+        if [ -z "\${status}" ]; then
+            echo "[DRAGEN WARNING] Transient API error polling analysis \${analysis_id} (attempt \${check_count}/${limit}, rc=\${rc}). Retrying..." >&2
+        elif [ "\${status}" = "SUCCEEDED" ]; then
+            echo "analysisStatus:SUCCEEDED" >> data_status.txt
+            break
+        elif [ "\${status}" = "FAILED" ] || [ "\${status}" = "FAILED_FINAL" ] || [ "\${status}" = "ABORTED" ] || [ "\${status}" = "TIMED_OUT" ]; then
+            echo "analysisStatus:\${status}" >> data_status.txt
+            echo "[DRAGEN ERROR] Cloud analysis \${analysis_id} terminated with status: \${status}" >&2
+            exit 1
+        else
+            echo "[DRAGEN] Analysis \${analysis_id} status: \${status} (attempt \${check_count}/${limit})"
+        fi
+
+        if [ "\${check_count}" -ge ${limit} ]; then
+            echo "analysisStatus:TIMEOUT" >> data_status.txt
+            echo "[DRAGEN ERROR] Polling timeout reached for analysis \${analysis_id} after ${limit} attempts." >&2
+            exit 1
         fi
         sleep ${interval}
     done
@@ -338,31 +413,70 @@ process DOWNLOAD_ANALYSIS_OUTPUT {
 
     output:
     path "data_final.txt", emit: dataFile
+    path "staged_cnv_vcfs/*.cnv.vcf.gz", emit: cnv_vcfs
+    path "staged_sv_vcfs/*.sv.vcf.gz", emit: sv_vcfs, optional: true
 
     script:
-    def downloadPath = params.localDownloadPath ?: "${outdir}/out_DRAGEN"
+    def mirrorPath = params.get('localDownloadPath', null) ?: ""
     def projectId = params.projectId
     """
     #!/bin/bash
     set -euo pipefail
     cat ${dataFile} > data_final.txt
-    status=\$(grep '^analysisStatus:' ${dataFile} | cut -f2- -d:)
-    analysis_id=\$(grep '^analysisId:' ${dataFile} | cut -f2- -d:)
 
-    if [ "\$status" == "SUCCEEDED" ]; then
-        output_json=\$(icav2 projectanalyses output "\${analysis_id}" --project-id "${projectId}" -o json)
-        folder_id=\$(echo "\${output_json}" | jq -r ".items[0].data[0].dataId")
+    clean_json() { sed -n '/^{/,\$p'; }
 
-        if [ -n "\${folder_id}" ] && [ "\${folder_id}" != "null" ]; then
-            icav2 projectdata download "\${folder_id}" "${downloadPath}" --project-id "${projectId}"
-            echo "outputFolderId:\${folder_id}" >> data_final.txt
-            echo "deleteData:true" >> data_final.txt
-        else
-            echo "deleteData:false" >> data_final.txt
-        fi
-    else
-        echo "deleteData:false" >> data_final.txt
+    status=\$(grep '^analysisStatus:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
+    analysis_id=\$(grep '^analysisId:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
+
+    if [ "\$status" != "SUCCEEDED" ]; then
+        echo "[DRAGEN ERROR] Cannot download outputs for analysis '\${analysis_id}' with status '\${status}'." >&2
+        exit 1
     fi
+
+    output_raw=\$(icav2 projectanalyses output "\${analysis_id}" --project-id "${projectId}" -o json 2>&1)
+    folder_id=\$(echo "\${output_raw}" | clean_json | jq -r ".items[0].data[0].dataId // empty" 2>/dev/null | tr -d '\\r[:space:]' || true)
+
+    if [ -z "\${folder_id}" ] || [ "\${folder_id}" = "null" ]; then
+        echo "[DRAGEN ERROR] Null/empty output folder ID for analysis '\${analysis_id}'. Raw output: \${output_raw}" >&2
+        exit 1
+    fi
+
+    # Download into a run-scoped work directory to guarantee zero cross-run VCF contamination
+    run_dl_dir="dragen_run_\${analysis_id}"
+    mkdir -p "\${run_dl_dir}" staged_cnv_vcfs staged_sv_vcfs
+
+    icav2 projectdata download "\${folder_id}" "\${run_dl_dir}" --project-id "${projectId}"
+
+    # Optionally mirror raw DRAGEN output bundle to user-configured localDownloadPath
+    if [ -n "${mirrorPath}" ]; then
+        mkdir -p "${mirrorPath}/\${analysis_id}"
+        cp -r "\${run_dl_dir}/." "${mirrorPath}/\${analysis_id}/" || true
+    fi
+
+    # Stage CNV and SV VCFs explicitly via Nextflow output channels
+    cnv_count=0
+    while IFS= read -r vcf; do
+        [ -n "\$vcf" ] || continue
+        cp "\$vcf" "staged_cnv_vcfs/\$(basename "\$vcf")"
+        cnv_count=\$((cnv_count + 1))
+    done < <(find "\${run_dl_dir}" -type f -name "*.cnv.vcf.gz" | LC_ALL=C sort)
+
+    sv_count=0
+    while IFS= read -r vcf; do
+        [ -n "\$vcf" ] || continue
+        cp "\$vcf" "staged_sv_vcfs/\$(basename "\$vcf")"
+        sv_count=\$((sv_count + 1))
+    done < <(find "\${run_dl_dir}" -type f -name "*.sv.vcf.gz" ! -name "*.cnv.vcf.gz" | LC_ALL=C sort)
+
+    if [ "\$cnv_count" -eq 0 ]; then
+        echo "[DRAGEN ERROR] Downloaded output folder \${folder_id} contained 0 *.cnv.vcf.gz files." >&2
+        exit 1
+    fi
+
+    echo "[DRAGEN] Staged \${cnv_count} CNV VCF(s) and \${sv_count} SV VCF(s) from analysis \${analysis_id}."
+    echo "outputFolderId:\${folder_id}" >> data_final.txt
+    echo "deleteData:true" >> data_final.txt
     """
 }
 
@@ -385,68 +499,18 @@ process DELETE_DATA {
     def craiCode = params.cramIndexAnalysisDataCode
     """
     #!/bin/bash
-    delete_flag=\$(grep '^deleteData:' ${dataFile} | cut -f2- -d:)
-    if [ "\$delete_flag" == "true" ]; then
-        for id in \$(grep '^${cramCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r'); do
-            icav2 projectdata delete "\$id" --project-id "${projectId}" || true
+    delete_flag=\$(grep '^deleteData:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
+    if [ "\$delete_flag" = "true" ]; then
+        for id in \$(grep '^${cramCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]'); do
+            [ -n "\$id" ] && icav2 projectdata delete "\$id" --project-id "${projectId}" || true
         done
-        for id in \$(grep '^${craiCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r'); do
-            icav2 projectdata delete "\$id" --project-id "${projectId}" || true
+        for id in \$(grep '^${craiCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]'); do
+            [ -n "\$id" ] && icav2 projectdata delete "\$id" --project-id "${projectId}" || true
         done
-        folder_id=\$(grep '^outputFolderId:' ${dataFile} | cut -f2- -d: | tr -d '\\r')
-        icav2 projectdata delete "\${folder_id}" --project-id "${projectId}" || true
-    fi
-    """
-}
-
-process ADD_DRAGEN_TOOL_ANNOTATION {
-    debug true
-    tag "Add TOOL=DRAGEN annotation"
-    label 'bcftools'
-    publishDir "${outdir}/out_DRAGEN/annotated_vcfs", mode: 'copy', overwrite: true
-    cpus 1
-
-    input:
-    path(dataFile)
-
-    output:
-    path "*_DRAGEN.annotated.vcf.gz", emit: annotated_vcfs, optional: true
-
-    script:
-    def downloadPath = params.localDownloadPath ?: "${outdir}/out_DRAGEN"
-    """
-    #!/bin/bash
-    set -euo pipefail
-
-    echo "Annotating downloaded DRAGEN VCF files with TOOL=DRAGEN in INFO field..."
-
-    printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
-
-    found=0
-    while IFS= read -r vcf; do
-        found=1
-        sample_name=\$(basename "\$vcf" | sed 's/\\.cnv\\.vcf\\.gz\$//' | sed 's/\\.vcf\\.gz\$//' | sed 's/\\.vcf\$//')
-
-        bcftools query -f '%CHROM\\t%POS0\\t%END\\n' "\$vcf" | \\
-            awk 'BEGIN{OFS="\\t"} {print \$1, \$2, \$3, "DRAGEN"}' | \\
-            sort -k1,1 -k2,2n | \\
-            bgzip -c > "\${sample_name}_tool_annot.bed.gz"
-        tabix -p bed "\${sample_name}_tool_annot.bed.gz"
-
-        bcftools annotate \\
-            -a "\${sample_name}_tool_annot.bed.gz" \\
-            -c CHROM,FROM,TO,INFO/TOOL \\
-            -h extra_header.txt \\
-            "\$vcf" \\
-            -O z -o "\${sample_name}_DRAGEN.annotated.vcf.gz"
-
-        rm -f "\${sample_name}_tool_annot.bed.gz" "\${sample_name}_tool_annot.bed.gz.tbi"
-    done < <(find ${downloadPath} -type f -name "*.cnv.vcf.gz" 2>/dev/null || true)
-
-    if [ \$found -eq 0 ]; then
-        echo "No VCF files found in ${downloadPath}. Skipping annotation."
-    else
-        echo "TOOL=DRAGEN annotation complete."
+        folder_id=\$(grep '^outputFolderId:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
+        if [ -n "\${folder_id}" ] && [ "\${folder_id}" != "null" ]; then
+            icav2 projectdata delete "\${folder_id}" --project-id "${projectId}" || true
+        fi
     fi
     """
 }
@@ -460,51 +524,51 @@ workflow DRAGEN {
     cram_ch  // channel: tuple(sampleId, [cram_file, crai_file])
 
     main:
-    // Validate minimum 5 samples required for in-run panel of normals
-    cram_ch
-        .collect()
-        .subscribe { list ->
+    // Synchronous barrier: validate minimum 5 samples required for in-run PoN BEFORE uploading any file
+    validated_cram_ch = cram_ch
+        .toList()
+        .flatMap { list ->
             if (list.size() < 5) {
-                error("Error: minimum 5 samples required for in-run panel of normals. Found ${list.size()}.")
+                error("Error: minimum 5 samples required for DRAGEN in-run panel of normals. Found ${list.size()}.")
             }
+            return list
         }
 
-    validated_cram_ch = cram_ch
-
-    // Step 1: Upload CRAM and CRAI files to ICA for each sample
+    // Step 1: Upload CRAM/BAM and index files to ICAv2
     UPLOAD_CRAM_FILES(validated_cram_ch)
 
-    // Step 2: Combine all per-sample upload data into a single file
+    // Step 2: Combine all per-sample upload metadata into a single file
     combined_upload_ch = UPLOAD_CRAM_FILES.out.dataFile
         .collectFile(name: 'combined_data.txt')
 
-    // Step 3: Append static reference file IDs to the combined data file
+    // Step 3: Append static reference file IDs
     GET_STATIC_FILES(combined_upload_ch)
 
-    // Step 4: Verify all uploaded files are available in ICA
+    // Step 4: Verify every uploaded CRAM/CRAI file ID is AVAILABLE
     CHECK_FILE_STATUS(GET_STATIC_FILES.out.dataFile)
 
-    // Step 5: Launch the DRAGEN batch analysis on ICA
+    // Step 5: Launch DRAGEN Germline Enrichment batch analysis on ICAv2
     START_ANALYSIS_BATCH(CHECK_FILE_STATUS.out.dataFile)
 
-    // Step 6: Monitor the analysis until completion
+    // Step 6: Monitor cloud analysis status until SUCCEEDED (exits non-zero on FAILED/ABORTED/TIMEOUT)
     CHECK_ANALYSIS_STATUS(START_ANALYSIS_BATCH.out.dataFile)
 
-    // Step 7: Download the analysis output from ICA
+    // Step 7: Download outputs into run-scoped directory and emit staged CNV & SV VCF channels
     DOWNLOAD_ANALYSIS_OUTPUT(CHECK_ANALYSIS_STATUS.out.dataFile)
 
-    // Step 8: Clean up temporary CRAM files and output folder from ICA
+    // Step 8: Clean up temporary CRAM files and output folder from ICAv2
     DELETE_DATA(DOWNLOAD_ANALYSIS_OUTPUT.out.dataFile)
 
-    // Step 9: Annotate downloaded VCF files with TOOL=DRAGEN in INFO field
-    ADD_DRAGEN_TOOL_ANNOTATION(DOWNLOAD_ANALYSIS_OUTPUT.out.dataFile)
-
-    // Step 10: Sort and index each annotated VCF via bgzip-sort-index.nf
-    BGZIP_SORT_INDEX_VCF(ADD_DRAGEN_TOOL_ANNOTATION.out.annotated_vcfs.flatten(), 'DRAGEN', 'out_DRAGEN')
+    // Step 9: Standardize CNV and SV VCFs via bgzip-sort-index.nf (single authoritative TOOL=DRAGEN annotation)
+    BGZIP_SORT_INDEX_VCF(DOWNLOAD_ANALYSIS_OUTPUT.out.cnv_vcfs.flatten(), 'DRAGEN', 'out_DRAGEN')
+    BGZIP_SORT_INDEX_SV_VCF(DOWNLOAD_ANALYSIS_OUTPUT.out.sv_vcfs.flatten(), 'DRAGEN', 'out_DRAGEN/sv_vcfs')
 
     emit:
-    result         = DOWNLOAD_ANALYSIS_OUTPUT.out.dataFile
-    annotated_vcfs = ADD_DRAGEN_TOOL_ANNOTATION.out.annotated_vcfs
-    sorted_vcf     = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
+    result           = DOWNLOAD_ANALYSIS_OUTPUT.out.dataFile
+    annotated_vcfs   = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
+    sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
     sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
+    sv_vcf           = BGZIP_SORT_INDEX_SV_VCF.out.sorted_vcf
+    sv_vcf_index     = BGZIP_SORT_INDEX_SV_VCF.out.sorted_vcf_index
+    sv_vcf_tuple     = BGZIP_SORT_INDEX_SV_VCF.out.sv_vcf_tuple
 }

@@ -13,11 +13,34 @@
 import argparse
 import bisect
 import math
+import os
 import sys
 import logging
 import pandas as pd
 
+_BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+try:
+    from lib.interval_utils import IntervalIndex
+except Exception:
+    IntervalIndex = None
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+
+def norm_chrom(c):
+    return str(c).strip().replace('chr', '').replace('CHR', '')
+
+
+def norm_type(t):
+    s = str(t).strip().upper()
+    if 'DUP' in s or s in ('1', '1.0', '3', '4', 'GAIN', 'DUPLICATION'):
+        return 'DUP'
+    if 'DEL' in s or s in ('0', '0.0', 'LOSS', 'DELETION'):
+        return 'DEL'
+    return 'CNV'
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate CNV caller performance on AnnotSV ACMG score-separated CSVs.")
@@ -26,13 +49,41 @@ def parse_args():
     parser.add_argument('--truth-bed', required=True, help="Path to the truthset BED file.")
     parser.add_argument('--probes-bed', required=True, help="Path to the target probes BED file.")
     parser.add_argument('--workflow-type', required=True, help="Workflow type (e.g. Control or Mosdepth).")
+    parser.add_argument('--cohort-samples', default=None, help="Optional file or comma-separated list restricting evaluation to active cohort samples (prevents inflating TN across out-of-cohort map entries).")
     parser.add_argument('--output', required=True, help="Path to write the performance report.")
     return parser.parse_args()
+
+
+def load_cohort_samples(cohort_arg, id_map=None):
+    if not cohort_arg:
+        return None
+    raw_ids = []
+    if os.path.exists(cohort_arg) and os.path.isfile(cohort_arg):
+        header_tokens = {'sample', 'sample_id', 'sampleid', 'id', 'bam', 'cram'}
+        with open(cohort_arg, 'r', encoding='utf-8', errors='replace') as fh:
+            for idx, line in enumerate(fh):
+                s = line.strip()
+                if not s or s.startswith('#'):
+                    continue
+                tok = s.split('\t')[0].strip() if '\t' in s else (s.split(',')[0].strip() if ',' in s else s.split()[0].strip())
+                if idx == 0 and tok.lower() in header_tokens:
+                    continue
+                if tok:
+                    raw_ids.append(tok)
+    else:
+        raw_ids = [t.strip() for t in str(cohort_arg).split(',') if t.strip()]
+    if not raw_ids:
+        return None
+    if id_map:
+        return sorted({id_map.get(s, s) for s in raw_ids})
+    return sorted(set(raw_ids))
 
 def load_map_file(map_file):
     """Load sample ID mapping."""
     id_map = {}
-    with open(map_file, 'r') as f:
+    if not map_file or not os.path.exists(map_file):
+        return id_map
+    with open(map_file, 'r', encoding='utf-8', errors='replace') as f:
         for line in f:
             parts = line.strip().split()
             if len(parts) >= 2:
@@ -40,20 +91,36 @@ def load_map_file(map_file):
     return id_map
 
 def load_probes_bed(probes_file):
-    """Load target probes BED file (CHR, START, STOP)."""
+    """Load target probes BED file (CHR, START, STOP) with chr-prefix normalisation (AUD-035)."""
     df = pd.read_csv(probes_file, sep='\t', header=None, comment='#')
-    # Standardize to 3 columns
     df = df.iloc[:, [0, 1, 2]]
     df.columns = ['chr', 'start', 'end']
     df['start'] = df['start'].astype(int)
     df['end'] = df['end'].astype(int)
-    df['chr'] = df['chr'].astype(str)
+    df['chr'] = df['chr'].apply(norm_chrom)
+    df = df[df['end'] > df['start']].reset_index(drop=True)
     return df
 
-def load_truth_bed(truth_file):
-    """Load 5-column truth BED file (CHR, START, STOP, CNV_TYPE, SAMPLE_ID)."""
+def build_probes_index(probes):
+    """Build per-chromosome IntervalIndex for exact nested-interval overlap (AUD-082)."""
+    by_chr = {}
+    for chrom, grp in probes.groupby('chr'):
+        ivs = list(zip(grp['start'].tolist(), grp['end'].tolist()))
+        pids = grp.index.tolist()
+        if IntervalIndex is not None:
+            by_chr[str(chrom)] = IntervalIndex(ivs, payloads=pids)
+        else:
+            sorted_p = grp.sort_values(['start', 'end'])
+            by_chr[str(chrom)] = (
+                sorted_p['start'].tolist(),
+                sorted_p['end'].tolist(),
+                sorted_p.index.tolist(),
+            )
+    return by_chr
+
+def load_truth_bed(truth_file, id_map=None):
+    """Load 5-column truth BED file (CHR, START, STOP, CNV_TYPE, SAMPLE_ID) with normalisation."""
     df = pd.read_csv(truth_file, sep='\t', header=None, comment='#', keep_default_na=False)
-    # Standardize to 5 columns
     if df.shape[1] < 5:
         for col_idx in range(df.shape[1], 5):
             df[col_idx] = ""
@@ -64,46 +131,35 @@ def load_truth_bed(truth_file):
     df = df.dropna(subset=['start', 'end'])
     df['start'] = df['start'].astype(int)
     df['end'] = df['end'].astype(int)
-    df['chr'] = df['chr'].astype(str)
+    df['chr'] = df['chr'].apply(norm_chrom)
+    df['cnv_type'] = df['cnv_type'].apply(norm_type)
     df['sample'] = df['sample'].astype(str).str.strip()
-    # Filter out empty samples
-    df = df[df['sample'] != ""]
+    if id_map:
+        df['sample'] = df['sample'].apply(lambda s: id_map.get(s, s))
+    df = df[(df['sample'] != "") & (df['end'] > df['start'])].reset_index(drop=True)
     return df
 
-def find_overlapping_probe_indices(probes, cnvs):
-    """Optimized sweep algorithm to find indices of probes overlapping with CNVs."""
-    if cnvs.empty:
+def find_overlapping_probe_indices(probes_index, cnvs):
+    """Find exact indices of capture probes overlapping CNVs via IntervalIndex (AUD-082)."""
+    if cnvs is None or cnvs.empty:
         return set()
-        
     overlapping_indices = set()
-    
-    # Sort and group by chromosome to make search O(N log M)
-    probes_by_chr = {c: group for c, group in probes.groupby('chr')}
-    cnvs_by_chr = {c: group.sort_values('start') for c, group in cnvs.groupby('chr')}
-    
-    for chrom, p_group in probes_by_chr.items():
-        if chrom not in cnvs_by_chr:
+    for chrom, grp in cnvs.groupby('chr'):
+        entry = probes_index.get(str(chrom))
+        if entry is None:
             continue
-        c_group = cnvs_by_chr[chrom]
-        c_starts = c_group['start'].values
-        c_ends = c_group['end'].values
-        
-        p_starts = p_group['start'].values
-        p_ends = p_group['end'].values
-        p_indices = p_group.index.values
-        
-        for idx_in_group in range(len(p_group)):
-            p_start = p_starts[idx_in_group]
-            p_end = p_ends[idx_in_group]
-            p_idx = p_indices[idx_in_group]
-            
-            # Find CNVs that start before p_end
-            limit = bisect.bisect_left(c_starts, p_end)
-            for i in range(limit):
-                if c_ends[i] > p_start:
-                    overlapping_indices.add(p_idx)
-                    break # A probe only needs to overlap once
-                    
+        if IntervalIndex is not None and isinstance(entry, IntervalIndex):
+            for s, e in zip(grp['start'].tolist(), grp['end'].tolist()):
+                overlapping_indices.update(entry.query_payloads(int(s), int(e)))
+        else:
+            p_starts, p_ends, p_indices = entry
+            for s, e in zip(grp['start'].tolist(), grp['end'].tolist()):
+                si, ei = int(s), int(e)
+                for ps, pe, pid in zip(p_starts, p_ends, p_indices):
+                    if ps >= ei:
+                        break
+                    if pe > si:
+                        overlapping_indices.add(pid)
     return overlapping_indices
 
 def compute_metrics(tp, fn, fp, tn, beta=2):
@@ -129,32 +185,60 @@ def filter_by_size(df, min_bp=0, max_bp=float('inf')):
     lens = df['end'] - df['start']
     return df[(lens >= min_bp) & (lens < max_bp)]
 
-def evaluate_probes_for_cohort(probes, truth_cnvs, callset_cnvs, cohort_samples):
-    """Evaluate probe-level overlap across all cohort samples."""
+def evaluate_probes_for_cohort(
+    probes,
+    truth_stratum,
+    callset_stratum,
+    cohort_samples,
+    truth_total=None,
+    callset_total=None,
+    probes_index=None,
+):
+    """
+    Evaluate DEL/DUP polarity-concordant probe-level overlap across cohort_samples (2*N*P; AUD-035).
+    Uses cross-stratum evaluation when truth_total/callset_total are supplied (eliminating
+    size-bin boundary FP+FN artifacts).
+    """
+    if probes_index is None:
+        probes_index = build_probes_index(probes)
+    if truth_total is None:
+        truth_total = truth_stratum
+    if callset_total is None:
+        callset_total = callset_stratum
+
+    n_probes = len(probes)
     sample_tp = 0
     sample_fn = 0
     sample_fp = 0
     sample_tn = 0
 
-    truth_by_sample = {s: grp for s, grp in truth_cnvs.groupby('sample')} if not truth_cnvs.empty else {}
-    callset_by_sample = {s: grp for s, grp in callset_cnvs.groupby('sample')} if not callset_cnvs.empty else {}
+    def _grp(df):
+        if df is None or df.empty:
+            return {}
+        return {(s, ct): g for (s, ct), g in df.groupby(['sample', 'cnv_type'])}
+
+    t_strat_map = _grp(truth_stratum)
+    t_tot_map = _grp(truth_total)
+    c_strat_map = _grp(callset_stratum)
+    c_tot_map = _grp(callset_total)
+    empty_df = pd.DataFrame(columns=['chr', 'start', 'end', 'cnv_type', 'sample'])
 
     for sample_id in cohort_samples:
-        truth_s = truth_by_sample.get(sample_id, pd.DataFrame(columns=['chr', 'start', 'end']))
-        callset_s = callset_by_sample.get(sample_id, pd.DataFrame(columns=['chr', 'start', 'end']))
+        for c_type in ('DEL', 'DUP'):
+            t_strat_ov = find_overlapping_probe_indices(probes_index, t_strat_map.get((sample_id, c_type), empty_df))
+            t_tot_ov = find_overlapping_probe_indices(probes_index, t_tot_map.get((sample_id, c_type), empty_df))
+            c_strat_ov = find_overlapping_probe_indices(probes_index, c_strat_map.get((sample_id, c_type), empty_df))
+            c_tot_ov = find_overlapping_probe_indices(probes_index, c_tot_map.get((sample_id, c_type), empty_df))
 
-        truth_overlaps = find_overlapping_probe_indices(probes, truth_s)
-        callset_overlaps = find_overlapping_probe_indices(probes, callset_s)
+            tp = len(t_strat_ov & c_tot_ov)
+            fn = len(t_strat_ov - c_tot_ov)
+            fp = len(c_strat_ov - t_tot_ov)
+            tn = max(0, n_probes - (tp + fn + fp))
 
-        tp = len(truth_overlaps & callset_overlaps)
-        fn = len(truth_overlaps - callset_overlaps)
-        fp = len(callset_overlaps - truth_overlaps)
-        tn = len(probes) - (tp + fn + fp)
-
-        sample_tp += tp
-        sample_fn += fn
-        sample_fp += fp
-        sample_tn += tn
+            sample_tp += tp
+            sample_fn += fn
+            sample_fp += fp
+            sample_tn += tn
 
     sens, prec, spec, f2, mcc, fpr, fnr = compute_metrics(sample_tp, sample_fn, sample_fp, sample_tn, beta=2)
     return {
@@ -184,91 +268,82 @@ def format_metric_section(name, m):
 
 def main():
     args = parse_args()
-    
-    # 1. Load Sample ID mapping
+
+    # 1. Load Sample ID mapping and resolve active cohort sample universe (AUD-035, D4-02)
     id_map = load_map_file(args.map_file)
-    cohort_samples = list(id_map.values())
-    
-    # 2. Load callset CNVs
+    explicit_cohort = load_cohort_samples(args.cohort_samples, id_map=id_map)
+    cohort_samples = explicit_cohort if explicit_cohort else sorted(set(id_map.values()))
+
+    # 2. Load truth BED and probes BED ALWAYS (so empty CSV reports true cohort FN & TN; AUD-035)
+    truth_all = load_truth_bed(args.truth_bed, id_map=id_map)
+    probes = load_probes_bed(args.probes_bed)
+    probes_index = build_probes_index(probes)
+
+    # 3. Load callset CNVs
     try:
         callset_csv = pd.read_csv(args.input_csv, keep_default_na=False)
+    except pd.errors.EmptyDataError:
+        callset_csv = pd.DataFrame(columns=['CHROM', 'POS', 'END', 'SVTYPE', 'SAMPLE'])
     except Exception as e:
         logging.error(f"Failed to read input CSV: {e}")
         sys.exit(1)
-        
-    if callset_csv.empty:
-        # Generate an empty report if there are no calls, matching the standard format
-        empty_m = {'tp': 0, 'fp': 0, 'fn': 0, 'tn': 0, 'sens': 0.0, 'prec': 0.0, 'spec': 0.0, 'f2': 0.0, 'mcc': 0.0, 'fpr': 0.0, 'fnr': 0.0}
-        with open(args.output, 'w') as fh:
-            fh.write("========================================================================\n")
-            fh.write(f" CNV Caller Performance Evaluation Report - {args.workflow_type}\n")
-            fh.write("========================================================================\n")
-            fh.write(f"Source Callset CSV  : {args.input_csv}\n")
-            fh.write(f"Truthset BED File   : {args.truth_bed}\n")
-            fh.write(f"Probes Target BED   : {args.probes_bed}\n")
-            fh.write(f"Sample Map File     : {args.map_file}\n")
-            fh.write(f"Cohort Size         : {len(cohort_samples)} Samples (mapped successfully)\n")
-            fh.write("Called Rare CNVs    : 0 (inside this class)\n")
-            fh.write("Truth set rare CNVs : 0 (within cohort)\n")
-            fh.write("------------------------------------------------------------------------\n\n")
-            fh.write("Confusion Matrix:\n")
-            fh.write("  TP: 0\n  FP: 0\n  FN: 0\n  TN: 0\n")
-            fh.write("Sensitivity: 0.0000\nPrecision: 0.0000\nSpecificity: 0.0000\n")
-            fh.write("False Positive Rate: 0.0000\nFalse Negative Rate: 0.0000\n")
-            fh.write("F_beta (beta=2): 0.0000\nMatthews Correlation Coefficient: 0.0000\n\n")
-            fh.write("# ===================================================================\n")
-            fh.write("# SIZE STRATIFICATION BREAKDOWN ACROSS 4 GROUPS (SCALE 0 TO 1)\n")
-            fh.write("# ===================================================================\n\n")
-            fh.write(format_metric_section("TOTAL_CNVS", empty_m))
-            fh.write(format_metric_section("SMALL_CNVS", empty_m))
-            fh.write(format_metric_section("MID_SIZE_CNVS", empty_m))
-            fh.write(format_metric_section("LARGE_CNVS", empty_m))
-            fh.write("========================================================================\n")
-        logging.warning("Input CSV is empty. Wrote standard formatted empty report.")
-        sys.exit(0)
 
-    # Clean and map called CNVs to canonical sample IDs (strip .md or other suffixes)
-    callset_csv['SAMPLE_clean'] = callset_csv['SAMPLE'].astype(str).str.replace(r'\.(md|bam|sorted|normalised).*$', '', regex=True)
-    callset_csv['sample'] = callset_csv['SAMPLE_clean'].map(id_map)
-    # Keep only rows that successfully mapped
-    callset_mapped = callset_csv.dropna(subset=['sample']).copy()
-    
-    # Convert callset to 5-column BED representation
-    callset_cnvs = callset_mapped[['CHROM', 'POS', 'END', 'SVTYPE', 'sample']].rename(
-        columns={'CHROM': 'chr', 'POS': 'start', 'END': 'end', 'SVTYPE': 'cnv_type'}
+    if not callset_csv.empty and all(c in callset_csv.columns for c in ('CHROM', 'POS', 'END', 'SVTYPE', 'SAMPLE')):
+        callset_csv['SAMPLE_clean'] = callset_csv['SAMPLE'].astype(str).str.strip().str.replace(
+            r'\.(md|bam|sorted|normalised).*$', '', regex=True
+        )
+        # Preserve already-canonical sample IDs via id_map.get(s, s) instead of .map().dropna() (AUD-035)
+        callset_csv['sample'] = callset_csv['SAMPLE_clean'].apply(lambda s: id_map.get(s, s))
+        if not cohort_samples:
+            cohort_samples = sorted(set(truth_all['sample'].unique()) | set(callset_csv['sample'].unique()))
+        callset_mapped = callset_csv[callset_csv['sample'].isin(cohort_samples)].copy() if cohort_samples else callset_csv.copy()
+
+        callset_cnvs = callset_mapped[['CHROM', 'POS', 'END', 'SVTYPE', 'sample']].rename(
+            columns={'CHROM': 'chr', 'POS': 'start', 'END': 'end', 'SVTYPE': 'cnv_type'}
+        )
+        callset_cnvs['start'] = pd.to_numeric(callset_cnvs['start'], errors='coerce')
+        callset_cnvs['end'] = pd.to_numeric(callset_cnvs['end'], errors='coerce')
+        callset_cnvs = callset_cnvs.dropna(subset=['start', 'end']).copy()
+        # Convert 1-based VCF POS to 0-based half-open BED start (AUD-035)
+        callset_cnvs['start'] = callset_cnvs['start'].astype(int).apply(lambda p: max(0, p - 1))
+        callset_cnvs['end'] = callset_cnvs['end'].astype(int)
+        callset_cnvs['chr'] = callset_cnvs['chr'].apply(norm_chrom)
+        callset_cnvs['cnv_type'] = callset_cnvs['cnv_type'].apply(norm_type)
+        callset_cnvs['sample'] = callset_cnvs['sample'].astype(str).str.strip()
+        callset_cnvs = callset_cnvs[(callset_cnvs['end'] > callset_cnvs['start']) & (callset_cnvs['cnv_type'].isin(['DEL', 'DUP']))].reset_index(drop=True)
+    else:
+        if not cohort_samples:
+            cohort_samples = sorted(set(truth_all['sample'].unique()))
+        callset_cnvs = pd.DataFrame(columns=['chr', 'start', 'end', 'cnv_type', 'sample'])
+
+    truth_cnvs = truth_all[truth_all['sample'].isin(cohort_samples)].copy() if cohort_samples else truth_all.copy()
+
+    # 4. Evaluate polarity-concordant cross-stratum probe metrics across all 4 size groups (AUD-035)
+    res_tot = evaluate_probes_for_cohort(
+        probes, truth_cnvs, callset_cnvs, cohort_samples,
+        truth_total=truth_cnvs, callset_total=callset_cnvs, probes_index=probes_index,
     )
-    callset_cnvs['start'] = callset_cnvs['start'].astype(int)
-    callset_cnvs['end'] = callset_cnvs['end'].astype(int)
-    callset_cnvs['chr'] = callset_cnvs['chr'].astype(str)
-    callset_cnvs['sample'] = callset_cnvs['sample'].astype(str).str.strip()
-
-    # 3. Load truth BED and filter for only our 90 cohort samples
-    truth_all = load_truth_bed(args.truth_bed)
-    truth_cnvs = truth_all[truth_all['sample'].isin(cohort_samples)].copy()
-
-    # 4. Load target probes BED
-    probes = load_probes_bed(args.probes_bed)
-
-    # ==========================================
-    # EVALUATION MODE: Rigorous Sample-Aware Across 4 Size Groups
-    # 1) Small CNVs (< 10 kb)
-    # 2) Mid-Size CNVs (10 kb - 100 kb)
-    # 3) Large CNVs (>= 100 kb)
-    # 4) Total CNVs
-    # ==========================================
-    res_tot = evaluate_probes_for_cohort(probes, truth_cnvs, callset_cnvs, cohort_samples)
 
     truth_small = filter_by_size(truth_cnvs, 0, 10000)
     call_small  = filter_by_size(callset_cnvs, 0, 10000)
-    res_s = evaluate_probes_for_cohort(probes, truth_small, call_small, cohort_samples)
+    res_s = evaluate_probes_for_cohort(
+        probes, truth_small, call_small, cohort_samples,
+        truth_total=truth_cnvs, callset_total=callset_cnvs, probes_index=probes_index,
+    )
 
     truth_mid = filter_by_size(truth_cnvs, 10000, 100000)
     call_mid  = filter_by_size(callset_cnvs, 10000, 100000)
-    res_m = evaluate_probes_for_cohort(probes, truth_mid, call_mid, cohort_samples)
+    res_m = evaluate_probes_for_cohort(
+        probes, truth_mid, call_mid, cohort_samples,
+        truth_total=truth_cnvs, callset_total=callset_cnvs, probes_index=probes_index,
+    )
 
     truth_large = filter_by_size(truth_cnvs, 100000, float('inf'))
     call_large  = filter_by_size(callset_cnvs, 100000, float('inf'))
-    res_l = evaluate_probes_for_cohort(probes, truth_large, call_large, cohort_samples)
+    res_l = evaluate_probes_for_cohort(
+        probes, truth_large, call_large, cohort_samples,
+        truth_total=truth_cnvs, callset_total=callset_cnvs, probes_index=probes_index,
+    )
 
     # 5. Write standard performance report on decimal scale 0 to 1
     with open(args.output, 'w') as fh:
@@ -306,8 +381,6 @@ def main():
         fh.write(format_metric_section("MID_SIZE_CNVS", res_m))
         fh.write(format_metric_section("LARGE_CNVS", res_l))
         fh.write("========================================================================\n")
-
-    logging.info(f"Successfully wrote performance report to {args.output}")
 
     logging.info(f"Successfully wrote performance report to {args.output}")
 

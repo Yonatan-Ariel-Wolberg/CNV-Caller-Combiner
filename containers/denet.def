@@ -6,10 +6,12 @@
 # ==============================================================================
 
 Bootstrap: docker
-From: rust:slim
+From: rust:1.83.0-slim-bookworm
 Stage: builder
 
 %post
+    set -euo pipefail
+    DENET_VERSION="0.11.2"
     apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         musl-tools \
@@ -18,18 +20,18 @@ Stage: builder
     && rm -rf /var/lib/apt/lists/*
 
     rustup target add x86_64-unknown-linux-musl
-    cargo install --locked --target x86_64-unknown-linux-musl denet
+    cargo install --locked --version "${DENET_VERSION}" --target x86_64-unknown-linux-musl denet
 
 Bootstrap: docker
-From: python:3.12-slim
+From: python:3.12.8-slim-bookworm
 Stage: final
 
 %files from builder
-    /usr/local/cargo/bin/denet /usr/local/bin/denet
+    /usr/local/cargo/bin/denet /opt/denet-static/denet
 
 %labels
     Author Yonatan Wolberg
-    Version 1.0.0
+    Version 0.11.2
     Software denet (https://github.com/btraven00/denet)
     Description Streaming process resource telemetry container (static musl CLI + Python bindings)
 
@@ -40,19 +42,23 @@ Stage: final
     export PYTHONDONTWRITEBYTECODE=1
 
 %post
+    set -euo pipefail
+    DENET_VERSION="0.11.2"
     apt-get update && apt-get install -y --no-install-recommends \
         procps \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-    pip install --no-cache-dir --upgrade pip
-    pip install --no-cache-dir 'denet[report]'
+    # Install pinned Python bindings FIRST, then place verified static musl binary at /usr/local/bin/denet
+    pip install --no-cache-dir "denet[report]==${DENET_VERSION}"
+    install -m 0755 /opt/denet-static/denet /usr/local/bin/denet
+    rm -rf /opt/denet-static
 
     mkdir -p /workspace
-    chmod 0777 /workspace
+    chmod 0755 /workspace
 
 %test
-    denet --version
+    /usr/local/bin/denet --version
     python3 -c "import denet; print('denet Python bindings verified!')"
 
 %runscript

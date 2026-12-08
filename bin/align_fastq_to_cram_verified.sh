@@ -142,7 +142,11 @@ else
     CRAM_SIZE=$(wc -c < "${OUT_CRAM}")
     CRAI_SIZE=$(wc -c < "${OUT_CRAI}")
 fi
-[[ "${CRAM_SIZE}" -gt 524288 ]] || { echo "FATAL: CRAM file suspiciously small (${CRAM_SIZE} bytes)"; exit 25; }
+if [ "${TOTAL_INPUT_READS}" -gt 100000 ]; then
+    [[ "${CRAM_SIZE}" -gt 524288 ]] || { echo "FATAL: CRAM file suspiciously small (${CRAM_SIZE} bytes)"; exit 25; }
+else
+    [[ "${CRAM_SIZE}" -gt 0 ]] || { echo "FATAL: CRAM file is empty (${CRAM_SIZE} bytes)"; exit 25; }
+fi
 [[ "${CRAI_SIZE}" -gt 0 ]] || { echo "FATAL: CRAI index file is empty"; exit 26; }
 
 echo "[Gate 14/20] Checking CRAI index timestamp synchronization..."
@@ -156,9 +160,9 @@ PRIMARY_READS=$(samtools view -c -F 0x900 -T "${REF_FASTA}" "${OUT_CRAM}")
 echo "  Verified: CRAM primary reads (${PRIMARY_READS}) match 100% of input FASTQ reads (${TOTAL_INPUT_READS})."
 
 echo "[Gate 16/20] Generating CRAM flagstat metrics and concordance audit..."
-samtools flagstat -T "${REF_FASTA}" "${OUT_CRAM}" > "${OUT_CRAM}.flagstat"
+samtools flagstat -@ "${THREADS}" "${OUT_CRAM}" > "${OUT_CRAM}.flagstat"
 MAPPED_READS=$(samtools view -c -F 0x904 -T "${REF_FASTA}" "${OUT_CRAM}")
-MAPPED_PCT=$(awk -v m="${MAPPED_READS}" -v t="${PRIMARY_READS}" 'BEGIN {printf "%.2f", (m/t)*100}')
+MAPPED_PCT=$(awk -v m="${MAPPED_READS}" -v t="${PRIMARY_READS}" 'BEGIN {if (t>0) printf "%.2f", (m/t)*100; else print "0.00"}')
 echo "  Verified: ${MAPPED_READS}/${PRIMARY_READS} reads mapped (${MAPPED_PCT}% alignment rate)."
 
 echo "[Gate 17/20] Verifying random-access index seek capability..."

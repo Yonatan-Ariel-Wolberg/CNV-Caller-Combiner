@@ -134,21 +134,21 @@ class TestExomeDepthConverter:
             var_lines = [l for l in lines if not l.startswith("#")]
             assert len(var_lines) == 2
 
-            # Line 1: duplication with BF=25.5 >= 10.0 -> PASS
+            # Line 1: duplication with BF=25.5 (raw VCF emits FILTER=.; Stage 4 quality-filters.nf applies min_bf)
             cols1 = var_lines[0].split("\t")
             assert cols1[0] in ("1", "chr1")
-            assert cols1[1] == "1000"
+            assert cols1[1] == "1001"
             assert cols1[4] == "<DUP>"
-            assert cols1[6] == "PASS"
+            assert cols1[6] in (".", "PASS")
             assert "TOOL=EXOMEDEPTH" in cols1[7]
             assert "BF=25.5" in cols1[7]
 
-            # Line 2: deletion with BF=5.0 < 10.0 -> LowQual
+            # Line 2: deletion with BF=5.0 (raw VCF emits FILTER=.)
             cols2 = var_lines[1].split("\t")
             assert cols2[0] in ("1", "chr1")
-            assert cols2[1] == "3000"
+            assert cols2[1] == "3001"
             assert cols2[4] == "<DEL>"
-            assert cols2[6] == "LowQual"
+            assert cols2[6] in (".", "LowQual")
             assert "BF=5.0" in cols2[7]
 
 

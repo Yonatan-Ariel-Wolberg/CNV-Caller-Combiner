@@ -36,31 +36,96 @@ import sys
 from pathlib import Path
 
 
-def infer_sex_from_bam(bam_path: str) -> str | None:
-    """Infer chromosomal sex (M or F) from chrX and chrY mapped read counts via samtools idxstats."""
-    if not shutil.which("samtools") or not os.path.exists(bam_path):
+# --- Shared CNV-Caller-Combiner error-handling & CNV_DEBUG=1 diagnostics ---
+try:
+    _bin_dir = str(__import__('pathlib').Path(__file__).resolve().parent)
+    if _bin_dir not in __import__('sys').path:
+        __import__('sys').path.insert(0, _bin_dir)
+    from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
+except Exception:
+    def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
+            __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
+    def _cnv_run_diag(fn, *_a, **_kw):
+        return fn() or 0
+# ---------------------------------------------------------------------------
+
+def _count_contig_reads_view(align_path: str, contig: str, ref_fasta: str | None = None) -> int:
+    """Count mapped primary non-duplicate reads on a single contig via samtools view -c."""
+    cmd = ["samtools", "view", "-c", "-F", "2308"]
+    if ref_fasta:
+        cmd.extend(["-T", ref_fasta])
+    cmd.extend([align_path, contig])
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if res.returncode != 0:
+        return 0
+    try:
+        return int(res.stdout.strip())
+    except ValueError:
+        return 0
+
+
+def infer_sex_from_alignment(align_path: str, ref_fasta: str | None = None) -> str | None:
+    """Infer chromosomal sex (M or F) from chrX and chrY mapped read counts via samtools idxstats (BAM & CRAM)."""
+    if not shutil.which("samtools") or not os.path.exists(align_path):
         return None
     try:
+        cmd = ["samtools", "idxstats"]
+        if ref_fasta and align_path.lower().endswith(".cram"):
+            cmd.extend(["--reference", ref_fasta])
+        cmd.append(align_path)
         res = subprocess.run(
-            ["samtools", "idxstats", bam_path],
+            cmd,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=120,
         )
-        if res.returncode != 0:
-            return None
+        # Fallback without --reference if older samtools does not accept --reference on idxstats
+        if res.returncode != 0 and "--reference" in cmd:
+            res = subprocess.run(
+                ["samtools", "idxstats", align_path],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
 
         x_reads = 0
         y_reads = 0
-        for line in res.stdout.strip().splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 3:
-                rname = parts[0].lower().replace("chr", "")
-                mapped = int(parts[2])
-                if rname == "x":
-                    x_reads += mapped
-                elif rname == "y":
-                    y_reads += mapped
+        x_contig = None
+        y_contig = None
+        if res.returncode == 0:
+            for line in res.stdout.strip().splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 3:
+                    contig = parts[0]
+                    rname = contig.lower().replace("chr", "")
+                    mapped = int(parts[2])
+                    if rname == "x":
+                        x_reads += mapped
+                        x_contig = x_contig or contig
+                    elif rname == "y":
+                        y_reads += mapped
+                        y_contig = y_contig or contig
+
+        # Some older samtools builds return 0 mapped counts in idxstats for CRAM; fall back to indexed view -c
+        if (x_reads + y_reads == 0) and align_path.lower().endswith(".cram"):
+            if x_contig is None or y_contig is None:
+                hdr = subprocess.run(["samtools", "view", "-H", align_path], capture_output=True, text=True, timeout=60)
+                if hdr.returncode == 0:
+                    for line in hdr.stdout.splitlines():
+                        if line.startswith("@SQ"):
+                            for tok in line.split("\t"):
+                                if tok.startswith("SN:"):
+                                    sn = tok[3:]
+                                    rn = sn.lower().replace("chr", "")
+                                    if rn == "x" and x_contig is None:
+                                        x_contig = sn
+                                    elif rn == "y" and y_contig is None:
+                                        y_contig = sn
+            if x_contig:
+                x_reads = _count_contig_reads_view(align_path, x_contig, ref_fasta=ref_fasta)
+            if y_contig:
+                y_reads = _count_contig_reads_view(align_path, y_contig, ref_fasta=ref_fasta)
 
         if x_reads + y_reads == 0:
             return None
@@ -68,8 +133,13 @@ def infer_sex_from_bam(bam_path: str) -> str | None:
         # Y/X read ratio threshold: male typically has Y/X ratio > 0.05 in WES, female < 0.01
         y_ratio = y_reads / float(x_reads + 1)
         return "M" if y_ratio >= 0.03 else "F"
-    except Exception:
+    except Exception as exc:
+        _cnv_log_suppressed("make_sexinfo.infer_sex_from_alignment", exc)
         return None
+
+
+# Backward-compatible alias
+infer_sex_from_bam = infer_sex_from_alignment
 
 
 def parse_samplesheet(samplesheet_path: str) -> list[tuple[str, str]]:
@@ -126,10 +196,22 @@ def main():
         help="Default sex assigned when alignments cannot be probed (default: F)."
     )
     parser.add_argument(
+        "--ref-fasta", "-r",
+        default=None,
+        help="Optional reference FASTA path for decoding CRAM alignments."
+    )
+    parser.add_argument(
         "--auto-infer",
+        dest="auto_infer",
         action="store_true",
         default=True,
         help="Attempt biological sex inference via samtools idxstats (default: True)."
+    )
+    parser.add_argument(
+        "--no-auto-infer",
+        dest="auto_infer",
+        action="store_false",
+        help="Disable alignment probing and assign --default-sex to all samples."
     )
     args = parser.parse_args()
 
@@ -146,8 +228,13 @@ def main():
 
     for s_id, s_path in samples:
         sex = None
-        if args.auto_infer and s_path and s_path.endswith(".bam") and os.path.exists(s_path):
-            sex = infer_sex_from_bam(s_path)
+        if (
+            args.auto_infer
+            and s_path
+            and s_path.lower().endswith((".bam", ".cram"))
+            and os.path.exists(s_path)
+        ):
+            sex = infer_sex_from_alignment(s_path, ref_fasta=args.ref_fasta)
             if sex:
                 inferred_count += 1
 
@@ -156,6 +243,12 @@ def main():
             fallback_count += 1
 
         out_lines.append(f"{s_id}\t{sex}\n")
+
+    if fallback_count > 0 and args.auto_infer:
+        sys.stderr.write(
+            f"[WARNING] make_sexinfo.py fell back to default sex '{args.default_sex}' for "
+            f"{fallback_count}/{len(samples)} sample(s) (missing index, unreadable BAM/CRAM, or zero chrX/chrY counts).\n"
+        )
 
     out_path = Path(args.output).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -168,4 +261,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    __import__("sys").exit(_cnv_run_diag(main, "make_sexinfo.py"))

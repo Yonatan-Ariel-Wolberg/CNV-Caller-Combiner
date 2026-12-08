@@ -5,7 +5,16 @@
 #              AWS S3 1000 Genomes Open Data mirror with ENA fallback and gzip audit.
 # USAGE: download_sample_fastqs_s3.sh <SAMPLE_ID> <RUN_ACCESSION> [R1_OUT] [R2_OUT] [R1_FALLBACK_URL] [R2_FALLBACK_URL]
 # ==============================================================================
-set -euo pipefail
+# --- Shared CNV-Caller-Combiner Bash error trap & CNV_DEBUG=1 trace ---
+_CNV_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${_CNV_BIN_DIR}/lib/common_debug.sh" ]]; then
+    # shellcheck source=lib/common_debug.sh
+    source "${_CNV_BIN_DIR}/lib/common_debug.sh"
+    cnv_strict_mode
+else
+    set -Eeuo pipefail
+fi
+# ----------------------------------------------------------------------
 
 SAMPLE_ID="${1}"
 RUN_ID="${2}"

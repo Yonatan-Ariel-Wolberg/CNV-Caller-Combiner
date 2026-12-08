@@ -135,3 +135,24 @@ chapter4_critique_text.txt
 # Compiled binaries
 bin/fastp
 bin/denet
+.Rproj.user
+*.Rproj.user/
+
+# Oversized benchmark databases & backups (>100 MB GitHub limit; archived separately on Zenodo)
+data/cnv_benchmark_manifest.sqlite
+data/cnv_benchmark_stage_stratified.tsv
+data/backups/
+
+# Local stray files & CI smoke-test output directories
+CNV-Caller-COmbiner/
+exons (1).bed
+twistexomes (1).bed
+annotated.frequency-filtered.cohort.intra-sample.normalised.quality-filtered.cnv.vcf.gz.tbi
+ci_out/
+results_test/
+results_smoke_test/
+
+# Raw live telemetry & local cohort SLURM scripts (POPIA / process-cmdline hygiene)
+benchmarks/denet_live_probe/raw/
+*.denet.jsonl
+sbatch/run_ddd_africa_*.sbatch

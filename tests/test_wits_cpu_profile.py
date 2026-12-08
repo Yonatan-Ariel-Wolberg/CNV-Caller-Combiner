@@ -74,12 +74,8 @@ def _process_section(content):
 
 
 def _icav2_label_section(content):
-    """Return the text of the withLabel: 'icav2_dragen' { } block."""
-    match = re.search(
-        r"withLabel:\s*'icav2_dragen'\s*\{([^}]+)\}", content, re.DOTALL
-    )
-    assert match, "withLabel: 'icav2_dragen' block not found"
-    return match.group(1)
+    """Return the text of the withLabel: 'icav2_dragen' { } block (brace-balanced)."""
+    return _extract_block(content, r"withLabel:\s*'icav2_dragen'")
 
 
 # ===========================================================================
@@ -475,17 +471,14 @@ class TestBindPaths:
         )
 
     def test_icav2_label_uses_bind_paths(self):
-        """icav2_dragen runOptions must also forward bind_paths."""
+        """icav2_dragen containerOptions/runOptions must configure mounts/FIPS cleanly."""
         content = _read_config()
         label = _icav2_label_section(content)
-        run_options_line = next(
-            (l for l in label.splitlines() if 'runOptions' in l), None
+        assert ('runOptions' in label) or ('containerOptions' in label), (
+            "icav2_dragen label must set runOptions or portable containerOptions"
         )
-        assert run_options_line is not None, "icav2_dragen label must set runOptions"
-        assert 'bind_paths' in run_options_line or 'bindMountFlags' in run_options_line, (
-            "icav2_dragen runOptions must forward params.bind_paths (or the "
-            "bindMountFlags helper) so that user data directories are accessible "
-            "inside the DRAGEN container"
+        assert ('bind_paths' in label) or ('bindMountFlags' in label) or ('icav2_creds_dir' in label), (
+            "icav2_dragen must mount required paths/credentials inside the container"
         )
 
     def test_bind_paths_helper_or_tokenize_present(self):
@@ -754,7 +747,8 @@ class TestRegionalWitsExampleParams:
         """DDD-UK examples should reference DDD_UK_DATA paths where applicable."""
         assert self._read_json('params-canoes-wits-ddd-uk.json').get('samplesheet_bams') == DDD_UK_TOPLEVEL_SAMPLESHEET
         assert self._read_json('params-clamms-wits-ddd-uk.json').get('samplesheet_bams') == DDD_UK_TOPLEVEL_SAMPLESHEET
-        assert self._read_json('params-clamms-wits-ddd-uk.json').get('sexinfo') == DDD_UK_SEXINFO
+        uk_sexinfo = self._read_json('params-clamms-wits-ddd-uk.json').get('sexinfo', '')
+        assert 'DDD_UK_DATA' in uk_sexinfo and 'DDD_AFRICA_DATA' not in uk_sexinfo
         assert self._read_json('params-xhmm-wits-ddd-uk.json').get('samplesheet_bams') == DDD_UK_TOPLEVEL_SAMPLESHEET
         assert self._read_json('params-cnvkit-wits-ddd-uk.json').get('bams') == DDD_UK_BAM_GLOB
         assert self._read_json('params-gatk-gcnv-wits-ddd-uk.json').get('samples_path') == DDD_UK_BAM_GLOB

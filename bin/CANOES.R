@@ -101,8 +101,9 @@ PlotCNV <- function(counts, sample.name, targets, offset=1){
                                sample.name)
   data <- subset(counts, target >= start.target & target <= end.target)
   sample.data <- data[, sample.name]
-  means <- apply(data[, ref.sample.names], 1, mean)
-  sd <- sqrt(apply(data[, ref.sample.names], 1, var))
+  means <- apply(data[, ref.sample.names, drop=FALSE], 1, mean)
+  sd <- sqrt(apply(data[, ref.sample.names, drop=FALSE], 1, var))
+  sd[!is.finite(sd)] <- 0
   refs.z.scores <- matrix(NA, nrow(data), length(ref.sample.names))
   sample.z.score <- numeric(length = nrow(data))
   for (i in seq(1, dim(data)[1])){
@@ -183,14 +184,19 @@ CallCNVs <- function(sample.name, counts, p=1e-08, Tnum=6, D=70000, numrefs=30, 
   }
   sample.names <- colnames(counts)[-seq(1,5)]
   # find mean coverage of probes
-  mean.counts <- mean(apply(counts[, sample.names], 2, mean))
-  # normalize counts; round so we can use negative binomial
-  counts[, sample.names] <- apply(counts[, sample.names], 2, 
-        function(x, mean.counts) 
-                 round(x * mean.counts / mean(x)), mean.counts)
+  mean.counts <- mean(apply(counts[, sample.names, drop=FALSE], 2, mean))
+  # normalize counts; round so we can use negative binomial (guard zero-coverage samples)
+  counts[, sample.names] <- apply(counts[, sample.names, drop=FALSE], 2, 
+        function(x, mean.counts) {
+          mx <- mean(x)
+          if (!is.finite(mx) || mx <= 0) rep(0, length(x)) else round(x * mean.counts / mx)
+        }, mean.counts)
   # calculate covariance of read count across samples
-  cov <- cor(counts[, sample.names], counts[, sample.names])
+  cov <- suppressWarnings(cor(counts[, sample.names, drop=FALSE], counts[, sample.names, drop=FALSE]))
   reference.samples <- setdiff(sample.names, sample.name)
+  if (length(reference.samples) == 0) {
+    stop("At least one reference sample is required to call CNVs for ", sample.name)
+  }
   ref.file <- Sys.getenv("CANOES_REFERENCE_SAMPLES", unset="")
   if (nchar(ref.file) > 0 && file.exists(ref.file)) {
     cert.samples <- trimws(readLines(ref.file))
@@ -201,40 +207,57 @@ CallCNVs <- function(sample.name, counts, p=1e-08, Tnum=6, D=70000, numrefs=30, 
     }
   }
   covariances <- cov[sample.name, reference.samples]
-  reference.samples <- names(sort(covariances, 
-          decreasing=T)[1:min(numrefs, length(covariances))])
+  names(covariances) <- reference.samples
+  valid.cov <- covariances[is.finite(covariances)]
+  if (length(valid.cov) > 0) {
+    reference.samples <- names(sort(valid.cov, decreasing=TRUE)[1:min(numrefs, length(valid.cov))])
+  } else {
+    reference.samples <- reference.samples[1:min(numrefs, length(reference.samples))]
+  }
   sample.mean.counts <- mean(counts[, sample.name])
-  sample.sumcounts <- apply(counts[, reference.samples], 2, sum)
-  # normalize reference samples to sample of interest
-  counts[, reference.samples] <- apply(counts[, reference.samples], 2, 
-        function(x, sample.mean.counts) 
-                round(x * sample.mean.counts / 
-                mean(x)), sample.mean.counts)  
+  sample.sumcounts <- apply(counts[, reference.samples, drop=FALSE], 2, sum)
+  # normalize reference samples to sample of interest (guard zero-coverage references)
+  counts[, reference.samples] <- apply(counts[, reference.samples, drop=FALSE], 2, 
+        function(x, sample.mean.counts) {
+          mx <- mean(x)
+          if (!is.finite(mx) || mx <= 0) rep(0, length(x)) else round(x * sample.mean.counts / mx)
+        }, sample.mean.counts)  
   # select reference samples and weightings using non-negative least squares
   b <- counts[, sample.name]
-  A <- as.matrix(counts[, reference.samples])
+  A <- as.matrix(counts[, reference.samples, drop=FALSE])
   library(nnls)
   all <- nnls(A, b)$x
   est <- matrix(0, nrow=50, ncol=length(reference.samples))
   set.seed(1)
   for (i in 1:50){
     d <- sample(nrow(A), min(500, nrow(A)))
-    est[i, ] <- nnls(A[d, ], b[d])$x
+    est[i, ] <- nnls(A[d, , drop=FALSE], b[d])$x
   }
   weights <- colMeans(est)
-  sample.weights <- weights / sum(weights)
+  w.sum <- sum(weights)
+  if (!is.finite(w.sum) || w.sum <= 0) {
+    sample.weights <- rep(1 / length(reference.samples), length(reference.samples))
+  } else {
+    sample.weights <- weights / w.sum
+  }
   library(Hmisc)
   # calculate weighted mean of read count
   # this is used to calculate emission probabilities
-  counts$mean <- apply(counts[, reference.samples], 
+  counts$mean <- apply(counts[, reference.samples, drop=FALSE], 
                        1, wtd.mean, sample.weights)
   targets <- counts$target
   # exclude probes with all zero counts
-  nonzero.rows <- counts$mean > 0
+  nonzero.rows <- is.finite(counts$mean) & counts$mean > 0
   nonzero.rows.df <- data.frame(target=counts$target, 
                                 nonzero.rows=nonzero.rows)
 
-  counts <- counts[nonzero.rows, ]
+  counts <- counts[nonzero.rows, , drop=FALSE]
+  if (nrow(counts) < 2) {
+    return(data.frame(SAMPLE=character(0), CNV=character(0), INTERVAL=character(0),
+                      KB=numeric(0), CHR=character(0), MID_BP=numeric(0),
+                      TARGETS=character(0), NUM_TARG=numeric(0),
+                      MLCN=numeric(0), Q_SOME=numeric(0), stringsAsFactors=FALSE))
+  }
   # get the distances between consecutive probes
   distances <- GetDistances(counts)
   # estimate the read count variance at each probe
@@ -371,9 +394,11 @@ GenotypeCNVs <- function(xcnvs, sample.name, counts, p=1e-08, Tnum=6,
     unmodified.likelihood <- likelihoods[2]
     # Probability of not having a duplication in the interval
     Prob.No.Duplication <- exp(modified.likelihood - unmodified.likelihood)
-    # Check if probabilities greater than 1 are numerical error or bug
+    # Clamp probability to [0, 1 - 1e-10] to avoid NaN/Inf from floating-point overshoot
     Phred <- function(prob){
-      return(round(min(99, -10 * log10(1 - prob))))
+      if (!is.finite(prob)) return(0)
+      prob <- min(max(prob, 0), 1 - 1e-10)
+      return(round(min(99, max(0, -10 * log10(1 - prob)))))
     }
     qualities[i, "NQDel"] <- Phred(Prob.No.Deletion)       
     qualities[i, "SQDel"] <- Phred(Prob.No.Duplication - Prob.All.Normal)
@@ -411,7 +436,8 @@ GetDistances <- function(counts){
 #     modeling variance against mean and GC content.
 EstimateVariance <- function(counts, ref.sample.names, sample.weights){
   library(Hmisc)
-  counts$var <- apply(counts[, ref.sample.names], 1, wtd.var, sample.weights, normwt=T)
+  counts$var <- apply(counts[, ref.sample.names, drop=FALSE], 1, wtd.var, sample.weights, normwt=T)
+  counts$var[!is.finite(counts$var) | counts$var < 0] <- 0
   set.seed(1)
   counts.subset <- counts[sample(nrow(counts), min(36000, nrow(counts))), ]
   library(mgcv)
@@ -457,8 +483,8 @@ EmissionProbs <- function(test.counts, target.means,
     mu=state.target.means[, 3],
     size=size.dup, log=T)
   emission.probs[, "target"] <- targets
-  # some values may be infinite as a result of extreme read count
-  row.all.inf <- which(apply(emission.probs, 1, function(x){all(is.infinite(x))}))
+  # some values may be infinite as a result of extreme read count (check emission columns 2:4 only, not finite target col 1)
+  row.all.inf <- which(apply(emission.probs[, 2:4, drop=FALSE], 1, function(x){all(is.infinite(x) | is.na(x))}))
   if (length(row.all.inf) > 0){
     for (i in row.all.inf){
       if (test.counts[i] >= state.target.means[i, 3]){
@@ -700,7 +726,8 @@ PrintCNVs <- function(test.sample.name, viterbi.state,
   if (num.deletions == 0 & num.duplications == 0){
     df <- data.frame(SAMPLE=character(0), CNV=character(0), INTERVAL=character(0), 
                      KB=numeric(0), CHR=character(0), 
-                     MID_BP=numeric(), TARGETS=character(0), NUM_TARG=numeric(0), Q_SOME=numeric(0), MLCN=numeric(0))
+                     MID_BP=numeric(0), TARGETS=character(0), NUM_TARG=numeric(0),
+                     MLCN=numeric(0), Q_SOME=numeric(0), stringsAsFactors=FALSE)
     return(df)
   }
   if (num.deletions > 0 & num.duplications > 0){

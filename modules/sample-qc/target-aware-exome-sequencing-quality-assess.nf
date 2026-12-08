@@ -47,18 +47,12 @@ params.target_bed     = params.get('target_bed', null) // Path to your exome kit
 params.mapq_threshold = params.get('mapq_threshold', 20)
 params.threads        = params.get('threads', 4)
 
-// Early Validation
-def cram_files = file("${params.input_dir}/*.cram")
-if (cram_files.size() > 0 && !params.ref_genome) {
-    error "ERROR: CRAM files found in '${params.input_dir}', but no reference genome was provided. Please supply it using --ref_genome <path/to/fasta>"
-}
-
 /* * PROCESS 1: Handle BAM files (Samtools metrics)
  */
 process SAMTOOLS_QC_BAM {
     tag "$bam_file.name"
     label 'samtools'
-    publishDir "${params.output_dir}/samtools_metrics", mode: 'copy'
+    publishDir "${params.output_dir}/samtools_metrics", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     path bam_file
@@ -75,7 +69,9 @@ process SAMTOOLS_QC_BAM {
 
     script:
     def prefix = bam_file.baseName
-    def bed_arg = params.target_bed ? "-b ${target_bed}" : ""
+    def has_bed = target_bed && !(target_bed instanceof List && target_bed.isEmpty()) && target_bed.name != 'NO_BED'
+    // Use -a -b when target BED is staged so 0x uncovered target bases are included in breadth and mean depth
+    def depth_arg = has_bed ? "-a -b ${target_bed}" : ""
     """
     set -euo pipefail
 
@@ -97,8 +93,8 @@ process SAMTOOLS_QC_BAM {
     # 4. Idxstats: Map reads per chromosome
     samtools idxstats ${bam_file} > ${prefix}.idxstats
 
-    # 5. On-Target Coverage Calculation (Only looks at target regions if BED is provided)
-    samtools depth ${bed_arg} ${bam_file} | awk '
+    # 5. On-Target Coverage Calculation (includes 0x bases when target BED is provided via -a -b)
+    samtools depth ${depth_arg} ${bam_file} | awk '
     {
         sum += \$3;
         if(\$3 >= 1)  c1++;
@@ -121,7 +117,7 @@ process SAMTOOLS_QC_BAM {
     }' > ${prefix}.coverage_summary
 
     # 5b. Read-Length Uniformity Audit (Verifies upstream length-preserving FASTQ pre-processing)
-    grep '^RL' ${prefix}.stats | awk '
+    { grep '^RL' ${prefix}.stats || true; } | awk '
     {
         len = \$2; count = \$3;
         sum += len * count;
@@ -139,13 +135,13 @@ process SAMTOOLS_QC_BAM {
         }
     }' >> ${prefix}.coverage_summary
 
-    # 6. Per-Probe/Interval Depth Calculation (using samtools bedcov)
-    if [ -f "${target_bed}" ]; then
+    # 6. Per-Probe/Interval Depth Calculation (using samtools bedcov; column 4 is BED name on BED4/BED6)
+    if [ "${has_bed}" = "true" ] && [ -f "${target_bed}" ]; then
         echo -e "Chr\\tStart\\tEnd\\tProbe_ID\\tTotal_Per_Base_Depth\\tAverage_Probe_Depth" > ${prefix}.per_probe_depth.txt
         samtools bedcov ${target_bed} ${bam_file} | awk -F'\\t' '
         {
             len = \$3 - \$2;
-            probe_id = (NF >= 5) ? \$(NF-1) : \$1 ":" \$2 "-" \$3;
+            probe_id = (NF >= 5 && \$4 != "") ? \$4 : \$1 ":" \$2 "-" \$3;
             tot_depth = \$NF;
             avg_depth = (len > 0) ? tot_depth / len : 0;
             print \$1 "\\t" \$2 "\\t" \$3 "\\t" probe_id "\\t" tot_depth "\\t" avg_depth
@@ -169,7 +165,7 @@ process SAMTOOLS_QC_BAM {
 process SAMTOOLS_QC_CRAM {
     tag "$cram_file.name"
     label 'samtools'
-    publishDir "${params.output_dir}/samtools_metrics", mode: 'copy'
+    publishDir "${params.output_dir}/samtools_metrics", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     path cram_file
@@ -187,7 +183,8 @@ process SAMTOOLS_QC_CRAM {
 
     script:
     def prefix = cram_file.baseName
-    def bed_arg = params.target_bed ? "-b ${target_bed}" : ""
+    def has_bed = target_bed && !(target_bed instanceof List && target_bed.isEmpty()) && target_bed.name != 'NO_BED'
+    def depth_arg = has_bed ? "-a -b ${target_bed}" : ""
     """
     set -euo pipefail
 
@@ -202,7 +199,7 @@ process SAMTOOLS_QC_CRAM {
     samtools stats -@ ${task.cpus} --reference ${ref_fasta} ${cram_file} > ${prefix}.stats
     samtools idxstats ${cram_file} > ${prefix}.idxstats
 
-    samtools depth ${bed_arg} --reference ${ref_fasta} ${cram_file} | awk '
+    samtools depth ${depth_arg} --reference ${ref_fasta} ${cram_file} | awk '
     {
         sum += \$3;
         if(\$3 >= 1)  c1++;
@@ -225,7 +222,7 @@ process SAMTOOLS_QC_CRAM {
     }' > ${prefix}.coverage_summary
 
     # 5b. Read-Length Uniformity Audit (Verifies upstream length-preserving FASTQ pre-processing)
-    grep '^RL' ${prefix}.stats | awk '
+    { grep '^RL' ${prefix}.stats || true; } | awk '
     {
         len = \$2; count = \$3;
         sum += len * count;
@@ -243,12 +240,12 @@ process SAMTOOLS_QC_CRAM {
         }
     }' >> ${prefix}.coverage_summary
 
-    if [ -f "${target_bed}" ]; then
+    if [ "${has_bed}" = "true" ] && [ -f "${target_bed}" ]; then
         echo -e "Chr\\tStart\\tEnd\\tProbe_ID\\tTotal_Per_Base_Depth\\tAverage_Probe_Depth" > ${prefix}.per_probe_depth.txt
         samtools bedcov --reference ${ref_fasta} ${target_bed} ${cram_file} | awk -F'\\t' '
         {
             len = \$3 - \$2;
-            probe_id = (NF >= 5) ? \$(NF-1) : \$1 ":" \$2 "-" \$3;
+            probe_id = (NF >= 5 && \$4 != "") ? \$4 : \$1 ":" \$2 "-" \$3;
             tot_depth = \$NF;
             avg_depth = (len > 0) ? tot_depth / len : 0;
             print \$1 "\\t" \$2 "\\t" \$3 "\\t" probe_id "\\t" tot_depth "\\t" avg_depth
@@ -271,7 +268,7 @@ process SAMTOOLS_QC_CRAM {
 process QUALIMAP {
     tag "$alignment_file.name"
     label 'qualimap'
-    publishDir "${params.output_dir}/qualimap_results", mode: 'copy'
+    publishDir "${params.output_dir}/qualimap_results", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     tuple path(alignment_file), path(index_file)
@@ -282,8 +279,8 @@ process QUALIMAP {
 
     script:
     prefix = alignment_file.baseName
-    // If BED is provided, we tell Qualimap to use it as a target design region
-    def gff_arg = params.target_bed ? "-gff ${target_bed}" : ""
+    def has_bed = target_bed && !(target_bed instanceof List && target_bed.isEmpty()) && target_bed.name != 'NO_BED'
+    def gff_arg = has_bed ? "-gff ${target_bed}" : ""
     """
     export JAVA_OPTS="-Xmx6G"
 
@@ -300,7 +297,7 @@ process QUALIMAP {
  */
 process MULTIQC {
     label 'multiqc'
-    publishDir "${params.output_dir}/multiqc_report", mode: 'copy'
+    publishDir "${params.output_dir}/multiqc_report", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     path qc_files
@@ -315,36 +312,45 @@ process MULTIQC {
     """
 }
 
-/* * PROCESS 5: Infer Sex and Ploidy
+/* * PROCESS 5: Infer Sex and Ploidy (Target-Footprint Normalised Eq. 3.8)
  */
 process INFER_SEX_AND_PLOIDY {
     label 'pysam'
-    publishDir "${params.output_dir ?: params.outdir + '/qc_results'}/sex_and_ploidy", mode: 'copy', overwrite: true
+    publishDir "${params.output_dir ?: params.outdir + '/qc_results'}/sex_and_ploidy", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path idxstats_files
+    path probe_depth_files
+    path target_bed
 
     output:
     path "cohort_sex_and_ploidy.tsv", emit: sex_table
     path "clamms_sexinfo.tsv", emit: clamms_sexinfo
 
     script:
+    def has_bedcov = probe_depth_files && !(probe_depth_files instanceof List && probe_depth_files.isEmpty())
+    def has_bed    = target_bed && !(target_bed instanceof List && target_bed.isEmpty()) && target_bed.name != 'NO_BED'
+    def bedcov_arg = has_bedcov ? "--bedcov-files ${probe_depth_files}" : ""
+    def bed_arg    = has_bed ? "--target-bed ${target_bed}" : ""
     """
     python3 ${projectDir}/bin/infer_sex_and_ploidy.py \\
         --idxstats-files ${idxstats_files} \\
+        ${bedcov_arg} \\
+        ${bed_arg} \\
         --output-tsv cohort_sex_and_ploidy.tsv \\
         --clamms-sexinfo clamms_sexinfo.tsv
     """
 }
 
-/* * PROCESS 6: Reference-Free Contamination Estimator
+/* * PROCESS 6: Polymorphic-Locus Contamination Estimator (stages alignments + .bai/.crai indices)
  */
 process ESTIMATE_CONTAMINATION {
     label 'pysam'
-    publishDir "${params.output_dir ?: params.outdir + '/qc_results'}/contamination", mode: 'copy', overwrite: true
+    publishDir "${params.output_dir ?: params.outdir + '/qc_results'}/contamination", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path alignments
+    path alignment_indices
     path target_bed
     path ref_fasta
 
@@ -352,11 +358,14 @@ process ESTIMATE_CONTAMINATION {
     path "cohort_contamination_estimates.tsv", emit: contamination_report
 
     script:
-    def ref_arg = (ref_fasta && ref_fasta.name != 'NO_REF_GENOME' && ref_fasta.exists()) ? "--ref-fasta ${ref_fasta}" : ""
+    def has_bed = target_bed && !(target_bed instanceof List && target_bed.isEmpty()) && target_bed.name != 'NO_BED'
+    def bed_arg = has_bed ? "--target-bed ${target_bed}" : ""
+    def has_ref = ref_fasta && !(ref_fasta instanceof List && ref_fasta.isEmpty()) && ref_fasta.name != 'NO_REF_GENOME'
+    def ref_arg = has_ref ? "--ref-fasta ${ref_fasta}" : ""
     """
     python3 ${projectDir}/bin/estimate_contamination.py \\
         --bam-files ${alignments} \\
-        --target-bed ${target_bed} \\
+        ${bed_arg} \\
         ${ref_arg} \\
         --output-tsv cohort_contamination_estimates.tsv
     """
@@ -365,6 +374,12 @@ process ESTIMATE_CONTAMINATION {
 /* * WORKFLOW
  */
 workflow {
+    // Scoped CRAM reference validation (runs only when this standalone QC workflow is executed)
+    def cram_files = file("${params.input_dir}/*.cram")
+    if (cram_files.size() > 0 && !params.ref_genome) {
+        error "ERROR: CRAM files found in '${params.input_dir}', but no reference genome was provided. Please supply it using --ref_genome <path/to/fasta>"
+    }
+
     input_ch = Channel.fromPath("${params.input_dir}/*.{bam,cram}")
 
     input_ch.branch {
@@ -372,13 +387,13 @@ workflow {
         crams: it.name.endsWith('.cram')
     }.set { branched_files }
 
-    // Channel for optional target bed file
+    // Channel for optional target bed file and reference FASTA (use [] instead of nonexistent sentinel files)
     bed_ch = params.target_bed ? Channel.fromPath(params.target_bed).collect() : Channel.value([])
     ref_ch = params.ref_genome ? Channel.fromPath(params.ref_genome).collect() : Channel.value([])
 
     // Execute BAM pipeline
     SAMTOOLS_QC_BAM(branched_files.bams, bed_ch)
-    
+
     // Execute CRAM pipeline
     if (params.ref_genome) {
         SAMTOOLS_QC_CRAM(branched_files.crams, ref_ch, bed_ch)
@@ -395,12 +410,14 @@ workflow {
 
     MULTIQC(all_qc_metrics)
 
-    // Execute automated sex & ploidy inference from idxstats
+    // Execute automated target-aware sex & ploidy inference using per_probe_depth + idxstats + target_bed
     idxstats_ch = SAMTOOLS_QC_BAM.out.idxstats.mix(params.ref_genome ? SAMTOOLS_QC_CRAM.out.idxstats : Channel.empty()).collect()
-    INFER_SEX_AND_PLOIDY(idxstats_ch)
+    probe_depth_ch = SAMTOOLS_QC_BAM.out.probe_depth.mix(params.ref_genome ? SAMTOOLS_QC_CRAM.out.probe_depth : Channel.empty()).collect().ifEmpty([])
+    INFER_SEX_AND_PLOIDY(idxstats_ch, probe_depth_ch, bed_ch)
 
-    // Execute automated reference-free contamination estimator across all BAMs and CRAMs
-    all_alignments = branched_files.bams.mix(branched_files.crams).collect()
-    ref_contam_ch = params.ref_genome ? ref_ch : Channel.value(file("NO_REF_GENOME"))
-    ESTIMATE_CONTAMINATION(all_alignments, bed_ch, ref_contam_ch)
+    // Execute automated contamination estimator with BOTH alignments and their staged .bai/.crai indices
+    all_indexed = SAMTOOLS_QC_BAM.out.bam_and_index.mix(params.ref_genome ? SAMTOOLS_QC_CRAM.out.cram_and_index : Channel.empty())
+    all_alignments = all_indexed.map { aln, idx -> aln }.collect()
+    all_indices    = all_indexed.map { aln, idx -> idx }.collect()
+    ESTIMATE_CONTAMINATION(all_alignments, all_indices, bed_ch, ref_ch)
 }

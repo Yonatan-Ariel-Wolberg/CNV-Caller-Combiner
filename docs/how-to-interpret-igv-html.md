@@ -128,7 +128,7 @@ Use the following step-by-step checklist to review and sign off on variants:
 
 1. **Single-Exon Deletions with No Split Reads**:
    - In exome sequencing, breakpoints frequently fall in deep intronic regions not captured by the probes. A true single-exon deletion may therefore lack split reads in the BAM.
-   - **Resolution**: Cross-reference with the [SeeNV Infographic](file:///home/ywolberg/CNV-Caller-Combiner/docs/how-to-interpret-seenv-png.md) to confirm whether the exon's normalized read depth is significantly depleted compared to the remaining 89 cohort samples.
+   - **Resolution**: Cross-reference with the [SeeNV Infographic](how-to-interpret-seenv-png.md) to confirm whether the exon's normalized read depth is significantly depleted compared to the remaining 89 cohort samples.
 
 2. **Extreme GC Content**:
    - Exons with $>75\%$ GC or $<25\%$ GC often suffer from PCR amplification dropouts.

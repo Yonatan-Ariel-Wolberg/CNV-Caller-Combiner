@@ -69,8 +69,8 @@ class TestDragenWorkflowCountValidation:
         """The DRAGEN workflow must collect and validate the input channel size."""
         content = _load_module()
         wf_block = _extract_workflow_block(content)
-        assert '.collect()' in wf_block, (
-            "The DRAGEN workflow must call .collect() on cram_ch to gather all "
+        assert '.collect()' in wf_block or '.toList()' in wf_block, (
+            "The DRAGEN workflow must call .collect() or .toList() on cram_ch to gather all "
             "samples before validating the minimum count requirement."
         )
 
@@ -101,8 +101,10 @@ class TestDragenWorkflowCountValidation:
         content = _load_module()
         wf_block = _extract_workflow_block(content)
         collect_pos = wf_block.find('.collect()')
+        if collect_pos == -1:
+            collect_pos = wf_block.find('.toList()')
         upload_pos = wf_block.find('UPLOAD_CRAM_FILES')
-        assert collect_pos != -1, ".collect() not found in DRAGEN workflow"
+        assert collect_pos != -1, ".collect() or .toList() not found in DRAGEN workflow"
         assert upload_pos != -1, "UPLOAD_CRAM_FILES not found in DRAGEN workflow"
         assert collect_pos < upload_pos, (
             "The sample count validation must appear before UPLOAD_CRAM_FILES "

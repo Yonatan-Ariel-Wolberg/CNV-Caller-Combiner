@@ -5,10 +5,15 @@
 #              Provides 'icav2' binary for cloud orchestration and data transfer.
 # Base Image:  Ubuntu 24.04 LTS (Noble Numbat)
 # Security:    Runs as non-root user (appuser, UID/GID 10001) per CIS benchmarks,
-#              minimal attack surface with --no-install-recommends, clean package caches.
+#              minimal attack surface with --no-install-recommends, strict 0700
+#              credential directory permissions, optional SHA-256 verification.
 # ==============================================================================
 
 FROM ubuntu:24.04
+
+# Optional SHA-256 checksum build argument for supply-chain verification of ica-linux-amd64.zip
+ARG ICA_CLI_VERSION=2.43.0
+ARG ICA_CLI_SHA256=""
 
 # Use bash with pipefail for robust error handling during build
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -33,17 +38,21 @@ LABEL org.opencontainers.image.title="icav2-cli" \
       about.license="Proprietary/Illumina" \
       about.tags="genomics, cloud, illumina"
 
-# Install system dependencies, download target release of icav2 CLI,
-# extract binary to /usr/local/bin/icav2, set permissions, create non-root user,
-# and purge temporary build packages, caches, and curl to minimize CVE footprint.
+# Install system dependencies, download pinned release of icav2 CLI,
+# verify SHA-256 checksum when supplied via --build-arg ICA_CLI_SHA256=<hex>,
+# install binary, create non-root user with 0700 .icav2 permissions, and purge build tools.
 RUN apt-get update \
-    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         curl \
         jq \
         ca-certificates \
         unzip \
-    && curl -fsSL "https://stratus-documentation-us-east-1-public.s3.amazonaws.com/cli/2.43.0/ica-linux-amd64.zip" -o /tmp/ica.zip \
+    && curl -fsSL "https://stratus-documentation-us-east-1-public.s3.amazonaws.com/cli/${ICA_CLI_VERSION}/ica-linux-amd64.zip" -o /tmp/ica.zip \
+    && if [ -n "${ICA_CLI_SHA256}" ]; then \
+           echo "${ICA_CLI_SHA256}  /tmp/ica.zip" | sha256sum -c -; \
+       else \
+           sha256sum /tmp/ica.zip; \
+       fi \
     && unzip /tmp/ica.zip -d /tmp \
     && mv /tmp/linux-amd64/icav2 /usr/local/bin/icav2 \
     && chmod 0755 /usr/local/bin/icav2 \
@@ -54,7 +63,8 @@ RUN apt-get update \
     && groupadd -g 10001 appuser \
     && useradd -u 10001 -g 10001 -m -s /bin/bash appuser \
     && mkdir -p /home/appuser/.icav2 \
-    && chmod -R 0777 /home/appuser/.icav2 \
+    && chown -R 10001:10001 /home/appuser/.icav2 \
+    && chmod 0700 /home/appuser/.icav2 \
     && /usr/local/bin/icav2 --help > /dev/null
 
 # Working directory
@@ -65,4 +75,3 @@ USER 10001:10001
 
 # Default command displays usage help
 CMD ["icav2", "--help"]
-

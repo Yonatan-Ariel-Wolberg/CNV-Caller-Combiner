@@ -1,0 +1,55 @@
+Config_ID	Cohort	Population	Pipeline_Name	Pipeline_Type	Callers	Subset_Size	Min_K	Target_BED	Filtering_Profile	Merger
+1	1000 Genomes Project (1KGP)	YRI	CANOES	Standalone Caller	CANOES	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+2	1000 Genomes Project (1KGP)	YRI	CLAMMS	Standalone Caller	CLAMMS	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+3	1000 Genomes Project (1KGP)	YRI	XHMM	Standalone Caller	XHMM	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+4	1000 Genomes Project (1KGP)	YRI	CNVkit	Standalone Caller	CNVkit	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+5	1000 Genomes Project (1KGP)	YRI	GATK-gCNV	Standalone Caller	GATK-gCNV	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+6	1000 Genomes Project (1KGP)	YRI	ExomeDepth	Standalone Caller	ExomeDepth	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+7	1000 Genomes Project (1KGP)	YRI	Optimal Quadrumvirate (k>=2)	Consensus Ensemble	CANOES,CNVkit,GATK-gCNV,ExomeDepth	4	2	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+8	1000 Genomes Project (1KGP)	YRI	6-Caller Union (k>=1)	Full Exploratory Union	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+9	1000 Genomes Project (1KGP)	YRI	6-Caller Union + CatBoost (Pathway B)	Machine Learning Prioritisation	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+10	1000 Genomes Project (1KGP)	ESN	CANOES	Standalone Caller	CANOES	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+11	1000 Genomes Project (1KGP)	ESN	CLAMMS	Standalone Caller	CLAMMS	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+12	1000 Genomes Project (1KGP)	ESN	XHMM	Standalone Caller	XHMM	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+13	1000 Genomes Project (1KGP)	ESN	CNVkit	Standalone Caller	CNVkit	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+14	1000 Genomes Project (1KGP)	ESN	GATK-gCNV	Standalone Caller	GATK-gCNV	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+15	1000 Genomes Project (1KGP)	ESN	ExomeDepth	Standalone Caller	ExomeDepth	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+16	1000 Genomes Project (1KGP)	ESN	Optimal Quadrumvirate (k>=2)	Consensus Ensemble	CANOES,CNVkit,GATK-gCNV,ExomeDepth	4	2	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+17	1000 Genomes Project (1KGP)	ESN	6-Caller Union (k>=1)	Full Exploratory Union	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+18	1000 Genomes Project (1KGP)	ESN	6-Caller Union + CatBoost (Pathway B)	Machine Learning Prioritisation	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+19	1000 Genomes Project (1KGP)	LWK	CANOES	Standalone Caller	CANOES	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+20	1000 Genomes Project (1KGP)	LWK	CLAMMS	Standalone Caller	CLAMMS	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+21	1000 Genomes Project (1KGP)	LWK	XHMM	Standalone Caller	XHMM	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+22	1000 Genomes Project (1KGP)	LWK	CNVkit	Standalone Caller	CNVkit	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+23	1000 Genomes Project (1KGP)	LWK	GATK-gCNV	Standalone Caller	GATK-gCNV	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+24	1000 Genomes Project (1KGP)	LWK	ExomeDepth	Standalone Caller	ExomeDepth	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+25	1000 Genomes Project (1KGP)	LWK	Optimal Quadrumvirate (k>=2)	Consensus Ensemble	CANOES,CNVkit,GATK-gCNV,ExomeDepth	4	2	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+26	1000 Genomes Project (1KGP)	LWK	6-Caller Union (k>=1)	Full Exploratory Union	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+27	1000 Genomes Project (1KGP)	LWK	6-Caller Union + CatBoost (Pathway B)	Machine Learning Prioritisation	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+28	1000 Genomes Project (1KGP)	GWD	CANOES	Standalone Caller	CANOES	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+29	1000 Genomes Project (1KGP)	GWD	CLAMMS	Standalone Caller	CLAMMS	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+30	1000 Genomes Project (1KGP)	GWD	XHMM	Standalone Caller	XHMM	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+31	1000 Genomes Project (1KGP)	GWD	CNVkit	Standalone Caller	CNVkit	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+32	1000 Genomes Project (1KGP)	GWD	GATK-gCNV	Standalone Caller	GATK-gCNV	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+33	1000 Genomes Project (1KGP)	GWD	ExomeDepth	Standalone Caller	ExomeDepth	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+34	1000 Genomes Project (1KGP)	GWD	Optimal Quadrumvirate (k>=2)	Consensus Ensemble	CANOES,CNVkit,GATK-gCNV,ExomeDepth	4	2	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+35	1000 Genomes Project (1KGP)	GWD	6-Caller Union (k>=1)	Full Exploratory Union	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+36	1000 Genomes Project (1KGP)	GWD	6-Caller Union + CatBoost (Pathway B)	Machine Learning Prioritisation	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+37	1000 Genomes Project (1KGP)	MSL	CANOES	Standalone Caller	CANOES	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+38	1000 Genomes Project (1KGP)	MSL	CLAMMS	Standalone Caller	CLAMMS	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+39	1000 Genomes Project (1KGP)	MSL	XHMM	Standalone Caller	XHMM	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+40	1000 Genomes Project (1KGP)	MSL	CNVkit	Standalone Caller	CNVkit	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+41	1000 Genomes Project (1KGP)	MSL	GATK-gCNV	Standalone Caller	GATK-gCNV	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+42	1000 Genomes Project (1KGP)	MSL	ExomeDepth	Standalone Caller	ExomeDepth	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+43	1000 Genomes Project (1KGP)	MSL	Optimal Quadrumvirate (k>=2)	Consensus Ensemble	CANOES,CNVkit,GATK-gCNV,ExomeDepth	4	2	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+44	1000 Genomes Project (1KGP)	MSL	6-Caller Union (k>=1)	Full Exploratory Union	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+45	1000 Genomes Project (1KGP)	MSL	6-Caller Union + CatBoost (Pathway B)	Machine Learning Prioritisation	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+46	1000 Genomes Project (1KGP)	Combined (All AFR)	CANOES	Standalone Caller	CANOES	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+47	1000 Genomes Project (1KGP)	Combined (All AFR)	CLAMMS	Standalone Caller	CLAMMS	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+48	1000 Genomes Project (1KGP)	Combined (All AFR)	XHMM	Standalone Caller	XHMM	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+49	1000 Genomes Project (1KGP)	Combined (All AFR)	CNVkit	Standalone Caller	CNVkit	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+50	1000 Genomes Project (1KGP)	Combined (All AFR)	GATK-gCNV	Standalone Caller	GATK-gCNV	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+51	1000 Genomes Project (1KGP)	Combined (All AFR)	ExomeDepth	Standalone Caller	ExomeDepth	1	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+52	1000 Genomes Project (1KGP)	Combined (All AFR)	Optimal Quadrumvirate (k>=2)	Consensus Ensemble	CANOES,CNVkit,GATK-gCNV,ExomeDepth	4	2	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+53	1000 Genomes Project (1KGP)	Combined (All AFR)	6-Caller Union (k>=1)	Full Exploratory Union	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari
+54	1000 Genomes Project (1KGP)	Combined (All AFR)	6-Caller Union + CatBoost (Pathway B)	Machine Learning Prioritisation	CANOES,CLAMMS,XHMM,CNVkit,GATK-gCNV,ExomeDepth	6	1	20130108.exome.targets.hg38.merged.bed	Balanced	Truvari

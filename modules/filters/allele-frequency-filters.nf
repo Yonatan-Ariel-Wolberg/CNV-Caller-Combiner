@@ -14,20 +14,21 @@ nextflow.enable.dsl=2
  * to ultra-rare frequencies (AF <= 1% or private singletons).
  *
  * This module executes two complementary filtering regimes:
- *   1. Adaptive Cohort-Size Dependent Internal Allele Frequency (AF_internal^thresh(N)):
- *      Applying a fixed static percentage (e.g. 1%) across variable cohort sizes introduces severe
- *      discretization artifacts: in small cohorts (N=20), a single heterozygous carrier (AC=1) has
- *      an allele frequency of 1/(2*20) = 2.5% > 1%, meaning a rigid 1% filter paradoxically destroys
- *      genuine private singletons!
- *      To solve this, our adaptive gating function scales with cohort size N:
- *          K_allowed(N) = 1 (if N < 30); max(1, floor(0.05 * N)) (if 30 <= N < 100); max(2, floor(0.01 * N)) (if N >= 100)
- *          AF_internal^thresh(N) = K_allowed(N) / (2 * N)
- *      This preserves singletons in small cohorts while enforcing strict rarity (<0.5%) in large cohorts.
+ *   1. Monotonic Unaffected-Control Internal Allele Frequency (Equation 7.2 & Equation 7.3):
+ *      Applies a globally monotonic, non-decreasing, singleton-preserving ceiling:
+ *          K_allowed(N_ref; alpha) = max(1, floor(alpha * N_ref))
+ *      Computed strictly on unaffected controls / unrelated parental founders when --pedigree or
+ *      --control_samples is supplied (preventing recurrent pathogenic microdeletions such as
+ *      22q11.2del in affected probands from being falsely discarded), with sex-stratified
+ *      non-PAR allele numbers AN_chrX = M + 2*F and AN_chrY = M (excluding female chrY artifacts).
  *   2. Multi-Population Maximum Allele Frequency (AF_POPMAX <= 1%):
  *      Cross-references external population reference catalogs (gnomAD-SV, 1000 Genomes, H3Africa)
- *      and decomposes them into constituent ancestral subpopulations (AFR, NFE, SAS, EAS, AMR, etc.).
- *      Variants exceeding 1% in ANY subpopulation are flagged with their exact exclusion driver
- *      (e.g., 'gnomAD_AFR (AF=0.065 > 0.010)') and segregated into benign polymorphic baselines.
+ *      with bilateral reciprocal overlap (min(ro1, ro2) >= 50%) and strict SVTYPE concordance
+ *      (DEL<->DEL/LOSS, DUP<->DUP/GAIN).
+ *   3. Exact Variant-Key VCF Filtering (Stage 13b):
+ *      Filters the cohort VCF strictly by exact passing variant keys (CHROM, POS, END, SVTYPE) in
+ *      Python/pysam, guaranteeing zero record duplication and zero leakage of excluded common or
+ *      opposite-SVTYPE overlapping variants.
  * =================================================================================================
  */
 
@@ -35,65 +36,144 @@ nextflow.enable.dsl=2
 // PARAMETERS FOR ALLELE FREQUENCY FILTERS
 // =====================================================================================
 
-params.total_samples        = 90
-params.max_af               = 0.05
-params.max_pop_af           = 0.01
-params.pop_tracks           = null // Flexible string: "AFR=/path/afr.bed,NFE=/path/nfe.bed,..."
-params.pop_tracks_manifest  = null // Manifest TSV/CSV: subpopulation_name, track_path
-params.pop_vcf              = null // Multi-population VCF (e.g. gnomAD-SV)
-params.gnomad_afr           = null
-params.thousand_g_lwk       = null
-params.gnomad_nfe           = null
-params.gnomad_sas           = null
-params.gnomad_eas           = null
-params.gnomad_amr           = null
-params.gnomad_fin           = null
-params.gnomad_mid           = null
-params.gnomad_asj           = null
+params.total_samples          = null // Dynamically derived from samplesheet/cohort when null
+params.total_control_samples  = null
+params.max_af                 = 0.01
+params.max_pop_af             = 0.01
+params.min_pop_overlap        = 0.50
+params.control_samples        = null
+params.pedigree               = null
+params.sex_info               = null
+params.sexinfo                = null
+params.no_deduplicate_families = false
+params.pop_tracks             = null // Flexible string: "AFR=/path/afr.bed,NFE=/path/nfe.bed,..."
+params.pop_tracks_manifest    = null // Manifest TSV/CSV: subpopulation_name, track_path
+params.pop_vcf                = null // Multi-population VCF (e.g. gnomAD-SV)
+params.pop_vcfs               = null // Comma-separated DB=PATH pairs for reference VCFs
+params.gnomad_afr             = null
+params.thousand_g_lwk         = null
+params.gnomad_nfe             = null
+params.gnomad_sas             = null
+params.gnomad_eas             = null
+params.gnomad_amr             = null
+params.gnomad_fin             = null
+params.gnomad_mid             = null
+params.gnomad_asj             = null
+
+def _collect_staged_file_with_index(String raw_path) {
+    def staged = []
+    if (!raw_path) return staged
+    def f = file(raw_path, checkIfExists: true)
+    staged << f
+    def tbi = file("${raw_path}.tbi")
+    if (tbi.exists()) staged << tbi
+    def csi = file("${raw_path}.csi")
+    if (csi.exists()) staged << csi
+    return staged
+}
 
 process FILTER_RARE_CNVS {
     tag "${run_name}"
-    publishDir "${params.outdir}/consensus_cohort", mode: 'copy'
+    label 'pysam'
+    publishDir "${params.outdir}/consensus_cohort", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     tuple val(run_name), path(cohort_tsv)
+    path control_samples_file
+    path pedigree_file
+    path sex_info_file
+    path pop_manifest_file
+    path pop_files
+    path samplesheet_file
 
     output:
-    tuple val(run_name), path('DDD_Cohort_Rare_CNVs.csv'), path('rare_regions.tsv'), emit: rare_data
-    tuple val(run_name), path('DDD_Cohort_PopMax_Excluded_CNVs.csv'), emit: excluded_data, optional: true
+    tuple val(run_name), path("${params.get('cohort_prefix', 'Cohort')}_Rare_CNVs.csv"), path('rare_regions.tsv'), emit: rare_data
+    tuple val(run_name), path("${params.get('cohort_prefix', 'Cohort')}_PopMax_Excluded_CNVs.csv"), emit: excluded_data, optional: true
 
     script:
-    def pop_args = []
-    if (params.pop_tracks)          pop_args << "--pop-tracks \"${params.pop_tracks}\""
-    if (params.pop_tracks_manifest) pop_args << "--pop-tracks-manifest \"${params.pop_tracks_manifest}\""
-    if (params.pop_vcf)             pop_args << "--pop-vcf \"${params.pop_vcf}\""
-    if (params.gnomad_afr)          pop_args << "--gnomad-afr \"${params.gnomad_afr}\""
-    if (params.thousand_g_lwk)      pop_args << "--thousand-g-lwk \"${params.thousand_g_lwk}\""
-    if (params.gnomad_nfe)          pop_args << "--gnomad-nfe \"${params.gnomad_nfe}\""
-    if (params.gnomad_sas)          pop_args << "--gnomad-sas \"${params.gnomad_sas}\""
-    if (params.gnomad_eas)          pop_args << "--gnomad-eas \"${params.gnomad_eas}\""
-    if (params.gnomad_amr)          pop_args << "--gnomad-amr \"${params.gnomad_amr}\""
-    if (params.gnomad_fin)          pop_args << "--gnomad-fin \"${params.gnomad_fin}\""
-    if (params.gnomad_mid)          pop_args << "--gnomad-mid \"${params.gnomad_mid}\""
-    if (params.gnomad_asj)          pop_args << "--gnomad-asj \"${params.gnomad_asj}\""
-    def pop_args_str = pop_args.join(" ")
+    def prefix       = params.get('cohort_prefix', 'Cohort')
+    def genome_build = params.get('genome_build', params.get('build', 'GRCh38'))
+    def extra_args   = []
+
+    if (params.get('total_samples', null) != null) {
+        extra_args << "--total-samples ${params.total_samples}"
+    }
+    if (samplesheet_file) {
+        extra_args << "--samplesheet \"${samplesheet_file}\""
+    }
+    if (control_samples_file) {
+        extra_args << "--control-samples \"${control_samples_file}\""
+    }
+    if (pedigree_file) {
+        extra_args << "--pedigree \"${pedigree_file}\""
+    }
+    if (params.get('total_control_samples', null) != null) {
+        extra_args << "--total-control-samples ${params.total_control_samples}"
+    }
+    if (sex_info_file) {
+        extra_args << "--sex-info \"${sex_info_file}\""
+    }
+    if (params.get('no_deduplicate_families', false)) {
+        extra_args << "--no-deduplicate-families"
+    }
+    if (pop_manifest_file) {
+        extra_args << "--pop-tracks-manifest \"${pop_manifest_file}\""
+    }
+
+    // Rewrite staged population track/VCF paths to their local staged basenames inside task workdir
+    def stage_basename = { String p -> p ? file(p).name : null }
+    if (params.pop_tracks) {
+        def remapped = params.pop_tracks.toString().split(',').collect { item ->
+            if (item.contains('=')) {
+                def kv = item.split('=', 2)
+                return "${kv[0].trim()}=${stage_basename(kv[1].trim())}"
+            }
+            return item.trim()
+        }.findAll { it }.join(',')
+        if (remapped) extra_args << "--pop-tracks \"${remapped}\""
+    }
+    if (params.pop_vcf) {
+        extra_args << "--pop-vcf \"${stage_basename(params.pop_vcf.toString())}\""
+    }
+    if (params.pop_vcfs) {
+        def remapped_vcfs = params.pop_vcfs.toString().split(',').collect { item ->
+            if (item.contains('=')) {
+                def kv = item.split('=', 2)
+                return "${kv[0].trim()}=${stage_basename(kv[1].trim())}"
+            }
+            return stage_basename(item.trim())
+        }.findAll { it }.join(',')
+        if (remapped_vcfs) extra_args << "--pop-vcfs \"${remapped_vcfs}\""
+    }
+    if (params.gnomad_afr)     extra_args << "--gnomad-afr \"${stage_basename(params.gnomad_afr.toString())}\""
+    if (params.thousand_g_lwk) extra_args << "--thousand-g-lwk \"${stage_basename(params.thousand_g_lwk.toString())}\""
+    if (params.gnomad_nfe)     extra_args << "--gnomad-nfe \"${stage_basename(params.gnomad_nfe.toString())}\""
+    if (params.gnomad_sas)     extra_args << "--gnomad-sas \"${stage_basename(params.gnomad_sas.toString())}\""
+    if (params.gnomad_eas)     extra_args << "--gnomad-eas \"${stage_basename(params.gnomad_eas.toString())}\""
+    if (params.gnomad_amr)     extra_args << "--gnomad-amr \"${stage_basename(params.gnomad_amr.toString())}\""
+    if (params.gnomad_fin)     extra_args << "--gnomad-fin \"${stage_basename(params.gnomad_fin.toString())}\""
+    if (params.gnomad_mid)     extra_args << "--gnomad-mid \"${stage_basename(params.gnomad_mid.toString())}\""
+    if (params.gnomad_asj)     extra_args << "--gnomad-asj \"${stage_basename(params.gnomad_asj.toString())}\""
+
+    def extra_args_str = extra_args.join(" ")
     """
-    python3 "${projectDir}/bin/filter-rare-cnvs-ddduk-90.py" \\
+    python3 "${projectDir}/bin/filter_rare_cnvs.py" \\
         --input-tsv "${cohort_tsv}" \\
-        --output-csv "DDD_Cohort_Rare_CNVs.csv" \\
-        --output-excluded-csv "DDD_Cohort_PopMax_Excluded_CNVs.csv" \\
-        --total-samples ${params.get('total_samples', 90)} \\
-        --max-af ${params.get('max_af', 0.05)} \\
+        --output-csv "${prefix}_Rare_CNVs.csv" \\
+        --output-excluded-csv "${prefix}_PopMax_Excluded_CNVs.csv" \\
+        --max-af ${params.get('max_af', 0.01)} \\
         --max-pop-af ${params.get('max_pop_af', 0.01)} \\
+        --min-pop-overlap ${params.get('min_pop_overlap', 0.50)} \\
+        --genome-build "${genome_build}" \\
         --output-regions "rare_regions.tsv" \\
-        ${pop_args_str}
+        ${extra_args_str}
     """
 }
 
 process FILTER_VCF_BY_RARE_REGIONS {
-    label 'bcftools'
+    label 'pysam'
     tag "${run_name}"
-    publishDir "${params.outdir}/consensus_cohort", mode: 'copy'
+    publishDir "${params.outdir}/consensus_cohort", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     tuple val(run_name), path(merged_vcf), path(rare_regions)
@@ -103,37 +183,84 @@ process FILTER_VCF_BY_RARE_REGIONS {
     tuple val(run_name), path('cohort.internal-af-filtered.catboost-validated.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz.tbi'), emit: rare_tbi
     path('cohort_rare.vcf'), emit: uncompressed_vcf, optional: true
     path('frequency-filtered.cohort.cnv.vcf.gz'), emit: legacy_rare_vcf, optional: true
+    path('frequency-filtered.cohort.cnv.vcf.gz.tbi'), emit: legacy_rare_tbi, optional: true
 
     script:
     def final_name = "cohort.internal-af-filtered.catboost-validated.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"
     """
-    # Sort and compress regions
-    sort -k1,1 -k2,2n ${rare_regions} | bgzip -c > regions.bed.gz
-    tabix -p bed regions.bed.gz
-
-    # Ensure input VCF is indexed for region querying
-    if [ ! -f "${merged_vcf}.tbi" ] && [ ! -f "${merged_vcf}.csi" ]; then
-        tabix -f -p vcf "${merged_vcf}"
-    fi
-
-    # Filter cohort VCF by rare regions, sort to guarantee coordinate order, outputting harmonized bgzipped and tabix-indexed VCF
-    bcftools view -R regions.bed.gz ${merged_vcf} -O u | bcftools sort -O z -o ${final_name}
-    tabix -f -p vcf ${final_name}
-
-    # Backward-compatibility aliases
-    cp ${final_name} frequency-filtered.cohort.cnv.vcf.gz
-    cp ${final_name}.tbi frequency-filtered.cohort.cnv.vcf.gz.tbi
-    bcftools view ${final_name} > cohort_rare.vcf
+    # Exact variant-key (CHROM, POS, END, SVTYPE) filtering in Python/pysam:
+    # avoids both -R multi-query duplication and -T --targets-overlap 1 leakage
+    # of excluded common polymorphisms or opposite-SVTYPE calls.
+    python3 "${projectDir}/bin/filter_rare_cnvs.py" \\
+        --filter-vcf-in "${merged_vcf}" \\
+        --rare-regions-in "${rare_regions}" \\
+        --filter-vcf-out "${final_name}" \\
+        --uncompressed-vcf-out "cohort_rare.vcf" \\
+        --legacy-vcf-out "frequency-filtered.cohort.cnv.vcf.gz"
     """
 }
 
-// Backward-compatibility wrappers for legacy pipelines
+// Backward-compatibility & staging wrappers
 workflow filterRareCnvs {
     take: cohort_ch
     main:
-        FILTER_RARE_CNVS(cohort_ch)
+        def ctrl_ch = Channel.value(params.get('control_samples', null) ? file(params.control_samples, checkIfExists: true) : [])
+        def ped_ch  = Channel.value(params.get('pedigree', null) ? file(params.pedigree, checkIfExists: true) : [])
+        def sex_param = params.get('sex_info', null) ?: params.get('sexinfo', null)
+        def sex_ch  = Channel.value(sex_param ? file(sex_param, checkIfExists: true) : [])
+        def man_ch  = Channel.value(params.get('pop_tracks_manifest', null) ? file(params.pop_tracks_manifest, checkIfExists: true) : [])
+        def ss_param = params.get('samplesheet_bams', null) ?: params.get('samplesheet_crams', null)
+        def ss_ch   = Channel.value(ss_param && file(ss_param).exists() ? file(ss_param) : [])
+
+        def pop_stage_list = []
+        if (params.pop_tracks_manifest) {
+            def mf = file(params.pop_tracks_manifest, checkIfExists: true)
+            def msep = mf.name.toLowerCase().endsWith('.tsv') ? '\t' : ','
+            def saw_data_line = false
+            mf.eachLine { line ->
+                def trimmed = line.trim()
+                if (!trimmed || trimmed.startsWith('#')) return
+                def cols = trimmed.split(msep, -1)
+                if (!saw_data_line) {
+                    saw_data_line = true
+                    def h0 = cols[0].trim().toLowerCase()
+                    if (h0 in ['subpopulation_name', 'population', 'pop', 'name', 'subpop', 'track']) return
+                }
+                if (cols.size() >= 2 && cols[1].trim()) {
+                    pop_stage_list.addAll(_collect_staged_file_with_index(cols[1].trim()))
+                }
+            }
+        }
+        if (params.pop_tracks) {
+            params.pop_tracks.toString().split(',').each { item ->
+                if (item.contains('=')) {
+                    def p = item.split('=', 2)[1].trim()
+                    pop_stage_list.addAll(_collect_staged_file_with_index(p))
+                }
+            }
+        }
+        if (params.pop_vcf) {
+            pop_stage_list.addAll(_collect_staged_file_with_index(params.pop_vcf.toString()))
+        }
+        if (params.pop_vcfs) {
+            params.pop_vcfs.toString().split(',').each { item ->
+                def p = item.contains('=') ? item.split('=', 2)[1].trim() : item.trim()
+                if (p) pop_stage_list.addAll(_collect_staged_file_with_index(p))
+            }
+        }
+        [
+            params.gnomad_afr, params.thousand_g_lwk, params.gnomad_nfe,
+            params.gnomad_sas, params.gnomad_eas, params.gnomad_amr,
+            params.gnomad_fin, params.gnomad_mid, params.gnomad_asj
+        ].each { p ->
+            if (p) pop_stage_list.addAll(_collect_staged_file_with_index(p.toString()))
+        }
+        def pop_files_ch = Channel.value(pop_stage_list ? pop_stage_list.unique() : [])
+
+        FILTER_RARE_CNVS(cohort_ch, ctrl_ch, ped_ch, sex_ch, man_ch, pop_files_ch, ss_ch)
     emit:
-        rare_data = FILTER_RARE_CNVS.out.rare_data
+        rare_data     = FILTER_RARE_CNVS.out.rare_data
+        excluded_data = FILTER_RARE_CNVS.out.excluded_data
 }
 
 workflow filterVcfByRareRegions {

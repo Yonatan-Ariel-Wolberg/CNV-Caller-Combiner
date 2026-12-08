@@ -19,7 +19,7 @@ nextflow.enable.dsl=2
 process REFINE_CONSENSUS_BREAKPOINTS {
     tag "$sample_id"
     label 'pysam'
-    publishDir "${params.outdir}/consensus_refined", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/consensus_refined", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     // Tuple channel containing sample identifier, depth consensus VCF+index, and SV assembly VCF+index
@@ -46,18 +46,29 @@ process REFINE_CONSENSUS_BREAKPOINTS {
     """
 }
 
-// Subworkflow entry point: pairs sample channels and routes to refinement engine
+// Subworkflow entry point: pairs sample channels with zero-attrition passthrough
 workflow RUN_BREAKPOINT_REFINEMENT {
     take:
     consensus_vcf_ch // Asynchronous input channel: [sample_id, vcf, tbi]
     sv_vcf_ch        // Asynchronous input channel: [sample_id, sv_vcf, sv_tbi]
 
     main:
-    // Perform inner join on sample_id to pair depth consensus with corresponding SV breakends
-    paired_ch = consensus_vcf_ch.join(sv_vcf_ch)
-    REFINE_CONSENSUS_BREAKPOINTS(paired_ch)
+    // Left outer join (remainder: true) preserves 100% of consensus samples:
+    // samples with matching SV breakends are refined; samples lacking SV VCFs pass through unchanged.
+    joined_ch = consensus_vcf_ch
+        .join(sv_vcf_ch, remainder: true)
+        .filter { item -> item.size() >= 3 && item[1] != null }
+        .branch { item ->
+            matched: item.size() >= 5 && item[3] != null && item[4] != null
+                return [item[0], item[1], item[2], item[3], item[4]]
+            unmatched: true
+                return [item[0], item[1], item[2]]
+        }
+
+    REFINE_CONSENSUS_BREAKPOINTS(joined_ch.matched)
+    all_refined_ch = REFINE_CONSENSUS_BREAKPOINTS.out.refined_vcf.mix(joined_ch.unmatched)
 
     emit:
-    refined_vcf = REFINE_CONSENSUS_BREAKPOINTS.out.refined_vcf
+    refined_vcf = all_refined_ch
     summary     = REFINE_CONSENSUS_BREAKPOINTS.out.summary
 }

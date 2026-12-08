@@ -1,39 +1,33 @@
 # Truvari (Structural Variant Comparison and Benchmarking Engine)
 
-## 1. Methodology & Algorithm
-**Truvari** is a benchmark-grade structural variant comparison framework that incorporates geometric reciprocal overlap and sequence similarity scoring:
-* **Reciprocal Overlap & Size Matching**: Evaluates genomic coordinate intersection using strict reciprocal overlap criteria (e.g., minimum 50% reciprocal overlap), ensuring that calls of vastly divergent sizes are not mistakenly lumped together.
-* **`truvari collapse`**: Automatically collapses redundant or near-identical calls emitted by different algorithms into unified representative consensus variants.
-* **Multi-Allelic Normalization**: Standardizes multi-allelic records using `bcftools norm -m -any` prior to collapse, preventing tool crashes and ensuring diploid representation.
-* **Provenance & Metadata Aggregation**: Harmonizes INFO annotations across merged calls, propagating caller attribution (`CALLERS=CANOES,CLAMMS,XHMM`), caller count (`NUM_CALLERS`), and Phred-scaled consensus quality.
+## Methodology
+**Truvari** v5.4.0 (English et al., *Genome Biology* 2022) is the default geometric intra-sample structural variant merging engine in **CNV-Caller-Combiner**:
+* **Geometric Reciprocal Overlap & Size Matching**: Collapses redundant multi-caller calls only when SV types agree, reciprocal overlap reaches $\ge 50\%$, and size similarity reaches $\ge 50\%$, preventing over-clustering of nested focal vs. macro-CNVs.
+* **Symbolic Allele Compatibility (`--pctseq 0`)**: Explicitly sets `--pctseq 0` because exome read-depth callers emit symbolic alleles (`<DEL>`, `<DUP>`) without nucleotide sequence strings, while setting `--sizemax 50000000` (`params.truvari_sizemax`) to preserve multi-megabase syndromic CNVs.
+* **Caller Provenance Preservation**: Tags merged records with contributing callers (`CALLERS`) and support counts (`NUM_CALLERS`) for both rule-based consensus ($k \ge 2$) and full-union ($k \ge 1$) Pathway B CatBoost feature extraction.
 
 ---
 
-## 2. Nextflow Implementation & Processes
-The Truvari module is encapsulated in `modules/sv-mergers/modules-truvari.nf` and includes the following atomic processes:
+## Processes in this module
+Implemented in `modules/sv-mergers/modules-truvari.nf` (subworkflow `TRUVARI`):
 
-| Process | Container / Label | Function |
+| Process | Label | Function |
 | :--- | :--- | :--- |
-| `MERGE_VCFS` | `bcftools` | Concatenates sorted per-caller VCFs, normalizes sample identifiers in VCF headers, and splits multi-allelic records. |
-| `TRUVARI_COLLAPSE` | `truvari` | Executes `truvari collapse` using specified reciprocal overlap and distance thresholds. |
-| `ANNOTATE_TRUVARI_CONSENSUS` | `python` | Annotates output VCFs with caller provenance tags, supporting counts, and consensus confidence metrics. |
-| `BGZIP_SORT_INDEX_VCF` | `bcftools` | Compresses and creates tabix indices for Truvari consensus outputs. |
+| `MERGE_VCFS` | `bcftools` | Harmonises sample names/headers, concatenates sorted per-caller VCFs, and normalises multi-allelic records. |
+| `COLLAPSE_VCFS` | `truvari` | Executes `truvari collapse --pctseq 0 --sizemax ${params.truvari_sizemax}` with geometric overlap/size thresholds and indexes the collapsed consensus VCF. |
 
 ---
 
-## 3. Inputs and Reference Requirements
-* **Input Callsets**: Filtered, coordinate-sorted VCFs from individual callers per sample.
-* **Reference Genome**: GRCh38/hg38 FASTA file and `.fai` index.
+## Required parameters
+* `workflow`: `truvari` (default merger in `local` / `full` via `--merger truvari`)
+* `--ref`: Reference genome FASTA and `.fai` index.
+* `--outdir`: Output directory.
+
+### Key parameters
+* `--merger`: `'truvari'` (default).
+* `--truvari_sizemax`: Maximum SV size retained during collapse (default: `50000000` bp / 50 Mb).
 
 ---
 
-## 4. Key Parameters & Thresholds
-* `params.truvari_pctovl`: Minimum reciprocal overlap percentage required to collapse calls (default: `0.50`).
-* `params.truvari_refdist`: Maximum distance allowed between reference coordinates (default: `500 bp`).
-* `params.truvari_sizemin`: Minimum variant size threshold (default: `50 bp`).
-
----
-
-## 5. Output Files
-* `consensus_truvari/<SAMPLE_ID>_truvari_collapsed.vcf.gz`: Consolidated consensus VCF.
-* `consensus_truvari/<SAMPLE_ID>_truvari_bench.json`: Truvari collapse summary statistics and overlap logs.
+## Output Files
+* `out_TRUVARI/<SAMPLE_ID>.truvari.collapsed.vcf.gz` (+ `.tbi`): Consolidated geometric consensus VCF.

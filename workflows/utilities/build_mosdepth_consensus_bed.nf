@@ -14,13 +14,16 @@ params.samplesheet_bams = ""
 params.ref              = "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa"
 params.fai              = "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa.fai"
 params.dict             = "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.dict"
-params.target_bed       = "/dataG/ddd/data/resources/canoes/probes_sanger.bed"
+params.target_bed       = null
 params.pass_percent     = 90
 params.workflow         = "local"
 params.outdir           = "mosdepth_consensus_results"
 
 if (!params.samplesheet_bams) {
     error "ERROR: --samplesheet_bams must be specified."
+}
+if (!params.target_bed) {
+    error "ERROR: --target_bed must be specified (no hardcoded cohort BED fallback)."
 }
 
 include { RUN_MOSDEPTH; BUILD_CONSENSUS; CONVERT_BED_TO_INTERVAL_LIST } from '../../modules/common/modules-mosdepth-target.nf'

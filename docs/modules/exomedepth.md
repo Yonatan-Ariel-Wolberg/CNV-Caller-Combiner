@@ -1,46 +1,42 @@
 # ExomeDepth (Beta-Binomial Exome CNV Calling)
 
-## 1. Methodology & Algorithm
-**ExomeDepth** is a widely acclaimed statistical method specifically engineered to call germline copy number variants from targeted exome sequencing data:
-* **Beta-Binomial Read-Count Distribution**: Explicitly accounts for technical variation in read counts across targeted intervals. While Poisson models assume variance equals the mean, ExomeDepth models the over-dispersion inherent to targeted sequencing by using a beta-binomial distribution where the probability of a read mapping to an exon varies across samples.
-* **Dynamic Reference Cohort Selection**: Rather than using a static reference panel or averaging all samples, ExomeDepth uses a forward-selection algorithm to build an optimized reference set for each individual sample from the remaining cohort samples. It selects samples that have the highest pairwise correlation (typically requiring $r \ge 0.97$), ensuring the reference closely mirrors the test sample's specific capture efficiency and technical batch profile.
-* **Hidden Markov Model (HMM)**: Uses an HMM across exons along each chromosome to distinguish true multi-exon copy-number events from single-exon technical fluctuations.
-* **Bayes Factor (BF) Scoring**: Calculates a Bayes Factor comparing the likelihood of a CNV model against the normal diploid model. A high Bayes Factor (typically $\ge 10.0$ or higher) denotes strong statistical support for a true variant.
+## Methodology
+**ExomeDepth** (Plagnol et al., *Bioinformatics* 2012) calls germline copy number variants from whole-exome read counts using a **Beta-Binomial** likelihood model paired with dynamic sample-specific reference selection:
+* **Beta-Binomial Over-Dispersion Model**: Models read-count proportions between a test sample and its matched reference set with an explicitly estimated dispersion parameter $\phi$, capturing technical capture variance that Poisson models underestimate.
+* **Dynamic Forward Reference Selection**: For each proband, greedily selects the subset of cohort controls (restricted to `params.reference_samples` when asymmetric baseline gating is enabled) maximising pairwise read-count correlation (typically $r \ge 0.97$).
+* **Hidden Markov Model & Bayes Factors**: Decodes multi-exon deletions and duplications along each chromosome and quantifies evidence via log10 Bayes Factors (`BF`).
 
 ---
 
-## 2. Nextflow Implementation & Processes
-The ExomeDepth module is encapsulated in `modules/callers/modules-exomedepth.nf` and contains the following atomic processes:
+## Processes in this module
+Implemented in `modules/callers/modules-exomedepth.nf` (subworkflow `EXOMEDEPTH`):
 
-| Process | Container / Label | Function |
+| Process | Label | Function |
 | :--- | :--- | :--- |
-| `PREPARE_EXOMEDEPTH_TARGETS` | `bedtools` | Generates a 4-column BED file (chrom, start, end, name) formatted for ExomeDepth interval accounting. |
-| `BATCH_BAMS_EXOMEDEPTH` | `canoes_R` | Splits cohort BAM lists into manageable batches (default: 50 BAMs) to distribute computation and prevent file handle exhaustion. |
-| `EXOMEDEPTH_READS_BATCH` | `bedtools` | Quantifies target exon read counts across each batch in parallel using `bedtools multicov`. |
-| `COMBINE_EXOMEDEPTH_READS` | `python` | Merges per-batch read count tables into a single unified cohort-wide read count matrix. |
-| `RUN_EXOMEDEPTH_CALLING` | `canoes_R` | Executes the ExomeDepth R package: performs dynamic reference selection, fits beta-binomial distributions, and decodes CNV calls via HMM. |
-| `FORMAT_EXOMEDEPTH_VCF` | `python` | Converts tabular ExomeDepth calls into standard VCF 4.2 format, populating `SVLEN`, `END`, `BF` (Bayes Factor), and Phred-scaled `QUAL`. |
-| `BGZIP_SORT_INDEX_VCF` | `bcftools` | Sorts, bgzips, and creates `.tbi` indices for downstream merging. |
+| `PREPARE_EXOMEDEPTH_TARGETS` | `bedtools` | Formats capture intervals into a clean 4-column target BED (`chrom`, `start`, `end`, `name`). |
+| `BATCH_BAMS_EXOMEDEPTH` | `canoes_R` | Splits cohort BAM lists into manageable batches (`params.exomedepth_batch_size`, default `50`). |
+| `GEN_EXOMEDEPTH_COUNTS` | `bedtools` | Quantifies per-exon read counts per BAM batch via `bedtools multicov`. |
+| `MERGE_EXOMEDEPTH_COUNTS` | `local` | Assembles batched counts into a unified cohort read-count matrix (runs locally, 1 CPU). |
+| `RUN_EXOMEDEPTH` | `exomedepth` | Runs `bin/run_exomedepth.R` (ExomeDepth v1.1.16) to select dynamic references and call CNVs. |
+| `CONVERT_EXOMEDEPTH_TO_VCF` | `pysam` | Converts ExomeDepth tabular calls into VCF 4.2 records (`SVTYPE`, `END`, `SVLEN`, `BF`, `NEXONS`). |
+| `BGZIP_SORT_INDEX_VCF` | `bcftools` | Sorts, bgzips, and tabix-indexes per-sample ExomeDepth VCFs. |
 
 ---
 
-## 3. Inputs and Reference Requirements
-* **Alignments**: Coordinate-sorted, indexed BAM files (`.bam` + `.bai`).
-* **Target Intervals**: Target BED file defining captured exons.
-* **Reference Genome**: GRCh38/hg38 FASTA and `.fai` index.
-* **Cohort Size**: Requires at least 10–15 samples to enable the dynamic reference selection algorithm to find suitably correlated reference matches ($r \ge 0.97$).
+## Required parameters
+* `workflow`: `exomedepth` (or invoked automatically within `local` / `full`)
+* `--samplesheet`: Tab-delimited cohort samplesheet (`sample_id`, `bam`, `bai`).
+* `--ref`: Reference genome FASTA and `.fai` index.
+* `--probes`: Capture target BED file.
+* `--outdir`: Output directory.
+
+### Optional tuning & quality filter parameters
+* `--exomedepth_batch_size`: BAMs per `bedtools multicov` task (default: `50`; `small=25`, `medium=50`, `large=100`).
+* `--exomedepth_bf_min`: Minimum Bayes Factor threshold (`balanced=10.0`, `high_precision=30.0`, `max_sensitivity=5.0`).
+* `--exomedepth_min_size`: Minimum CNV size in bp (`balanced=500`, `high_precision=1000`, `max_sensitivity=0`).
+* `--reference_samples`: Optional file of QC-certified baseline sample IDs for asymmetric reference selection.
 
 ---
 
-## 4. Key Parameters & Quality Thresholds
-* `params.exomedepth_batch_size`: Number of BAMs processed per `bedtools multicov` task (default: `50`).
-* `params.exomedepth_min_bf`: Minimum Bayes Factor required for a call (default: `10.0`).
-* `params.exomedepth_min_correlation`: Minimum correlation cutoff when selecting reference samples (default: `0.97`).
-* `params.filter_exomedepth_qscore`: Phred-scaled quality score threshold (default: `>= 30`).
-* `params.filter_exomedepth_probes`: Minimum number of supporting exons (default: `>= 3`).
-
----
-
-## 5. Output Files
-* `out_EXOMEDEPTH/raw/<SAMPLE_ID>.exomedepth.raw.vcf.gz`: Raw VCF calls with Bayes Factor annotations.
-* `out_EXOMEDEPTH/filtered/<SAMPLE_ID>.exomedepth.filtered.vcf.gz`: Filtered VCF calls passing quality thresholds.
+## Output Files
+* `out_EXOMEDEPTH/<SAMPLE_ID>.exomedepth.vcf.gz` (+ `.tbi`): Sorted, indexed ExomeDepth CNV VCFs.

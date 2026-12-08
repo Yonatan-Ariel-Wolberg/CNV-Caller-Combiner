@@ -71,9 +71,28 @@ R2_LINES=$(gzip -dc "${R2_FASTQ}" | wc -l)
 [[ $(( R1_LINES % 4 )) -eq 0 ]] || { echo "FATAL: Corrupted FASTQ block structure"; exit 16; }
 TOTAL_INPUT_READS=$(( (R1_LINES / 4) * 2 ))
 
-echo "[Gate 5/15] Validating Reference FASTA..."
+echo "[Gate 5/15] Validating Reference FASTA and BWA index structures..."
 [[ -f "${REF_FASTA}" ]] || { echo "FATAL: Reference FASTA missing: ${REF_FASTA}"; exit 17; }
-[[ -f "${REF_FASTA}.fai" ]] || samtools faidx "${REF_FASTA}"
+REAL_REF=$(readlink -f "${REF_FASTA}" 2>/dev/null || echo "${REF_FASTA}")
+if [[ ! -f "${REF_FASTA}.fai" ]]; then
+    if [[ -f "${REAL_REF}.fai" ]]; then
+        ln -sf "${REAL_REF}.fai" "${REF_FASTA}.fai"
+    else
+        samtools faidx "${REF_FASTA}"
+    fi
+fi
+for ext in bwt pac ann amb sa; do
+    if [[ ! -f "${REF_FASTA}.${ext}" ]] && [[ -f "${REAL_REF}.${ext}" ]]; then
+        ln -sf "${REAL_REF}.${ext}" "${REF_FASTA}.${ext}"
+    fi
+done
+for ext in bwt pac ann amb sa; do
+    [[ -f "${REF_FASTA}.${ext}" ]] || {
+        echo "  BWA index .${ext} missing; generating BWA indices..."
+        bwa index "${REF_FASTA}"
+        break
+    }
+done
 
 # --- EXECUTION ---
 echo "[Gate 6/15] Executing BWA-MEM alignment..."
@@ -91,8 +110,8 @@ bwa mem -t "${THREADS}" ${BWA_EXTRA_ARGS} -R "${RG_HEADER}" -M "${REF_FASTA}" "$
 echo "[Gate 7/15] Auditing SAM file size..."
 [[ -s "${OUT_SAM}" ]] || { echo "FATAL: Output SAM is empty"; exit 20; }
 
-echo "[Gate 8/15] Verifying SAM header @HD presence..."
-grep -q '^@HD' "${OUT_SAM}" || { echo "FATAL: Missing @HD in SAM header"; exit 21; }
+echo "[Gate 8/15] Verifying SAM header (@SQ / @PG / optional @HD) presence..."
+grep -q '^@\(HD\|SQ\|PG\)' "${OUT_SAM}" || { echo "FATAL: Missing SAM header lines in ${OUT_SAM}"; exit 21; }
 
 echo "[Gate 9/15] Verifying SAM header @SQ sequence dictionary..."
 grep -q '^@SQ' "${OUT_SAM}" || { echo "FATAL: Missing @SQ in SAM header"; exit 22; }
@@ -116,7 +135,7 @@ UNMAPPED_COUNT=$(awk '!/^@/ && and($2, 4) {c++} END {print c+0}' "${OUT_SAM}")
 echo "  Verified: Unmapped reads (${UNMAPPED_COUNT}) preserved."
 
 echo "[Gate 14/15] Auditing CIGAR string validity..."
-awk '!/^@/ {if ($6 != "*" && $6 !~ /^[0-9]+[MIDNSHPX=]+$/) {print "FATAL: Invalid CIGAR: " $6; exit 25}}' "${OUT_SAM}"
+awk '!/^@/ {if ($6 != "*" && $6 !~ /^([0-9]+[MIDNSHPX=])+$/) {print "FATAL: Invalid CIGAR: " $6; exit 25}}' "${OUT_SAM}"
 
 echo "[Gate 15/15] Emitting forensic QC metadata..."
 echo "======================================================================"

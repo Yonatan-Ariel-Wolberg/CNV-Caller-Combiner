@@ -84,16 +84,18 @@ def run_audit(db_local=DEFAULT_LOCAL_DB, db_spaces=DEFAULT_SPACES_DB):
     assert cons_violations == 0, f"Found {cons_violations} conservation violations!"
     print(f"  [5/9] Probe Conservation Law (TP+FP+FN+TN == Total_Probes):   PASS (0 violations)")
 
-    # 5. Complementarity Laws
+    # 5. Complementarity Laws (evaluated strictly on strata with non-empty positive/negative classes)
     c.execute("""
         SELECT COUNT(*) FROM evaluation_grid
         WHERE Recall IS NOT NULL AND False_Negative_Rate IS NOT NULL
+          AND (TP_Probes + FN_Probes) > 0
           AND ABS((Recall + False_Negative_Rate) - 1.0) > 0.0001;
     """)
     rec_fnr = c.fetchone()[0]
     c.execute("""
         SELECT COUNT(*) FROM evaluation_grid
         WHERE Specificity IS NOT NULL AND False_Positive_Rate IS NOT NULL
+          AND (FP_Probes + TN_Probes) > 0
           AND ABS((Specificity + False_Positive_Rate) - 1.0) > 0.0001;
     """)
     spec_fpr = c.fetchone()[0]

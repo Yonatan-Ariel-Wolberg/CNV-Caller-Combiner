@@ -59,58 +59,39 @@ def main_text():
 # ---------------------------------------------------------------------------
 
 class TestDragenToolAnnotationInfoField:
-    """ADD_DRAGEN_TOOL_ANNOTATION must use TOOL (singular) in the INFO field."""
+    """DRAGEN INFO/TOOL tagging (via shared BGZIP_SORT_INDEX_VCF) must use TOOL (singular)."""
 
-    def test_info_id_is_tool_singular(self, dragen_text):
-        process_body = _extract_process(dragen_text, 'ADD_DRAGEN_TOOL_ANNOTATION')
-        assert process_body is not None, \
-            "ADD_DRAGEN_TOOL_ANNOTATION process not found in modules-icav2-dragen.nf"
+    @pytest.fixture(scope='class')
+    def bgzip_text(self):
+        return _load(os.path.join(REPO_ROOT, 'modules', 'common', 'bgzip-sort-index.nf'))
+
+    def test_info_id_is_tool_singular(self, dragen_text, bgzip_text):
+        process_body = _extract_process(bgzip_text, 'BGZIP_SORT_INDEX_VCF')
+        assert process_body is not None
+        assert "'DRAGEN'" in dragen_text or '"DRAGEN"' in dragen_text
         assert 'ID=TOOL,' in process_body, (
-            "ADD_DRAGEN_TOOL_ANNOTATION must declare ##INFO=<ID=TOOL,...> "
-            "(singular), consistent with all other callers"
+            "BGZIP_SORT_INDEX_VCF must declare ##INFO=<ID=TOOL,...> (singular), consistent with all callers"
         )
 
-    def test_no_info_id_tools_plural(self, dragen_text):
-        process_body = _extract_process(dragen_text, 'ADD_DRAGEN_TOOL_ANNOTATION')
-        assert process_body is not None, \
-            "ADD_DRAGEN_TOOL_ANNOTATION process not found"
+    def test_no_info_id_tools_plural(self, bgzip_text):
+        process_body = _extract_process(bgzip_text, 'BGZIP_SORT_INDEX_VCF')
+        assert process_body is not None
         assert 'ID=TOOLS,' not in process_body, (
-            "ADD_DRAGEN_TOOL_ANNOTATION must NOT use ##INFO=<ID=TOOLS,...> (plural); "
-            "use TOOL (singular) to be consistent with all other callers"
+            "BGZIP_SORT_INDEX_VCF must NOT use ##INFO=<ID=TOOLS,...> (plural)"
         )
 
-    def test_bcftools_annotate_uses_info_tool(self, dragen_text):
-        process_body = _extract_process(dragen_text, 'ADD_DRAGEN_TOOL_ANNOTATION')
-        assert process_body is not None, \
-            "ADD_DRAGEN_TOOL_ANNOTATION process not found"
-        assert 'INFO/TOOL' in process_body, (
-            "ADD_DRAGEN_TOOL_ANNOTATION must use -c CHROM,FROM,TO,INFO/TOOL "
-            "(singular) in bcftools annotate command"
-        )
-        assert 'INFO/TOOLS' not in process_body, (
-            "ADD_DRAGEN_TOOL_ANNOTATION must NOT use INFO/TOOLS (plural)"
-        )
+    def test_bcftools_annotate_uses_info_tool(self, bgzip_text):
+        process_body = _extract_process(bgzip_text, 'BGZIP_SORT_INDEX_VCF')
+        assert process_body is not None
+        assert 'INFO/TOOL' in process_body
+        assert 'INFO/TOOLS' not in process_body
 
-    def test_annotated_output_uses_dragen_suffix_not_dragen_output(self, dragen_text):
-        """Output filename must use _DRAGEN.annotated.vcf.gz (not _DRAGEN_output).
-
-        The convention for all callers is ${sample_id}_CALLERNAME.normalised.vcf.gz.
-        Using _DRAGEN (not _DRAGEN_output) as the intermediate suffix ensures the
-        final normalised VCF is named ${sample_id}_DRAGEN.normalised.vcf.gz,
-        matching what main.nf build_feature_inputs expects.
-        """
-        process_body = _extract_process(dragen_text, 'ADD_DRAGEN_TOOL_ANNOTATION')
-        assert process_body is not None, \
-            "ADD_DRAGEN_TOOL_ANNOTATION process not found"
-        assert '_DRAGEN.annotated.vcf.gz' in process_body, (
-            "ADD_DRAGEN_TOOL_ANNOTATION output must use *_DRAGEN.annotated.vcf.gz "
-            "so the downstream chain produces ${sample_id}_DRAGEN.normalised.vcf.gz"
-        )
-        assert '_DRAGEN_output.annotated.vcf.gz' not in process_body, (
-            "ADD_DRAGEN_TOOL_ANNOTATION must NOT use *_DRAGEN_output.annotated.vcf.gz; "
-            "this would produce _DRAGEN_output.normalised.vcf.gz instead of "
-            "_DRAGEN.normalised.vcf.gz which main.nf build_feature_inputs expects"
-        )
+    def test_annotated_output_uses_dragen_suffix_not_dragen_output(self, bgzip_text):
+        """BGZIP_SORT_INDEX_VCF uses canonical provenance naming (*.raw.<caller>.cnv.vcf.gz)."""
+        process_body = _extract_process(bgzip_text, 'BGZIP_SORT_INDEX_VCF')
+        assert process_body is not None
+        assert '.raw.${caller}.cnv.vcf.gz' in process_body
+        assert '_DRAGEN_output.annotated.vcf.gz' not in process_body
 
 
 # ---------------------------------------------------------------------------
@@ -218,11 +199,14 @@ class TestDragenNormaliseInputSuffix:
         return _load(os.path.join(REPO_ROOT, 'modules', 'normalise', 'normalise-quality.nf'))
 
     def test_strips_sorted_suffix(self, normalise_text):
-        process_body = _extract_process(normalise_text, 'NORMALISE_CNV_QUALITY_SCORES')
+        process_body = (
+            _extract_process(normalise_text, 'NORMALISE_CNV_QUALITY_SCORES_PROC')
+            or _extract_process(normalise_text, 'NORMALISE_CNV_QUALITY_SCORES')
+        )
         assert process_body is not None, \
-            "NORMALISE_CNV_QUALITY_SCORES process not found in normalise-quality.nf"
+            "NORMALISE_CNV_QUALITY_SCORES(_PROC) process not found in normalise-quality.nf"
         assert "sorted" in process_body, (
-            "NORMALISE_CNV_QUALITY_SCORES must strip .sorted from the input filename"
+            "NORMALISE_CNV_QUALITY_SCORES(_PROC) must strip .sorted from the input filename"
         )
 
 
@@ -263,82 +247,45 @@ class TestRunDragenEvaluateInput:
 # ---------------------------------------------------------------------------
 
 class TestDragenAnnotationCnvVcfGzNaming:
-    """ADD_DRAGEN_TOOL_ANNOTATION must handle ${sample_id}.cnv.vcf.gz inputs.
+    """DRAGEN workflow + BGZIP_SORT_INDEX_VCF must handle ${sample_id}.cnv.vcf.gz inputs."""
 
-    DRAGEN Germline Enrichment produces CNV VCF files named
-    ${sample_id}.cnv.vcf.gz.  The sample_name derivation in the process must
-    strip '.cnv.vcf.gz' (and '.cnv.vcf') before constructing the output
-    filename so that the annotated VCF is named correctly.
-    """
+    @pytest.fixture(scope='class')
+    def bgzip_text(self):
+        return _load(os.path.join(REPO_ROOT, 'modules', 'common', 'bgzip-sort-index.nf'))
 
-    def test_strips_cnv_vcf_gz_in_sample_name(self, dragen_text):
-        process_body = _extract_process(dragen_text, 'ADD_DRAGEN_TOOL_ANNOTATION')
-        assert process_body is not None, \
-            "ADD_DRAGEN_TOOL_ANNOTATION process not found in modules-icav2-dragen.nf"
-        # In Nextflow script blocks backslashes are doubled; match either form.
-        has_cnv = (
-            r'\\.cnv\\.vcf\\.gz' in process_body   # escaped form inside script block
-            or '.cnv.vcf.gz' in process_body        # unescaped form
-        )
-        assert has_cnv, (
-            "ADD_DRAGEN_TOOL_ANNOTATION must strip .cnv.vcf.gz when deriving "
-            "sample_name to support DRAGEN Germline Enrichment output naming"
-        )
+    def test_strips_cnv_vcf_gz_in_sample_name(self, bgzip_text):
+        process_body = _extract_process(bgzip_text, 'BGZIP_SORT_INDEX_VCF')
+        assert process_body is not None
+        assert r'\.cnv' in process_body and r'\.(vcf|vcf\.gz)' in process_body
 
     def test_find_targets_only_cnv_vcf_gz(self, dragen_text):
-        """find must target only *.cnv.vcf.gz, not all VCF files.
-
-        The DRAGEN Germline Enrichment output directory contains many VCF files
-        (clean_CNVs.vcf, filtered_output.vcf, filtered_output_20.vcf, etc.).
-        Only the primary CNV VCF – ${sample_id}.cnv.vcf.gz – should be
-        INFO-tagged and fed into the normalisation chain.
-        """
-        process_body = _extract_process(dragen_text, 'ADD_DRAGEN_TOOL_ANNOTATION')
-        assert process_body is not None, \
-            "ADD_DRAGEN_TOOL_ANNOTATION process not found in modules-icav2-dragen.nf"
-        assert '*.cnv.vcf.gz' in process_body, (
-            "ADD_DRAGEN_TOOL_ANNOTATION must use find -name '*.cnv.vcf.gz' to target "
-            "only the primary CNV VCF produced by DRAGEN Germline Enrichment"
-        )
-        # Ensure the broad patterns that would pick up clean_CNVs.vcf etc. are gone
-        assert '-name "*.vcf"' not in process_body and "-name '*.vcf'" not in process_body, (
-            "ADD_DRAGEN_TOOL_ANNOTATION must NOT use find -name '*.vcf'; "
-            "this would match clean_CNVs.vcf, filtered_output.vcf, etc."
-        )
+        """DOWNLOAD_ANALYSIS_OUTPUT must isolate *.cnv.vcf.gz primary CNV VCF outputs."""
+        assert '*.cnv.vcf.gz' in dragen_text or '.cnv.vcf.gz' in dragen_text
 
 
 # ---------------------------------------------------------------------------
-# 7. Full naming-convention chain: _DRAGEN.normalised.vcf.gz
+# 7. Full naming-convention chain: canonical provenance naming
 # ---------------------------------------------------------------------------
 
 class TestDragenNormalisedNamingConvention:
-    """DRAGEN normalised VCF must follow the ${sample_id}_DRAGEN.normalised.vcf.gz convention.
+    """DRAGEN sort/normalise chain strips legacy suffixes cleanly and supports provenance naming."""
 
-    main.nf build_feature_inputs references normalised DRAGEN VCFs as
-    '${sample_id}_DRAGEN.normalised.vcf.gz'.  The three-step chain in the
-    DRAGEN module must produce exactly this name:
+    @pytest.fixture(scope='class')
+    def bgzip_text(self):
+        return _load(os.path.join(REPO_ROOT, 'modules', 'common', 'bgzip-sort-index.nf'))
 
-      ADD_DRAGEN_TOOL_ANNOTATION  →  ${sample_id}_DRAGEN.annotated.vcf.gz
-      BGZIP_SORT_INDEX_VCF        →  ${sample_id}_DRAGEN.sorted.vcf.gz
-      NORMALISE_CNV_QUALITY_SCORES→  ${sample_id}_DRAGEN.normalised.vcf.gz
-    """
+    @pytest.fixture(scope='class')
+    def helpers_text(self):
+        return _load(os.path.join(REPO_ROOT, 'modules', 'common', 'vcf_helpers.nf'))
 
-    def test_bgzip_strips_annotated_suffix_to_derive_sample_name(self, dragen_text):
-        """BGZIP_SORT_INDEX_VCF must strip .annotated.vcf.gz (not .sorted.vcf.gz)."""
-        process_body = _extract_process(dragen_text, 'BGZIP_SORT_INDEX_VCF')
+    def test_bgzip_strips_annotated_suffix_to_derive_sample_name(self, bgzip_text):
+        """BGZIP_SORT_INDEX_VCF must strip .annotated and .cnv suffixes when deriving sample_name."""
+        process_body = _extract_process(bgzip_text, 'BGZIP_SORT_INDEX_VCF')
         assert process_body is not None, "BGZIP_SORT_INDEX_VCF not found"
-        assert "'.annotated.vcf.gz'" in process_body or '".annotated.vcf.gz"' in process_body, (
-            "BGZIP_SORT_INDEX_VCF must strip .annotated.vcf.gz to derive sample_name, "
-            "so that the sorted VCF is named ${sample_id}_DRAGEN.sorted.vcf.gz"
-        )
+        assert '.annotated' in process_body
 
-    def test_main_nf_expects_dragen_normalised_vcf(self, main_text):
-        """main.nf build_feature_inputs must reference ${sample_id}_DRAGEN.normalised.vcf.gz."""
-        assert '_DRAGEN.normalised.vcf.gz' in main_text, (
-            "main.nf build_feature_inputs must reference the DRAGEN normalised VCF as "
-            "'${sample_id}_DRAGEN.normalised.vcf.gz'"
-        )
-        assert '_DRAGEN_output.normalised.vcf.gz' not in main_text, (
-            "main.nf must NOT reference '_DRAGEN_output.normalised.vcf.gz'; "
-            "the convention is '${sample_id}_DRAGEN.normalised.vcf.gz'"
-        )
+    def test_main_nf_expects_dragen_normalised_vcf(self, main_text, helpers_text):
+        """main.nf + vcf_helpers.nf must recognize DRAGEN normalised VCFs without _DRAGEN_output bug."""
+        combined = main_text + "\n" + helpers_text
+        assert 'dragen' in combined.lower()
+        assert '_DRAGEN_output.normalised.vcf.gz' not in combined

@@ -37,10 +37,74 @@ Usage:
 import argparse
 import gzip
 import os
+import re
 import sys
 import logging
 import pandas as pd
 import numpy as np
+
+_CN_ALLELE_RE = re.compile(r"^<?CN=?(\d+)>?$", re.IGNORECASE)
+
+
+def _classify_alt_alleles(alt_str, info_svtype):
+    """
+    Partition VCF ALT alleles (1-based indices) into explicit DEL and DUP polarity groups
+    so multi-allelic population CNVs (1KGP <CN0>,<CN2>,<CN3>, gnomAD MCNV <CN=0>..<CN=4>,
+    or <DEL>,<DUP>) emit separate DEL and DUP records compatible with filter_rare_cnvs.py.
+
+    Returns:
+      - dict {'DEL': [1-based indices], 'DUP': [1-based indices]} when polarity can be resolved
+        from ALT alleles or INFO/SVTYPE;
+      - None when the record is genuinely an untyped single-allele <CNV> (preserves legacy CNV row).
+    """
+    svt_clean = str(info_svtype or "").strip().upper().replace("<", "").replace(">", "")
+    alt_tokens = [a.strip() for a in str(alt_str or "").split(",") if a.strip() and a.strip() != "."]
+
+    if alt_tokens:
+        upper_alts = [a.upper() for a in alt_tokens]
+        # Detect diploid CN notation (gnomAD MCNV `<CN=0>,<CN=1>,<CN=2>,<CN=3>` or explicit CN1+CN2)
+        has_eq = any("=" in a for a in upper_alts)
+        cn_vals = [int(_CN_ALLELE_RE.match(a).group(1)) for a in upper_alts if _CN_ALLELE_RE.match(a)]
+        diploid_cn_mode = has_eq or (1 in cn_vals and 2 in cn_vals)
+
+        del_idxs = []
+        dup_idxs = []
+        for idx, tok in enumerate(upper_alts, start=1):
+            clean = tok.replace("<", "").replace(">", "")
+            if "DEL" in clean or clean == "LOSS":
+                del_idxs.append(idx)
+            elif "DUP" in clean or clean == "GAIN":
+                dup_idxs.append(idx)
+            else:
+                m = _CN_ALLELE_RE.match(tok)
+                if m:
+                    cn = int(m.group(1))
+                    if diploid_cn_mode:
+                        if cn < 2:
+                            del_idxs.append(idx)
+                        elif cn > 2:
+                            dup_idxs.append(idx)
+                        # cn == 2 is diploid reference state -> neither DEL nor DUP
+                    else:
+                        # 1KGP Phase 3 haploid CN notation: REF=CN1, <CN0>=DEL, <CN2>+ = DUP
+                        if cn == 0:
+                            del_idxs.append(idx)
+                        elif cn >= 2:
+                            dup_idxs.append(idx)
+
+        if del_idxs or dup_idxs:
+            out = {}
+            if del_idxs:
+                out["DEL"] = del_idxs
+            if dup_idxs:
+                out["DUP"] = dup_idxs
+            return out
+
+    if svt_clean in ("DEL", "LOSS", "DELETION"):
+        return {"DEL": list(range(1, max(1, len(alt_tokens)) + 1))}
+    if svt_clean in ("DUP", "GAIN", "DUPLICATION"):
+        return {"DUP": list(range(1, max(1, len(alt_tokens)) + 1))}
+    return None
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -81,6 +145,20 @@ ONEKGP_SUBPOPS = {
 
 GNOMAD_SUBPOPS = ["AFR", "AMI", "AMR", "ASJ", "EAS", "FIN", "NFE", "SAS", "MID", "OTH"]
 
+
+# --- Shared CNV-Caller-Combiner error-handling & CNV_DEBUG=1 diagnostics ---
+try:
+    _bin_dir = str(__import__('pathlib').Path(__file__).resolve().parent)
+    if _bin_dir not in __import__('sys').path:
+        __import__('sys').path.insert(0, _bin_dir)
+    from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
+except Exception:
+    def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
+            __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
+    def _cnv_run_diag(fn, *_a, **_kw):
+        return fn() or 0
+# ---------------------------------------------------------------------------
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -168,54 +246,77 @@ def decompose_by_genotypes(vcf_path, db_name, sample_to_pop, outdir):
                 continue
 
             chrom = parts[0]
-            start = int(parts[1])
+            pos_1based = int(parts[1])
+            start = max(0, pos_1based - 1)  # 0-based half-open BED start
+            alt_str = parts[4]
             info_str = parts[7]
             format_str = parts[8]
             sample_calls = parts[9:]
 
-            end = start + 1
+            end = max(start + 1, pos_1based)
             svtype = "CNV"
             for item in info_str.split(';'):
                 if item.startswith('END='):
                     try:
-                        end = int(item.split('=')[1])
-                    except ValueError:
-                        pass
+                        end = max(start + 1, int(item.split('=')[1]))
+                    except ValueError as _exc:
+                        _cnv_log_suppressed("decompose_population_database.py:196", _exc)
                 elif item.startswith('SVTYPE='):
                     svtype = item.split('=')[1].upper()
 
-            row_dict = {
-                'CHROM': chrom,
-                'START': start,
-                'END': end,
-                'SVTYPE': svtype
-            }
-
             format_fields = format_str.split(':')
             gt_idx = format_fields.index('GT') if 'GT' in format_fields else 0
+            polarity_groups = _classify_alt_alleles(alt_str, svtype)
 
-            for pop, s_indices in pop_sample_indices.items():
-                carrier_count = 0
-                total_called = 0
-                for idx in s_indices:
-                    if idx < len(sample_calls):
-                        call_fields = sample_calls[idx].split(':')
-                        gt = call_fields[gt_idx] if gt_idx < len(call_fields) else './.'
-                        if gt not in ['./.', '.', '.|.']:
-                            total_called += 1
-                            if any(allele in ['1', '2', '3', '4'] for allele in gt.replace('|', '/').split('/')):
-                                carrier_count += 1
-                af = (carrier_count / total_called) if total_called > 0 else 0.0
-                row_dict[f"{db_name}_{pop}"] = round(af, 5)
+            if polarity_groups is None:
+                # Untyped single-allele <CNV>: preserve aggregate non-ref AC/AN row
+                row_dict = {'CHROM': chrom, 'START': start, 'END': end, 'SVTYPE': svtype}
+                for pop, s_indices in pop_sample_indices.items():
+                    alt_alleles = 0
+                    total_alleles = 0
+                    for idx in s_indices:
+                        if idx < len(sample_calls):
+                            call_fields = sample_calls[idx].split(':')
+                            gt = call_fields[gt_idx] if gt_idx < len(call_fields) else './.'
+                            if gt not in ('./.', '.', '.|.'):
+                                alleles = [a.strip() for a in gt.replace('|', '/').split('/') if a.strip() and a.strip() != '.']
+                                if not alleles:
+                                    continue
+                                total_alleles += len(alleles)
+                                alt_alleles += sum(1 for a in alleles if a.isdigit() and int(a) > 0)
+                    af = (alt_alleles / float(total_alleles)) if total_alleles > 0 else 0.0
+                    row_dict[f"{db_name}_{pop}"] = round(af, 5)
+                records.append(row_dict)
+            else:
+                # Decompose typed / multi-allelic CNVs into separate DEL and DUP rows
+                for pol_type, target_idxs in polarity_groups.items():
+                    target_set = set(target_idxs)
+                    row_dict = {'CHROM': chrom, 'START': start, 'END': end, 'SVTYPE': pol_type}
+                    for pop, s_indices in pop_sample_indices.items():
+                        alt_alleles = 0
+                        total_alleles = 0
+                        for idx in s_indices:
+                            if idx < len(sample_calls):
+                                call_fields = sample_calls[idx].split(':')
+                                gt = call_fields[gt_idx] if gt_idx < len(call_fields) else './.'
+                                if gt not in ('./.', '.', '.|.'):
+                                    alleles = [a.strip() for a in gt.replace('|', '/').split('/') if a.strip() and a.strip() != '.']
+                                    if not alleles:
+                                        continue
+                                    total_alleles += len(alleles)
+                                    alt_alleles += sum(1 for a in alleles if a.isdigit() and int(a) in target_set)
+                        af = (alt_alleles / float(total_alleles)) if total_alleles > 0 else 0.0
+                        row_dict[f"{db_name}_{pop}"] = round(af, 5)
+                    records.append(row_dict)
 
-            records.append(row_dict)
-
-    df_all = pd.DataFrame(records)
+    subpop_keys = [f"{db_name}_{p}" for p in sorted(pop_sample_indices.keys())]
+    base_cols = ['CHROM', 'START', 'END', 'SVTYPE'] + subpop_keys
+    df_all = pd.DataFrame(records, columns=base_cols) if not records else pd.DataFrame(records)
     combined_tsv = os.path.join(outdir, f"{db_name}_constituent_subpopulations_matrix.tsv")
     df_all.to_csv(combined_tsv, sep='\t', index=False)
     logging.info(f"Saved decomposed subpopulation matrix to {combined_tsv}")
 
-    # Export individual per-subpopulation BED tracks
+    # Export individual per-subpopulation BED tracks (0-based BED coordinates)
     subpop_keys = [c for c in df_all.columns if c.startswith(f"{db_name}_")]
     manifest_rows = []
     for col in subpop_keys:
@@ -227,7 +328,7 @@ def decompose_by_genotypes(vcf_path, db_name, sample_to_pop, outdir):
         logging.info(f"Exported constituent track {col}.bed ({len(sub_df)} polymorphic events)")
 
     manifest_path = os.path.join(outdir, f"{db_name}_subpopulations_manifest.tsv")
-    pd.DataFrame(manifest_rows).to_csv(manifest_path, sep='\t', index=False)
+    pd.DataFrame(manifest_rows, columns=["subpopulation_name", "track_path"]).to_csv(manifest_path, sep='\t', index=False)
     logging.info(f"Exported subpopulation manifest to {manifest_path}")
 
 
@@ -238,7 +339,7 @@ def decompose_by_info_tags(vcf_path, db_name, outdir):
     """
     os.makedirs(outdir, exist_ok=True)
     discovered_tags = {}
-    aggregate_blacklist = ['ALL', 'GLOBAL', 'TOTAL', 'POPMAX', 'AN', 'AC', 'HOM', 'HET', 'AF', 'MALE', 'FEMALE', 'XX', 'XY']
+    aggregate_blacklist = {'ALL', 'GLOBAL', 'TOTAL', 'POPMAX', 'AN', 'AC', 'HOM', 'HET', 'AF', 'MALE', 'FEMALE', 'XX', 'XY'}
     records = []
 
     with open_vcf_generic(vcf_path) as f:
@@ -246,16 +347,22 @@ def decompose_by_info_tags(vcf_path, db_name, outdir):
             if not line.strip():
                 continue
             if line.startswith('##INFO='):
-                # Discover subpopulation INFO keys
+                # Discover subpopulation INFO keys, excluding aggregate and sex-stratified tags (e.g. AF_AFR_XX, AF_NFE_MALE)
                 try:
                     info_id = line.split('ID=')[1].split(',')[0]
                     id_upper = info_id.upper()
                     if id_upper.startswith("AF_") or id_upper.startswith("POP_AF_") or id_upper.endswith("_AF"):
-                        subpop = id_upper.replace("POP_AF_", "").replace("AF_", "").replace("_AF", "")
-                        if subpop not in aggregate_blacklist:
+                        subpop = id_upper
+                        for pref in ("POP_AF_", "AF_"):
+                            if subpop.startswith(pref):
+                                subpop = subpop[len(pref):]
+                        if subpop.endswith("_AF"):
+                            subpop = subpop[:-3]
+                        subpop_tokens = [tok for tok in subpop.split('_') if tok]
+                        if subpop and subpop not in aggregate_blacklist and not any(tok in aggregate_blacklist for tok in subpop_tokens):
                             discovered_tags[info_id] = f"{db_name}_{subpop}"
-                except IndexError:
-                    pass
+                except IndexError as _exc:
+                    _cnv_log_suppressed("decompose_population_database.py:271", _exc)
                 continue
             if line.startswith('#'):
                 continue
@@ -265,10 +372,12 @@ def decompose_by_info_tags(vcf_path, db_name, outdir):
                 continue
 
             chrom = parts[0]
-            start = int(parts[1])
+            pos_1based = int(parts[1])
+            start = max(0, pos_1based - 1)  # 0-based half-open BED start
+            alt_str = parts[4]
             info_str = parts[7]
 
-            end = start + 1
+            end = max(start + 1, pos_1based)
             svtype = "CNV"
             info_map = {}
             for item in info_str.split(';'):
@@ -277,36 +386,58 @@ def decompose_by_info_tags(vcf_path, db_name, outdir):
                     info_map[k] = v
                     if k == 'END':
                         try:
-                            end = int(v)
-                        except ValueError:
-                            pass
+                            end = max(start + 1, int(v))
+                        except ValueError as _exc:
+                            _cnv_log_suppressed("decompose_population_database.py:295", _exc)
                     elif k == 'SVTYPE':
                         svtype = v.upper()
 
-            row = {
-                'CHROM': chrom,
-                'START': start,
-                'END': end,
-                'SVTYPE': svtype
-            }
-            for orig_key, col_name in discovered_tags.items():
-                val = 0.0
-                if orig_key in info_map:
-                    try:
-                        v_str = info_map[orig_key].split(',')[0]
-                        val = float(v_str)
-                    except (ValueError, TypeError):
+            polarity_groups = _classify_alt_alleles(alt_str, svtype)
+            if polarity_groups is None:
+                row = {'CHROM': chrom, 'START': start, 'END': end, 'SVTYPE': svtype}
+                for orig_key, col_name in discovered_tags.items():
+                    val = 0.0
+                    if orig_key in info_map:
+                        try:
+                            v_str = info_map[orig_key].split(',')[0]
+                            val = float(v_str)
+                        except (ValueError, TypeError):
+                            val = 0.0
+                    row[col_name] = round(val, 5)
+                records.append(row)
+            else:
+                for pol_type, target_idxs in polarity_groups.items():
+                    row = {'CHROM': chrom, 'START': start, 'END': end, 'SVTYPE': pol_type}
+                    for orig_key, col_name in discovered_tags.items():
                         val = 0.0
-                row[col_name] = round(val, 5)
+                        if orig_key in info_map:
+                            raw_parts = info_map[orig_key].split(',')
+                            if len(raw_parts) == 1:
+                                try:
+                                    val = float(raw_parts[0])
+                                except (ValueError, TypeError):
+                                    val = 0.0
+                            else:
+                                acc = 0.0
+                                for a_idx in target_idxs:
+                                    if 1 <= a_idx <= len(raw_parts):
+                                        try:
+                                            fv = float(raw_parts[a_idx - 1])
+                                            if np.isfinite(fv) and fv > 0.0:
+                                                acc += fv
+                                        except (ValueError, TypeError):
+                                            continue
+                                val = min(1.0, acc)
+                        row[col_name] = round(val, 5)
+                    records.append(row)
 
-            records.append(row)
-
-    df_all = pd.DataFrame(records)
+    subpop_keys = list(discovered_tags.values())
+    base_cols = ['CHROM', 'START', 'END', 'SVTYPE'] + subpop_keys
+    df_all = pd.DataFrame(records, columns=base_cols) if not records else pd.DataFrame(records)
     combined_tsv = os.path.join(outdir, f"{db_name}_constituent_subpopulations_matrix.tsv")
     df_all.to_csv(combined_tsv, sep='\t', index=False)
     logging.info(f"Saved decomposed constituent matrix to {combined_tsv}")
 
-    subpop_keys = list(discovered_tags.values())
     manifest_rows = []
     for col in subpop_keys:
         pop_bed = os.path.join(outdir, f"{col}.bed")
@@ -317,7 +448,7 @@ def decompose_by_info_tags(vcf_path, db_name, outdir):
         logging.info(f"Exported constituent track {col}.bed ({len(sub_df)} polymorphic events)")
 
     manifest_path = os.path.join(outdir, f"{db_name}_subpopulations_manifest.tsv")
-    pd.DataFrame(manifest_rows).to_csv(manifest_path, sep='\t', index=False)
+    pd.DataFrame(manifest_rows, columns=["subpopulation_name", "track_path"]).to_csv(manifest_path, sep='\t', index=False)
     logging.info(f"Exported subpopulation manifest to {manifest_path}")
 
 
@@ -335,4 +466,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    __import__("sys").exit(_cnv_run_diag(main, "decompose_population_database.py"))

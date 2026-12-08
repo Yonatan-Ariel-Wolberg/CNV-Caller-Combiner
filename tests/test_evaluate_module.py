@@ -445,11 +445,11 @@ class TestEvaluateModule:
         assert 'performance_report' in body
 
     def test_processes_use_pysam_label(self, evaluate_nf):
-        """All three evaluate processes must use label 'pysam'."""
+        """All three evaluate processes must use label 'pysam' or 'cnvkit' (both carry pysam+pandas)."""
         for proc in ('VCF_TO_BED', 'COMBINE_BEDS', 'EVALUATE_CALLER'):
             body = _extract_process(evaluate_nf, proc)
             assert body is not None, f"{proc} not found"
-            assert "label 'pysam'" in body, f"{proc} missing label 'pysam'"
+            assert "label 'pysam'" in body or "label 'cnvkit'" in body, f"{proc} missing label 'pysam'/'cnvkit'"
 
 
 # ---------------------------------------------------------------------------

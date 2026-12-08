@@ -304,43 +304,29 @@ class TestNextflowConfigIntegration:
             "withLabel: 'train' block must define a container"
         )
 
-    def test_train_label_has_memory(self, config_text):
+    def _extract_train_label_block(self, config_text):
         m = re.search(
-            r"withLabel:\s*'train'\s*\{([^}]+)\}",
+            r"withLabel:\s*'train'\s*\{(.*?)\n\s{4}\}",
             config_text,
             re.DOTALL,
         )
         assert m, "withLabel: 'train' block not found"
-        assert 'memory' in m.group(1)
+        return m.group(1)
+
+    def test_train_label_has_memory(self, config_text):
+        assert 'memory' in self._extract_train_label_block(config_text)
 
     def test_train_label_has_cpus(self, config_text):
-        m = re.search(
-            r"withLabel:\s*'train'\s*\{([^}]+)\}",
-            config_text,
-            re.DOTALL,
-        )
-        assert m, "withLabel: 'train' block not found"
-        assert 'cpus' in m.group(1)
+        assert 'cpus' in self._extract_train_label_block(config_text)
 
     def test_train_label_uses_xgboost_biocontainer(self, config_text):
-        m = re.search(
-            r"withLabel:\s*'train'\s*\{([^}]+)\}",
-            config_text,
-            re.DOTALL,
-        )
-        assert m, "withLabel: 'train' block not found"
-        assert "docker://ywolberg/cnv-caller-combiner:catboost-train" in m.group(1) or "docker://quay.io/condaforge/mambaforge:24.9.2-0" in m.group(1)
+        block = self._extract_train_label_block(config_text)
+        assert "docker://ywolberg/cnv-caller-combiner:catboost-train" in block or "docker://quay.io/condaforge/mambaforge:24.9.2-0" in block
 
     def test_train_label_does_not_use_legacy_py27_xgboost_container(self, config_text):
-        m = re.search(
-            r"withLabel:\s*'train'\s*\{([^}]+)\}",
-            config_text,
-            re.DOTALL,
-        )
-        assert m, "withLabel: 'train' block not found"
-        container_line = re.search(r"container\s*=\s*'([^']+)'", m.group(1))
-        assert container_line, "train label must define container assignment"
-        assert "xgboost:0.6a2--py27_0" not in container_line.group(1)
+        block = self._extract_train_label_block(config_text)
+        assert "container" in block, "train label must define container assignment"
+        assert "xgboost:0.6a2--py27_0" not in block
 
 
 # ===========================================================================
@@ -396,7 +382,7 @@ class TestTrainApptainerRecipe:
         with open(TRAIN_DEF) as fh:
             text = fh.read()
         assert 'Bootstrap: docker' in text
-        assert 'python:3.12-slim' in text or 'quay.io/condaforge/mambaforge' in text
+        assert 'python:3.12' in text or 'quay.io/condaforge/mambaforge' in text
 
     def test_train_def_pins_expected_conda_packages(self):
         with open(TRAIN_DEF) as fh:

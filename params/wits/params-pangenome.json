@@ -1,0 +1,21 @@
+{
+    "workflow": "pangenome_realign",
+    "outdir": "/spaces/ywolberg/pangenome_realign_results",
+    "bind_paths": "/spaces,/dataG,/home/ywolberg",
+    "runOptions": "",
+    "samplesheet_bams": "/spaces/ywolberg/path/to/samplesheet_bams.tsv",
+    "ref": "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa",
+    "fai": "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa.fai",
+    "enable_pangenome_realign": true,
+    "pangenome_release": "hprc-v2.1-mc-grch38",
+    "pangenome_gbz": "/spaces/ywolberg/hprc-v2.1-mc-grch38/hprc-v2.1-mc-grch38.d46.gbz",
+    "pangenome_dist": "/spaces/ywolberg/hprc-v2.1-mc-grch38/hprc-v2.1-mc-grch38.d46.dist",
+    "pangenome_min": "/spaces/ywolberg/hprc-v2.1-mc-grch38/hprc-v2.1-mc-grch38.d46.shortread.withzip.min",
+    "pangenome_zipcodes": "/spaces/ywolberg/hprc-v2.1-mc-grch38/hprc-v2.1-mc-grch38.d46.shortread.zipcodes",
+    "pangenome_hapl": "/spaces/ywolberg/hprc-v2.1-mc-grch38/hprc-v2.1-mc-grch38.hapl",
+    "pangenome_ref_paths": "/spaces/ywolberg/hprc-v2.1-mc-grch38/pangenome_grch38_ref_paths.txt",
+    "pangenome_add_graph_aln": true,
+    "pangenome_refgaps_bed": "/spaces/ywolberg/hprc-v2.1-mc-grch38/hprc-v2.1-mc-grch38.refgaps.bed",
+    "pangenome_output_format": "bam",
+    "vg_giraffe_extra_args": ""
+}

@@ -19,7 +19,7 @@ This document provides exhaustive, publication-grade workflow diagrams, algorith
 
 ## 1. CANOES: Negative Binomial HMM Exome CNV Caller
 
-- **Primary Module**: [`modules/callers/canoes.nf`](file:///home/ywolberg/CNV-Caller-Combiner/modules/callers/canoes.nf)
+- **Primary Module**: [`modules/callers/canoes.nf`](../modules/callers/canoes.nf)
 - **Publication**: Backenroth et al., *Nucleic Acids Res.* (2014) [PMID: 24771342](https://pubmed.ncbi.nlm.nih.gov/24771342/)
 - **Statistical Model**: Negative Binomial Generalized Linear Model with GC, $\text{GC}^2$, and target length covariate regression; Viterbi HMM decoding.
 
@@ -103,7 +103,7 @@ flowchart TD
 
 ## 2. CLAMMS: Mappability-Aware Mixture-Model Exome CNV Caller
 
-- **Primary Module**: [`modules/callers/clamms.nf`](file:///home/ywolberg/CNV-Caller-Combiner/modules/callers/clamms.nf)
+- **Primary Module**: [`modules/callers/clamms.nf`](../modules/callers/clamms.nf)
 - **Publication**: Packer et al., *Bioinformatics* (2016) [PMID: 26382196](https://pubmed.ncbi.nlm.nih.gov/26382196/)
 - **Statistical Model**: Dynamic sample-specific reference panel selection (PCA + Picard HS QC distance); Gaussian mixture models on mappability-adjusted coverage windows; sex-aware allosomal genotyping.
 
@@ -201,7 +201,7 @@ flowchart TD
 
 ## 3. XHMM: PCA SVD Matrix-Denoising Exome CNV Caller
 
-- **Primary Module**: [`modules/callers/xhmm.nf`](file:///home/ywolberg/CNV-Caller-Combiner/modules/callers/xhmm.nf)
+- **Primary Module**: [`modules/callers/xhmm.nf`](../modules/callers/xhmm.nf)
 - **Publication**: Fromer et al., *Am. J. Hum. Genet.* (2012) [PMID: 23040492](https://pubmed.ncbi.nlm.nih.gov/23040492/)
 - **Statistical Model**: Singular Value Decomposition (SVD) Principal Component Analysis to subtract batch/plate noise; distance-weighted Viterbi HMM decoding on target z-scores.
 
@@ -288,7 +288,7 @@ flowchart TD
 
 ## 4. CNVkit: On-Target & Antitarget Exome Segmentation Caller
 
-- **Primary Module**: [`modules/callers/cnvkit.nf`](file:///home/ywolberg/CNV-Caller-Combiner/modules/callers/cnvkit.nf)
+- **Primary Module**: [`modules/callers/cnvkit.nf`](../modules/callers/cnvkit.nf)
 - **Publication**: Talevich et al., *PLoS Comput. Biol.* (2016) [PMID: 27100738](https://pubmed.ncbi.nlm.nih.gov/27100738/)
 - **Statistical Model**: On-target and off-target (antitarget) binning; GC, length, and repeat bias regression; Circular Binary Segmentation (CBS); discrete copy number mapping.
 
@@ -378,7 +378,7 @@ flowchart TD
 
 ## 5. GATK-gCNV: Hierarchical Bayesian MCMC Exome CNV Caller
 
-- **Primary Module**: [`modules/callers/gatk-gcnv.nf`](file:///home/ywolberg/CNV-Caller-Combiner/modules/callers/gatk-gcnv.nf)
+- **Primary Module**: [`modules/callers/gatk-gcnv.nf`](../modules/callers/gatk-gcnv.nf)
 - **Publication**: Babadi et al., *Nat. Genet.* (2023) [PMID: 37723223](https://pubmed.ncbi.nlm.nih.gov/37723223/)
 - **Statistical Model**: Hierarchical Bayesian probabilistic graphical model; MCMC and variational inference modeling global depth, interval capture efficiency, latent bias projections, and copy ratio; contig ploidy priors; interval sharding.
 
@@ -481,7 +481,7 @@ flowchart TD
 
 ## 6. ExomeDepth: Beta-Binomial Exome CNV Caller
 
-- **Primary Module**: [`modules/callers/exomedepth.nf`](file:///home/ywolberg/CNV-Caller-Combiner/modules/callers/exomedepth.nf)
+- **Primary Module**: [`modules/callers/exomedepth.nf`](../modules/callers/exomedepth.nf)
 - **Publication**: Plagnol et al., *Bioinformatics* (2012) [PMID: 22942019](https://pubmed.ncbi.nlm.nih.gov/22942019/)
 - **Statistical Model**: Dynamic sample-specific reference panel selection (correlation $\ge 0.97$); over-dispersed Beta-Binomial read count distribution; 3-state HMM with transition penalty; Bayes Factor (BF) variant quantification.
 
@@ -554,7 +554,7 @@ flowchart TD
 
 ## 7. SvABA: Local De Novo Assembly Structural Variant Caller
 
-- **Primary Module**: [`modules/callers/svaba.nf`](file:///home/ywolberg/CNV-Caller-Combiner/modules/callers/svaba.nf)
+- **Primary Module**: [`modules/callers/svaba.nf`](../modules/callers/svaba.nf)
 - **Publication**: Wala et al., *Genome Res.* (2018) [PMID: 29535149](https://pubmed.ncbi.nlm.nih.gov/29535149/)
 - **Algorithmic Model**: Target-restricted candidate read extraction (split reads, discordant pairs); localized de novo assembly via bidirected string graph (FM-index/BWT); contig realignment via BWA-MEM; base-pair resolution breakpoint calling.
 
@@ -623,7 +623,7 @@ flowchart TD
 
 ## 8. DRAGEN Germline Enrichment v4.4.6: Combined CNV & SV Caller
 
-- **Primary Module**: [`modules/callers/modules-icav2-dragen.nf`](file:///home/ywolberg/CNV-Caller-Combiner/modules/callers/modules-icav2-dragen.nf)
+- **Primary Module**: [`modules/callers/modules-icav2-dragen.nf`](../modules/callers/modules-icav2-dragen.nf)
 - **Foundational Publication**: Behera et al., *Nature Biotechnology* (2025) [DOI: 10.1038/s41587-024-02382-1](https://doi.org/10.1038/s41587-024-02382-1)
 - **Architecture**: Unified hardware-accelerated FPGA pipeline integrating multigenome graph mapping, in-run Panel of Normals (PoN) read-depth CNV calling, and Manta split-read/string-graph SV assembly.
 

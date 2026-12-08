@@ -32,6 +32,20 @@ import sys
 from pathlib import Path
 
 
+# --- Shared CNV-Caller-Combiner error-handling & CNV_DEBUG=1 diagnostics ---
+try:
+    _bin_dir = str(__import__('pathlib').Path(__file__).resolve().parent)
+    if _bin_dir not in __import__('sys').path:
+        __import__('sys').path.insert(0, _bin_dir)
+    from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
+except Exception:
+    def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
+            __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
+    def _cnv_run_diag(fn, *_a, **_kw):
+        return fn() or 0
+# ---------------------------------------------------------------------------
+
 def clean_sample_id(filename: str) -> str:
     """Derive a clean SampleID from a file name."""
     name = Path(filename).name
@@ -134,15 +148,18 @@ def main():
 
     for f in files:
         idx = find_index(f, chosen_type)
-        sid = clean_sample_id(f.name)
-
-        if sid in seen_ids:
-            sid = f"{sid}_{len(seen_ids)+1}"
-        seen_ids.add(sid)
-
         if not idx:
             missing_indices.append(f)
             continue
+
+        base_sid = clean_sample_id(f.name)
+        sid = base_sid
+        if sid in seen_ids:
+            suffix = 2
+            while f"{base_sid}_{suffix}" in seen_ids:
+                suffix += 1
+            sid = f"{base_sid}_{suffix}"
+        seen_ids.add(sid)
 
         rows.append((sid, str(f.resolve()), str(idx.resolve())))
 
@@ -179,4 +196,4 @@ def main():
     print()
 
 if __name__ == "__main__":
-    main()
+    __import__("sys").exit(_cnv_run_diag(main, "make_samplesheet.py"))

@@ -23,17 +23,19 @@ nextflow.enable.dsl=2
  * 1. Accessible Genome Masking (GENERATE_ACCESS):
  *    Generates an access.bed file masking non-sequenced heterochromatin, telomeres, and centromeric gaps.
  * 2. Automated Bin Sizing (AUTOBIN):
- *    Calculates optimal on-target and off-target bin sizes based on average library read depth and target density.
+ *    Deterministically selects a representative BAM+BAI to compute optimal on-target/antitarget bin sizes.
  * 3. Dual Coverage Extraction (COVERAGE):
- *    Extracts on-target (*.targetcoverage.cnn) and antitarget (*.antitargetcoverage.cnn) read counts.
- * 4. Reference Baseline Construction (REFERENCE / REFERENCE_FLAT):
- *    Combines coverage files from QC-passed control samples to generate a pooled reference (.cnn).
- *    Normalizes coverage for GC content, sequence repeats, and target bin size via LOESS regression.
- * 5. Single-Sample Normalization & Segmentation (FIX & SEGMENT):
- *    Subtracts the pooled reference baseline from the query sample to produce log2 copy ratios (.cnr).
- *    Executes Circular Binary Segmentation (CBS via DNAcopy) or HaarSeg to identify discrete copy segments (.cns).
- * 6. VCF Call Generation (CALL):
- *    Converts segmented log2 ratios into integer copy states and standard VCF records.
+ *    Extracts on-target (*.targetcoverage.cnn) and antitarget (*.antitargetcoverage.cnn) read counts
+ *    with explicit exit-code propagation for parallel target/antitarget workers.
+ * 4. Reference Baseline Construction (CREATE_POOLED_REFERENCE / CREATE_LOO_REFERENCE):
+ *    - N == 1: flat reference (no self-reference attenuation).
+ *    - 2 <= N <= 15: leave-one-out per-sample reference strictly excluding the test sample.
+ *    - N > 15: pooled reference built strictly from certified reference controls when provided.
+ * 5. Single-Sample Normalization & Segmentation (CALL_CNV):
+ *    Applies sex-aware CNV calling (--sample-sex when sexinfo is provided), producing .cnr, .cns,
+ *    and .call.cns files (with .cnr emitted for downstream ML depth-ratio feature extraction).
+ * 6. VCF & BED Call Export (EXPORT_RESULTS):
+ *    Exports sex-aware VCF 4.2 records with reference contig headers and BED intervals.
  *
  * CRITICAL ARCHITECTURAL REQUIREMENT: WHY CNVKIT REQUIRES UN-SLICED BAMS:
  * -------------------------------------------------------------------------------------------------
@@ -53,7 +55,6 @@ outdir = file(params.outdir, type: 'dir')
 // HELPER FUNCTION
 // =====================================================================================
 def is_large_run() {
-    // Safely fetch test_size, defaulting to -1 if missing
     def size = params.get('test_size', -1).toInteger()
     return (size > 50 || size == -1)
 }
@@ -65,39 +66,47 @@ def is_large_run() {
 process GENERATE_ACCESS {
     tag "Access"
     label 'cnvkit'
-    publishDir "${outdir}/out_CNVKIT/reference", mode: 'copy', overwrite: true
-    
-    input: 
+    publishDir "${outdir}/out_CNVKIT/reference", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
+
+    input:
     path fasta
-    
-    output: 
+
+    output:
     path "access.hg38.bed", emit: access_bed
-    
-    script: 
+
+    script:
     """
-    cnvkit.py access $fasta -o access.hg38.bed
+    cnvkit.py access ${fasta} -o access.hg38.bed
     """
 }
 
 process AUTOBIN {
     tag "Autobin"
     label 'cnvkit'
-    publishDir "${outdir}/out_CNVKIT/reference", mode: 'copy', overwrite: true
-    
-    input: 
+    publishDir "${outdir}/out_CNVKIT/reference", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
+
+    input:
     path fasta
     path targets
     path access
     path refflat
-    path bam 
-    
-    output: 
+    tuple path(bam), path(bai)
+
+    output:
     path "*.target.bed", emit: target_bed
     path "*.antitarget.bed", emit: antitarget_bed
-    
-    script: 
+
+    script:
     """
-    cnvkit.py autobin -t $targets -g $access --fasta $fasta --annotate $refflat --short-names $bam
+    if [ -e "${bai}" ] && [ "${bai.name}" != "NO_BAI" ]; then
+        if [ -L "${bai}" ]; then
+            real_bai=\$(readlink -f "${bai}")
+            rm -f "${bai}"
+            cp "\$real_bai" "${bai}"
+        fi
+        touch "${bai}"
+    fi
+    cnvkit.py autobin -t ${targets} -g ${access} --fasta ${fasta} --annotate ${refflat} --short-names ${bam}
     """
 }
 
@@ -105,121 +114,169 @@ process COVERAGE {
     tag "$sample_id"
     label 'cnvkit'
     memory { is_large_run() ? '16 GB' : '8 GB' }
-    
-    input: 
+
+    input:
     tuple val(sample_id), path(bam), path(bai)
     path target_bed
     path antitarget_bed
-    
-    output: 
+
+    output:
     tuple val(sample_id), path("${sample_id}.targetcoverage.cnn"), emit: target_cov
     tuple val(sample_id), path("${sample_id}.antitargetcoverage.cnn"), emit: antitarget_cov
-    
+
     script:
     """
-    # Resolve the symlink to get the real source path of the index file
-    real_bai=\$(readlink -f $bai)
-    # Remove the staged symlink
-    rm -f $bai
-    # Copy the real index file into the local directory
-    cp "\$real_bai" $bai
-    # Touch the local index file to update its timestamp so it is newer than the BAM file
-    touch $bai
+    # Copy symlinked index locally so timestamp is newer than BAM without mutating upstream target or deleting copy-staged files
+    if [ -L "${bai}" ]; then
+        real_bai=\$(readlink -f "${bai}")
+        rm -f "${bai}"
+        cp "\$real_bai" "${bai}"
+    fi
+    [ -e "${bai}" ] && touch "${bai}"
 
-    # Run target and antitarget coverage collection in parallel, allocating 2 threads to each
-    cnvkit.py coverage $bam $target_bed -o ${sample_id}.targetcoverage.cnn -p 2 &
-    cnvkit.py coverage $bam $antitarget_bed -o ${sample_id}.antitargetcoverage.cnn -p 2 &
-    wait
+    # Run target and antitarget coverage collection in parallel with explicit PID exit-status checking
+    cnvkit.py coverage "${bam}" "${target_bed}" -o "${sample_id}.targetcoverage.cnn" -p 2 &
+    pid_target=\$!
+    cnvkit.py coverage "${bam}" "${antitarget_bed}" -o "${sample_id}.antitargetcoverage.cnn" -p 2 &
+    pid_anti=\$!
+
+    rc_target=0
+    rc_anti=0
+    wait "\$pid_target" || rc_target=\$?
+    wait "\$pid_anti"   || rc_anti=\$?
+    if [ "\$rc_target" -ne 0 ] || [ "\$rc_anti" -ne 0 ]; then
+        echo "[CNVKIT COVERAGE ERROR] sample=${sample_id} target_rc=\$rc_target antitarget_rc=\$rc_anti" >&2
+        exit 1
+    fi
     """
 }
 
 process CREATE_POOLED_REFERENCE {
     tag "Pooled_Ref"
     label 'cnvkit'
-    publishDir "${outdir}/out_CNVKIT/reference", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_CNVKIT/reference", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
     memory { is_large_run() ? '64 GB' : '24 GB' }
-    
-    input: 
+
+    input:
     path fasta
-    path covs 
-    
-    output: 
+    path target_bed
+    path antitarget_bed
+    val is_singleton
+    path covs
+
+    output:
     path "pooled_reference.cnn", emit: ref_cnn
-    
-    script: 
+
+    script:
+    if (is_singleton) {
+        """
+        # Singleton cohort (N == 1): build a flat reference to avoid 100% self-reference signal cancellation
+        cnvkit.py reference --fasta "${fasta}" -t "${target_bed}" -a "${antitarget_bed}" -o pooled_reference.cnn
+        """
+    } else {
+        """
+        cnvkit.py reference *.cnn --fasta "${fasta}" -o pooled_reference.cnn
+        """
+    }
+}
+
+process CREATE_LOO_REFERENCE {
+    tag "LOO_Ref_${sample_id}"
+    label 'cnvkit'
+    memory { is_large_run() ? '32 GB' : '16 GB' }
+
+    input:
+    tuple val(sample_id), path(ref_covs)
+    path fasta
+
+    output:
+    tuple val(sample_id), path("${sample_id}.loo_reference.cnn"), emit: ref_cnn
+
+    script:
     """
-    cnvkit.py reference *.cnn --fasta $fasta -o pooled_reference.cnn
+    # Leave-one-out reference for small cohorts (2 <= N <= 15): strictly excludes test sample ${sample_id}
+    cnvkit.py reference *.cnn --fasta "${fasta}" -o "${sample_id}.loo_reference.cnn"
     """
 }
 
 process CALL_CNV {
     tag "$sample_id"
     label 'cnvkit'
-    publishDir "${outdir}/out_CNVKIT/calls/${sample_id}", mode: 'copy', overwrite: true
-    
-    input: 
-    tuple val(sample_id), path(t_cov), path(t_anticov)
-    path reference
-    
-    output: 
+    publishDir "${outdir}/out_CNVKIT/calls/${sample_id}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
+
+    input:
+    tuple val(sample_id), path(t_cov), path(t_anticov), path(reference)
+    path sexinfo_file
+
+    output:
     tuple val(sample_id), path("${sample_id}.cnr"), path("${sample_id}.cns"), path("${sample_id}.call.cns"), emit: results
+    tuple val(sample_id), path("${sample_id}.cnr"), emit: cnr
     path "*.pdf"
-    
+
     script:
     """
-    cnvkit.py fix $t_cov $t_anticov $reference -o ${sample_id}.cnr
-    cnvkit.py segment ${sample_id}.cnr -o ${sample_id}.cns -p ${task.cpus}
-    cnvkit.py call ${sample_id}.cns -o ${sample_id}.call.cns
-    cnvkit.py scatter ${sample_id}.cnr -s ${sample_id}.cns -o ${sample_id}-scatter.pdf
-    cnvkit.py diagram ${sample_id}.cnr -s ${sample_id}.cns -o ${sample_id}-diagram.pdf
+    sex_flag=""
+    if [ "${sexinfo_file.name}" != "NO_SEXINFO_FILE" ] && [ -f "${sexinfo_file}" ]; then
+        raw_sex=\$(awk -v sid="${sample_id}" '
+            {
+                gsub(/\\r\$/, "");
+                if (\$0 ~ /^[[:space:]]*#/ || NF < 2) next;
+                if (\$1 == sid) { print toupper(\$2); exit }
+            }' "${sexinfo_file}")
+        case "\$raw_sex" in
+            M|MALE|1|XY)   sex_flag="--sample-sex male" ;;
+            F|FEMALE|2|XX) sex_flag="--sample-sex female" ;;
+        esac
+    fi
+
+    cnvkit.py fix "${t_cov}" "${t_anticov}" "${reference}" -o "${sample_id}.cnr"
+    cnvkit.py segment "${sample_id}.cnr" -o "${sample_id}.cns" -p ${task.cpus}
+    cnvkit.py call "${sample_id}.cns" \$sex_flag -o "${sample_id}.call.cns"
+    cnvkit.py scatter "${sample_id}.cnr" -s "${sample_id}.cns" -o "${sample_id}-scatter.pdf"
+    cnvkit.py diagram "${sample_id}.cnr" -s "${sample_id}.cns" -o "${sample_id}-diagram.pdf"
     """
 }
 
 process EXPORT_RESULTS {
     tag "$sample_id"
     label 'cnvkit'
-    publishDir "${outdir}/out_CNVKIT/vcfs", mode: 'copy', overwrite: true, pattern: "*.bed"
-    
-    input: 
+    publishDir "${outdir}/out_CNVKIT/vcfs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true, pattern: "*.bed"
+
+    input:
     tuple val(sample_id), path(cnr), path(cns), path(call_cns)
     path fasta_fai
-    
-    output: 
+    path sexinfo_file
+
+    output:
     path("${sample_id}_CNVKIT_output.vcf"), emit: vcf
     path("${sample_id}_calls.bed"), emit: bed
-    
+
     script:
     """
-    # Export raw CNVkit results
-    cnvkit.py export vcf $call_cns -i $sample_id -o temp.vcf
-    cnvkit.py export bed $call_cns -i $sample_id -o ${sample_id}_calls.bed
+    sex_flag=""
+    if [ "${sexinfo_file.name}" != "NO_SEXINFO_FILE" ] && [ -f "${sexinfo_file}" ]; then
+        raw_sex=\$(awk -v sid="${sample_id}" '
+            {
+                gsub(/\\r\$/, "");
+                if (\$0 ~ /^[[:space:]]*#/ || NF < 2) next;
+                if (\$1 == sid) { print toupper(\$2); exit }
+            }' "${sexinfo_file}")
+        case "\$raw_sex" in
+            M|MALE|1|XY)   sex_flag="--sample-sex male" ;;
+            F|FEMALE|2|XX) sex_flag="--sample-sex female" ;;
+        esac
+    fi
+
+    # Export raw CNVkit results with sex-aware ploidy handling
+    cnvkit.py export vcf "${call_cns}" -i "${sample_id}" \$sex_flag -o temp.vcf
+    cnvkit.py export bed "${call_cns}" -i "${sample_id}" -o "${sample_id}_calls.bed"
 
     # Generate contig headers from the FAI file
-    awk '{printf("##contig=<ID=%s,length=%s>\\n", \$1, \$2)}' $fasta_fai > contigs.hdr
+    awk '{printf("##contig=<ID=%s,length=%s>\\n", \$1, \$2)}' "${fasta_fai}" > contigs.hdr
 
     # Inject the contig headers right after the ##fileformat line in the VCF
-    sed -e '/##fileformat/r contigs.hdr' temp.vcf > ${sample_id}_CNVKIT_output.vcf
+    sed -e '/##fileformat/r contigs.hdr' temp.vcf > "${sample_id}_CNVKIT_output.vcf"
     rm -f temp.vcf contigs.hdr
-    """
-}
-
-process FILTER_CNVKIT_CNVS {
-    tag "${vcf_file.simpleName}"
-    label 'bcftools'
-    publishDir "${outdir}/out_CNVKIT/vcfs", mode: 'copy', overwrite: true, pattern: "*.vcf"
-    
-    input:
-    path vcf_file
-    val q_threshold
-    
-    output:
-    path("${vcf_file.name}"), emit: filtered_vcf
-    
-    script:
-    def sample_name = vcf_file.simpleName - '_CNVKIT_output'
-    """
-    bcftools filter -i "(FMT/GQ >= ${q_threshold} || FMT/CNQ >= ${q_threshold}) && ((INFO/SVTYPE == 'DEL' && INFO/SVLEN >= -5000000) || (INFO/SVTYPE == 'DUP' && INFO/SVLEN <= 5000000))" ${vcf_file} -o temp.vcf
-    mv temp.vcf ${sample_name}_CNVKIT_output.vcf
     """
 }
 
@@ -233,41 +290,100 @@ workflow CNVKIT {
     fasta_ch            // path: reference FASTA
     targets_ch          // path: target BED file
     refflat_ch          // path: refFlat annotation file
-    bam_for_autobin_ch  // path: single BAM file used for autobin bin size estimation
+    bam_for_autobin_ch  // path: legacy compatibility slot (autobin BAM+BAI is derived deterministically from bam_ch)
 
     main:
+    def ref_set = (params.get('reference_samples', null) && file(params.reference_samples).exists())
+        ? (file(params.reference_samples).readLines().collect { it.trim() }.findAll { it } as Set)
+        : ([] as Set)
+
+    def sexinfo_path = (params.get('sexinfo', null) && file(params.sexinfo).exists())
+        ? file(params.sexinfo)
+        : file('NO_SEXINFO_FILE')
+
     // Step 1: Generate accessible regions from the reference genome
     GENERATE_ACCESS(fasta_ch)
 
-    // Step 2: Auto-bin targets and antitargets
-    AUTOBIN(fasta_ch, targets_ch, GENERATE_ACCESS.out.access_bed, refflat_ch, bam_for_autobin_ch)
+    // Step 2: Deterministically select representative BAM+BAI for autobin (preferring certified reference pool)
+    autobin_bam_bai_ch = bam_ch
+        .toSortedList { a, b -> a[0] <=> b[0] }
+        .map { sorted_bams ->
+            def preferred = ref_set ? sorted_bams.find { sid, bam, bai -> ref_set.contains(sid) } : null
+            def chosen = preferred ?: sorted_bams[0]
+            tuple(chosen[1], chosen[2])
+        }
+
+    AUTOBIN(fasta_ch, targets_ch, GENERATE_ACCESS.out.access_bed, refflat_ch, autobin_bam_bai_ch)
 
     // Step 3: Calculate target and antitarget coverage per sample
     COVERAGE(bam_ch, AUTOBIN.out.target_bed, AUTOBIN.out.antitarget_bed)
 
-    // Step 4: Create pooled reference from all sample coverages
-    all_covs_ch = COVERAGE.out.target_cov
-        .mix(COVERAGE.out.antitarget_cov)
-        .map { sample_id, cov -> cov }
-        .collect()
+    // Step 4: Construct reference baseline with anti-self-attenuation routing:
+    //   - N == 1: flat reference
+    //   - 2 <= N <= 15: leave-one-out per-sample reference excluding test sample
+    //   - N > 15: pooled reference (preferring certified ref_set when >= 2 controls match)
+    paired_covs_ch = COVERAGE.out.target_cov
+        .join(COVERAGE.out.antitarget_cov, by: 0, failOnMismatch: true)
 
-    CREATE_POOLED_REFERENCE(fasta_ch, all_covs_ch)
+    cohort_covs_ch = paired_covs_ch
+        .toSortedList { a, b -> a[0] <=> b[0] }
+        .branch { list ->
+            loo:    list.size() >= 2 && list.size() <= 15
+            pooled: true
+        }
 
-    // Step 5: Call CNVs per sample using the pooled reference
-    cnv_input_ch = COVERAGE.out.target_cov
-        .join(COVERAGE.out.antitarget_cov, by: 0)
+    // 4A: Leave-one-out reference path (2 <= N <= 15)
+    loo_inputs_ch = cohort_covs_ch.loo.flatMap { all_samples ->
+        all_samples.collect { sid, t_cov, a_cov ->
+            def cert_others = ref_set ? all_samples.findAll { s, t, a -> s != sid && ref_set.contains(s) } : []
+            def ref_pool = (cert_others.size() >= 2) ? cert_others : all_samples.findAll { s, t, a -> s != sid }
+            def cov_files = ref_pool.collectMany { s, t, a -> [t, a] }
+            tuple(sid, cov_files)
+        }
+    }
+    CREATE_LOO_REFERENCE(loo_inputs_ch, fasta_ch)
 
-    CALL_CNV(cnv_input_ch, CREATE_POOLED_REFERENCE.out.ref_cnn)
+    loo_call_in_ch = paired_covs_ch
+        .join(CREATE_LOO_REFERENCE.out.ref_cnn, by: 0)
 
-    // Step 6: Export CNV results as VCF and BED per sample
-    fasta_fai_ch = file(fasta_ch.toString() + '.fai')
-    EXPORT_RESULTS(CALL_CNV.out.results, fasta_fai_ch)
+    // 4B: Singleton flat reference (N == 1) or pooled cohort reference (N > 15)
+    pooled_flag_ch = cohort_covs_ch.pooled.map { all_samples -> all_samples.size() == 1 }
+    pooled_covs_ch = cohort_covs_ch.pooled.map { all_samples ->
+        def matched = ref_set ? all_samples.findAll { s, t, a -> ref_set.contains(s) } : []
+        def selected = (matched.size() >= 2) ? matched : all_samples
+        selected.collectMany { s, t, a -> [t, a] }
+    }
+    CREATE_POOLED_REFERENCE(
+        fasta_ch,
+        AUTOBIN.out.target_bed,
+        AUTOBIN.out.antitarget_bed,
+        pooled_flag_ch,
+        pooled_covs_ch
+    )
+
+    pooled_call_in_ch = cohort_covs_ch.pooled
+        .flatMap { all_samples -> all_samples }
+        .combine(CREATE_POOLED_REFERENCE.out.ref_cnn)
+
+    // Step 5: Call CNVs per sample using its assigned reference (.cnn)
+    call_cnv_in_ch = loo_call_in_ch.mix(pooled_call_in_ch)
+    CALL_CNV(call_cnv_in_ch, sexinfo_path)
+
+    // Step 6: Export CNV results as VCF and BED per sample (honoring params.fai when explicitly provided)
+    fasta_fai_ch = (params.get('fai', null) && file(params.fai).exists())
+        ? Channel.value(file(params.fai))
+        : (fasta_ch instanceof java.nio.file.Path
+            ? Channel.value(file("${fasta_ch}.fai"))
+            : fasta_ch.map { f -> file("${f}.fai") })
+
+    EXPORT_RESULTS(CALL_CNV.out.results, fasta_fai_ch, sexinfo_path)
 
     // Step 7: Compress, sort, index, and annotate each VCF with TOOL=CNVkit (quality filtering is handled centrally in quality-filters.nf)
     BGZIP_SORT_INDEX_VCF(EXPORT_RESULTS.out.vcf, 'CNVkit', 'out_CNVKIT')
 
     emit:
     target_cov       = COVERAGE.out.target_cov
+    cnr              = CALL_CNV.out.cnr
     sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
     sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
     bed              = EXPORT_RESULTS.out.bed

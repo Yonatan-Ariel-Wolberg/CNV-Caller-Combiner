@@ -23,9 +23,12 @@ import sys
 
 import pandas as pd
 import xgboost as xgb
-from imblearn.over_sampling import SMOTE
-from sklearn.model_selection import StratifiedKFold, cross_val_score
-from sklearn.metrics import roc_curve, precision_recall_curve, auc, average_precision_score
+from sklearn.model_selection import GroupKFold, StratifiedKFold
+try:
+    from sklearn.model_selection import StratifiedGroupKFold
+except ImportError:
+    StratifiedGroupKFold = None
+from sklearn.metrics import roc_curve, precision_recall_curve, auc, average_precision_score, f1_score
 import numpy as np
 
 try:
@@ -38,105 +41,138 @@ except ImportError:
 # produces fully-populated is_{caller} and qual_norm_{caller} columns in the
 # feature matrix.  Callers not provided will have NaN / 0 for their columns.
 SUPPORTED_CALLERS = ('canoes', 'clamms', 'xhmm', 'gatk_gcnv', 'cnvkit', 'dragen', 'exomedepth')
+EXPLICIT_CALLER_COLS = tuple(f'is_{c}' for c in SUPPORTED_CALLERS)
 
 # Minimum number of distinct callers required for training the ML classifier.
-# With fewer than two callers, the concordance feature is always 1 and
-# provides no discriminative signal; at least two callers must contribute to
-# the merged input VCF.
 MIN_CALLERS_FOR_TRAINING = 2
+
+try:
+    _repo_bin = str(__import__('pathlib').Path(__file__).resolve().parents[2] / 'bin')
+    if _repo_bin not in sys.path:
+        sys.path.insert(0, _repo_bin)
+    from lib.interval_utils import IntervalIndex, norm_chrom as _norm_chrom_chr
+except Exception:
+    IntervalIndex = None
+    def _norm_chrom_chr(c):
+        s = str(c).strip()
+        if s.lower().startswith('chr'):
+            s = s[3:]
+        return f'chr{s}' if s else ''
+
+
+def _clean_chrom(chrom):
+    """Canonical bare chromosome string (strips leading chr/CHR; MT -> M)."""
+    c = _norm_chrom_chr(chrom)
+    return c[3:] if c.startswith('chr') else c
 
 
 def _normalise_cnv_type(value):
     """
     Normalizes CNV type labels.
-
-    Args:
-        value (str or int): Value representing CNV type (e.g. '1', 'DUP', 'DEL').
-
-    Returns:
-        str: 'DUP' for duplications, 'DEL' for deletions, or the raw normalized string.
     """
     if pd.isna(value):
         return None
     text = str(value).strip().upper()
-    if text in {'1', 'DUP', 'DUPLICATION'}:
+    if text in {'1', '1.0', 'DUP', '<DUP>', 'DUPLICATION', 'GAIN'} or 'DUP' in text:
         return 'DUP'
-    if text in {'0', 'DEL', 'DELETION'}:
+    if text in {'0', '0.0', 'DEL', '<DEL>', 'DELETION', 'LOSS'} or 'DEL' in text:
         return 'DEL'
     return text
 
 
 def _overlap_len(a_start, a_end, b_start, b_end):
-    """
-    Calculates overlap length between two coordinate intervals.
-
-    Args:
-        a_start (int): Start of first interval.
-        a_end (int): End of first interval.
-        b_start (int): Start of second interval.
-        b_end (int): End of second interval.
-
-    Returns:
-        int: Length of overlapping region (0 if no overlap).
-    """
+    """Calculates overlap length between two half-open intervals."""
     return max(0, min(a_end, b_end) - max(a_start, b_start))
 
 
 def _load_probes(probes_bed):
-    """
-    Loads capture-target probes from a BED file.
-
-    Args:
-        probes_bed (str): Path to target probes BED file.
-
-    Returns:
-        pd.DataFrame: Dataframe with target probes, containing 'probe_id',
-                      'chrom', 'start', and 'end'.
-    """
+    """Loads capture-target probes from a BED file with chr-normalised IntervalIndex."""
     probes = pd.read_csv(
         probes_bed,
         sep='\t',
         header=None,
         names=['chrom', 'start', 'end'],
         usecols=[0, 1, 2],
+        comment='#',
     )
-    probes['chrom'] = probes['chrom'].astype(str)
+    probes['chrom'] = probes['chrom'].apply(_clean_chrom)
     probes['start'] = probes['start'].astype(int)
     probes['end'] = probes['end'].astype(int)
     probes = probes.reset_index().rename(columns={'index': 'probe_id'})
     return probes
 
 
-def _probe_ids_for_interval(chrom, start, end, probes_df):
-    """
-    Finds target probe IDs overlapping a given coordinate interval.
+def _build_probe_indices(probes_df):
+    """Build per-chrom IntervalIndex storing probe_id payloads (AUD-082)."""
+    if IntervalIndex is None:
+        return None
+    by_chrom = {}
+    for chrom, grp in probes_df.groupby('chrom'):
+        ivs = list(zip(grp['start'].tolist(), grp['end'].tolist()))
+        pids = grp['probe_id'].tolist()
+        by_chrom[str(chrom)] = IntervalIndex(ivs, payloads=pids)
+    return by_chrom
 
-    Args:
-        chrom (str): Chromosome name.
-        start (int): Start coordinate.
-        end (int): End coordinate.
-        probes_df (pd.DataFrame): Probes dataframe from _load_probes.
 
-    Returns:
-        set: Set of probe IDs that overlap the interval.
-    """
+def _probe_ids_for_interval(chrom, start, end, probes_df, probe_indices=None):
+    """Finds target probe IDs overlapping half-open [start, end)."""
+    c = _clean_chrom(chrom)
+    if probe_indices is not None:
+        idx = probe_indices.get(c)
+        return set(idx.query_payloads(int(start), int(end))) if idx is not None else set()
     hit = probes_df[
-        (probes_df['chrom'] == str(chrom))
+        (probes_df['chrom'] == c)
         & (probes_df['start'] < int(end))
         & (probes_df['end'] > int(start))
     ]
     return set(hit['probe_id'].tolist())
 
 
+def load_truth_labels_table(truth_file):
+    """Load truth labels TSV/CSV with semantic column normalisation (AUD-030)."""
+    try:
+        df = pd.read_csv(truth_file, sep='\t')
+        if len(df.columns) < 4:
+            df = pd.read_csv(truth_file, sep=r'\s+', engine='python')
+        if len(df.columns) < 4:
+            df = pd.read_csv(truth_file, sep=',')
+    except Exception:
+        df = pd.read_csv(truth_file, sep=None, engine='python')
 
-def merge_features_with_truth_labels(features_df, labels_df, probes_bed=None, min_shared_probes=1):
-    """Merge feature rows with truth labels.
+    col_map = {}
+    for col in df.columns:
+        cl = col.lower().strip()
+        if cl in ('sample_id', 'egan_id', 'sample', 'egaf', 'egan'):
+            col_map[col] = 'sample_id'
+        elif cl in ('chrom', 'chr', 'chromosome'):
+            col_map[col] = 'chrom'
+        elif cl in ('start', 'pos', 'start_pos', 'begin'):
+            col_map[col] = 'start'
+        elif cl in ('end', 'stop', 'end_pos'):
+            col_map[col] = 'end'
+        elif cl in ('cnv_type', 'svtype', 'type', 'event_type'):
+            col_map[col] = 'cnv_type'
+        elif cl in ('truth_label', 'label', 'class', 'validation_status'):
+            col_map[col] = 'truth_label'
+    df = df.rename(columns=col_map)
+    if 'truth_label' not in df.columns:
+        df['truth_label'] = 1
+    return df
 
-    Matching strategy:
-      1. Exact key match on sample/chrom/start/end/cnv_type_norm.
-      2. Optional fallback for unmatched rows: probe-overlap matching when
-         ``probes_bed`` is provided. CNV pairs are considered matches when they
-         share at least ``min_shared_probes`` probes on the same sample/chrom/type.
+
+def merge_features_with_truth_labels(
+    features_df,
+    labels_df,
+    probes_bed=None,
+    min_shared_probes=1,
+    label_unmatched_as_negative=None,
+):
+    """Merge feature rows with truth labels (AUD-030).
+
+    - Normalises chromosome prefixes (chr1 == 1) and DEL/DUP encodings.
+    - Aligns 1-based VCF feature start with 0-based BED truth coordinates.
+    - On positive-only truthsets (all labels == 1), assigns truth_label = 0 to
+      unmatched candidate calls instead of dropping them (preventing single-class crash).
     """
     features = features_df.copy()
     labels = labels_df.copy()
@@ -144,107 +180,146 @@ def merge_features_with_truth_labels(features_df, labels_df, probes_bed=None, mi
     if min_shared_probes < 1:
         raise ValueError('min_shared_probes must be >= 1')
 
-    features['chrom'] = features['chrom'].astype(str)
-    labels['chrom'] = labels['chrom'].astype(str)
+    features['sample_id'] = features['sample_id'].astype(str).str.strip()
+    labels['sample_id'] = labels['sample_id'].astype(str).str.strip()
+    features['chrom_norm'] = features['chrom'].apply(_clean_chrom)
+    labels['chrom_norm'] = labels['chrom'].apply(_clean_chrom)
+    features['start'] = features['start'].astype(int)
+    features['end'] = features['end'].astype(int)
+    labels['start'] = labels['start'].astype(int)
+    labels['end'] = labels['end'].astype(int)
     features['cnv_type_norm'] = features['cnv_type'].apply(_normalise_cnv_type)
     labels['cnv_type_norm'] = labels['cnv_type'].apply(_normalise_cnv_type)
+    labels['truth_label'] = labels['truth_label'].astype(int)
 
-    labels = labels.reset_index().rename(columns={'index': '_label_row_id'})
+    has_explicit_negatives = bool((labels['truth_label'] == 0).any())
+    if label_unmatched_as_negative is None:
+        label_unmatched_as_negative = not has_explicit_negatives
+
+    labels = labels.reset_index(drop=True)
+    labels['_label_row_id'] = labels.index.astype(int)
     labels_subset = labels[
-        ['sample_id', 'chrom', 'start', 'end', 'cnv_type_norm', 'truth_label', '_label_row_id']
-    ]
+        ['sample_id', 'chrom_norm', 'start', 'end', 'cnv_type_norm', 'truth_label', '_label_row_id']
+    ].drop_duplicates(subset=['sample_id', 'chrom_norm', 'start', 'end', 'cnv_type_norm'], keep='first')
+
     merged = features.merge(
         labels_subset,
-        on=['sample_id', 'chrom', 'start', 'end', 'cnv_type_norm'],
+        on=['sample_id', 'chrom_norm', 'start', 'end', 'cnv_type_norm'],
         how='left',
     )
+
+    # Also match 1-based VCF start vs 0-based BED start (start - 1)
+    unmatched_mask = merged['truth_label'].isna()
+    if unmatched_mask.any():
+        lbl_by_key = {
+            (r['sample_id'], r['chrom_norm'], int(r['start']), int(r['end']), r['cnv_type_norm']): (int(r['truth_label']), int(r['_label_row_id']))
+            for _, r in labels_subset.iterrows()
+        }
+        for f_idx in merged.index[unmatched_mask]:
+            row = merged.loc[f_idx]
+            for s_shift in (-1, 1):
+                hit = lbl_by_key.get((row['sample_id'], row['chrom_norm'], int(row['start']) + s_shift, int(row['end']), row['cnv_type_norm']))
+                if hit is not None:
+                    merged.at[f_idx, 'truth_label'] = hit[0]
+                    merged.at[f_idx, '_label_row_id'] = hit[1]
+                    break
 
     exact_match_count = int(merged['truth_label'].notna().sum())
     probe_match_count = 0
 
-    if probes_bed:
-        unmatched_idx = merged.index[merged['truth_label'].isna()].tolist()
-        if unmatched_idx:
-            probes = _load_probes(probes_bed)
-            used_exact_label_ids = set(
-                merged.loc[merged['truth_label'].notna(), '_label_row_id']
-                .dropna()
-                .astype(int)
-                .tolist()
-            )
-            probe_cache = {}
+    unmatched_idx = merged.index[merged['truth_label'].isna()].tolist()
+    if unmatched_idx:
+        probes = _load_probes(probes_bed) if (probes_bed and os.path.exists(probes_bed)) else None
+        probe_indices = _build_probe_indices(probes) if probes is not None else None
+        used_exact_label_ids = set(
+            merged.loc[merged['truth_label'].notna(), '_label_row_id']
+            .dropna()
+            .astype(int)
+            .tolist()
+        )
+        probe_cache = {}
+        lbl_by_sample_chrom = {}
+        for _, lbl in labels.iterrows():
+            lid = int(lbl['_label_row_id'])
+            if lid in used_exact_label_ids:
+                continue
+            lbl_by_sample_chrom.setdefault((lbl['sample_id'], lbl['chrom_norm'], lbl['cnv_type_norm']), []).append(lbl)
 
-            # Build candidate matches scored by shared probe count + bp overlap.
-            candidates = []
-            for f_idx in unmatched_idx:
-                feat = merged.loc[f_idx]
-                f_key = (feat['chrom'], int(feat['start']), int(feat['end']))
+        candidates = []
+        for f_idx in unmatched_idx:
+            feat = merged.loc[f_idx]
+            f_s0 = max(0, int(feat['start']) - 1)
+            f_e0 = max(f_s0 + 1, int(feat['end']))
+            f_len = max(1, f_e0 - f_s0)
+            lbl_candidates = lbl_by_sample_chrom.get((feat['sample_id'], feat['chrom_norm'], feat['cnv_type_norm']), [])
+            if not lbl_candidates:
+                continue
+
+            f_probe_ids = None
+            if probes is not None:
+                f_key = (feat['chrom_norm'], f_s0, f_e0)
                 if f_key not in probe_cache:
-                    probe_cache[f_key] = _probe_ids_for_interval(
-                        feat['chrom'], feat['start'], feat['end'], probes
-                    )
+                    probe_cache[f_key] = _probe_ids_for_interval(feat['chrom_norm'], f_s0, f_e0, probes, probe_indices)
                 f_probe_ids = probe_cache[f_key]
-                if not f_probe_ids:
+
+            for lbl in lbl_candidates:
+                l_s0 = max(0, int(lbl['start']))
+                l_e0 = max(l_s0 + 1, int(lbl['end']))
+                l_len = max(1, l_e0 - l_s0)
+                bp_overlap = _overlap_len(f_s0, f_e0, l_s0, l_e0)
+                if bp_overlap <= 0:
                     continue
-                lbl_candidates = labels[
-                    (labels['sample_id'] == feat['sample_id'])
-                    & (labels['chrom'] == feat['chrom'])
-                    & (labels['cnv_type_norm'] == feat['cnv_type_norm'])
-                    & (~labels['_label_row_id'].isin(used_exact_label_ids))
-                ]
-                for l_idx, lbl in lbl_candidates.iterrows():
-                    l_key = (lbl['chrom'], int(lbl['start']), int(lbl['end']))
+
+                shared_probes = 0
+                if probes is not None and f_probe_ids:
+                    l_key = (lbl['chrom_norm'], l_s0, l_e0)
                     if l_key not in probe_cache:
-                        probe_cache[l_key] = _probe_ids_for_interval(
-                            lbl['chrom'], lbl['start'], lbl['end'], probes
-                        )
-                    l_probe_ids = probe_cache[l_key]
-                    shared_probes = len(f_probe_ids & l_probe_ids)
-                    if shared_probes < min_shared_probes:
-                        continue
-                    bp_overlap = _overlap_len(feat['start'], feat['end'], lbl['start'], lbl['end'])
+                        probe_cache[l_key] = _probe_ids_for_interval(lbl['chrom_norm'], l_s0, l_e0, probes, probe_indices)
+                    shared_probes = len(f_probe_ids & probe_cache[l_key])
+
+                ro_feat = bp_overlap / float(f_len)
+                ro_lbl = bp_overlap / float(l_len)
+                matched = False
+                if probes is not None:
+                    matched = (shared_probes >= min_shared_probes)
+                else:
+                    matched = (ro_feat >= 0.5 and (l_len >= f_len or ro_lbl >= 0.5))
+
+                if matched:
                     candidates.append((
                         shared_probes,
                         bp_overlap,
                         f_idx,
                         int(lbl['_label_row_id']),
-                        lbl['truth_label'],
+                        int(lbl['truth_label']),
                     ))
 
-            # Greedy one-to-one assignment by best candidate score.
-            candidates.sort(reverse=True)
-            used_features = set()
-            used_labels = set(used_exact_label_ids)
-            for _, _, f_idx, label_row_id, truth_label in candidates:
-                if f_idx in used_features or label_row_id in used_labels:
-                    continue
-                merged.at[f_idx, 'truth_label'] = truth_label
-                merged.at[f_idx, '_label_row_id'] = label_row_id
-                used_features.add(f_idx)
-                used_labels.add(label_row_id)
-                probe_match_count += 1
+        candidates.sort(reverse=True)
+        used_features = set()
+        used_labels = set(used_exact_label_ids)
+        for _, _, f_idx, label_row_id, truth_label in candidates:
+            if f_idx in used_features:
+                continue
+            if not label_unmatched_as_negative and label_row_id in used_labels:
+                continue
+            merged.at[f_idx, 'truth_label'] = truth_label
+            merged.at[f_idx, '_label_row_id'] = label_row_id
+            used_features.add(f_idx)
+            used_labels.add(label_row_id)
+            probe_match_count += 1
 
-    merged = merged[merged['truth_label'].notna()].copy()
+    if label_unmatched_as_negative:
+        merged['truth_label'] = merged['truth_label'].fillna(0)
+    else:
+        merged = merged[merged['truth_label'].notna()].copy()
+
     merged['truth_label'] = merged['truth_label'].astype(int)
-    merged = merged.drop(columns=['cnv_type_norm', '_label_row_id'], errors='ignore')
+    merged = merged.drop(columns=['chrom_norm', 'cnv_type_norm', '_label_row_id'], errors='ignore')
     return merged, exact_match_count, probe_match_count
 
 
 def validate_min_callers(caller_columns):
-    """Raise ValueError when fewer than MIN_CALLERS_FOR_TRAINING callers are present.
-
-    Parameters
-    ----------
-    caller_columns : list[str]
-        Names of per-caller flag columns found in the training data.
-        These are either ``is_{caller}`` names (feature-extraction output)
-        or ``caller_{i}_flag`` names (legacy supp_vec split).
-
-    Raises
-    ------
-    ValueError
-        If ``len(caller_columns) < MIN_CALLERS_FOR_TRAINING``.
-    """
+    """Raise ValueError when fewer than MIN_CALLERS_FOR_TRAINING callers are present."""
     if len(caller_columns) < MIN_CALLERS_FOR_TRAINING:
         raise ValueError(
             f"At least {MIN_CALLERS_FOR_TRAINING} CNV callers are required for "
@@ -258,30 +333,17 @@ def validate_min_callers(caller_columns):
 def prepare_training_data(raw_df, num_callers=7):
     """
     Prepares the features dataframe for ML training.
-
-    Ensures the presence of binary caller indicator features. In legacy workflows,
-    parses the SURVIVOR/Truvari support vector (supp_vec) into individual columns.
-
-    Args:
-        raw_df (pd.DataFrame): Raw concatenated features.
-        num_callers (int): Number of caller columns in the pipeline.
-
-    Returns:
-        pd.DataFrame: Formatted features dataframe.
+    Restricts caller detection strictly to the 7 explicit SUPPORTED_CALLERS flags (AUD-113).
     """
-    # Detect named is_* caller columns produced by feature_extraction.py.
-    # Exclude non-caller flags such as is_precise and is_sv_refined.
-    named_caller_cols = [
-        c for c in raw_df.columns
-        if c.startswith('is_') and c not in ('is_precise', 'is_sv_refined')
-    ]
+    named_caller_cols = [c for c in EXPLICIT_CALLER_COLS if c in raw_df.columns]
 
     if named_caller_cols:
-        # Feature-extraction output: is_{caller} columns already present.
         validate_min_callers(named_caller_cols)
         return raw_df
 
     # Legacy path: raw SURVIVOR/Truvari output with a supp_vec column.
+    if 'supp_vec' not in raw_df.columns:
+        validate_min_callers([])
     validate_min_callers([f'caller_{i}_flag' for i in range(num_callers)])
     caller_flags = raw_df['supp_vec'].apply(lambda x: pd.Series(list(str(x))))
     caller_flags.columns = [f'caller_{i}_flag' for i in range(num_callers)]
@@ -291,66 +353,100 @@ def prepare_training_data(raw_df, num_callers=7):
     return feature_df
 
 
-def train_validation_model(X, y, classifier='catboost'):
+def build_validation_model(y_train, classifier='catboost', random_state=42):
     """
-    Applies SMOTE oversampling and initializes the classifier (CatBoost or XGBoost).
-
-    Args:
-        X (pd.DataFrame): Feature training matrix.
-        y (pd.Series or np.ndarray): Ground truth binary labels.
-        classifier (str): Classifier architecture ('catboost' or 'xgboost').
-
-    Returns:
-        tuple: (model, pd.DataFrame, pd.Series) representing the model
-               and resampled features/targets.
+    Initializes a class-imbalance-weighted classifier (CatBoost or XGBoost) without
+    pre-CV SMOTE leakage or SMOTE + scale_pos_weight double-weighting.
     """
-    try:
-        smote = SMOTE(random_state=42)
-        X_res, y_res = smote.fit_resample(X, y)
-    except Exception:
-        X_res, y_res = X, y
-
-    scale_weight = float(len(y[y == 0])) / float(len(y[y == 1])) if (y == 1).sum() > 0 else 1.0
+    n_pos = int((y_train == 1).sum())
+    n_neg = int((y_train == 0).sum())
+    scale_weight = float(n_neg) / float(n_pos) if n_pos > 0 else 1.0
 
     if classifier.lower() == 'catboost':
         if not CATBOOST_AVAILABLE:
             raise ImportError("catboost is not installed. Please install catboost or specify --classifier xgboost.")
-        model = CatBoostClassifier(
+        return CatBoostClassifier(
             iterations=500,
             depth=6,
             learning_rate=0.05,
             scale_pos_weight=scale_weight,
-            random_state=42,
+            nan_mode='Min',
+            random_seed=random_state,
             verbose=0,
         )
+    return xgb.XGBClassifier(
+        n_estimators=500,
+        max_depth=4,
+        learning_rate=0.05,
+        scale_pos_weight=scale_weight,
+        random_state=random_state,
+        missing=np.nan,
+        eval_metric='logloss',
+    )
+
+
+def cross_validate_patient_grouped_oof(X, y, groups, classifier='catboost', n_splits=5):
+    """
+    Performs zero-leakage patient-grouped cross-validation (StratifiedGroupKFold / GroupKFold),
+    returning out-of-fold decision scores, out-of-fold SHAP matrix, and per-fold F1/AP scores.
+    """
+    groups_arr = np.asarray(groups, dtype=str)
+    y_arr = np.asarray(y, dtype=int)
+    n_groups = len(np.unique(groups_arr))
+    pos_groups = len(np.unique(groups_arr[y_arr == 1]))
+
+    if n_groups >= 2:
+        k = min(n_splits, n_groups)
+        if StratifiedGroupKFold is not None and pos_groups >= 2:
+            k = min(k, pos_groups) if pos_groups < n_splits else k
+            splitter = StratifiedGroupKFold(n_splits=max(2, k), shuffle=True, random_state=42)
+            splits = list(splitter.split(X, y_arr, groups=groups_arr))
+        else:
+            splitter = GroupKFold(n_splits=k)
+            splits = list(splitter.split(X, y_arr, groups=groups_arr))
     else:
-        model = xgb.XGBClassifier(
-            n_estimators=500,
-            max_depth=4,
-            learning_rate=0.05,
-            scale_pos_weight=scale_weight,
-            use_label_encoder=False,
-            missing=np.nan,
-        )
+        k = max(2, min(n_splits, int((y_arr == 1).sum()), int((y_arr == 0).sum())))
+        splitter = StratifiedKFold(n_splits=k, shuffle=True, random_state=42)
+        splits = list(splitter.split(X, y_arr))
 
-    return model, X_res, y_res
+    oof_scores = np.zeros(len(y_arr), dtype=float)
+    oof_shap = np.zeros((len(y_arr), X.shape[1]), dtype=float)
+    f1_scores = []
+    ap_scores = []
 
+    for fold_idx, (tr_idx, va_idx) in enumerate(splits):
+        if n_groups >= 2:
+            leak = set(groups_arr[tr_idx]).intersection(set(groups_arr[va_idx]))
+            if leak:
+                raise RuntimeError(f"Patient leakage detected in CV fold {fold_idx}: {leak}")
 
-def cross_validate_model(model, X, y, n_splits=5):
-    """
-    Performs stratified K-Fold cross validation and outputs F1 scores.
+        X_tr, y_tr = X.iloc[tr_idx], y_arr[tr_idx]
+        X_va, y_va = X.iloc[va_idx], y_arr[va_idx]
 
-    Args:
-        model (xgb.XGBClassifier): Classifier to validate.
-        X (pd.DataFrame): Input features.
-        y (pd.Series or np.ndarray): Ground truth binary labels.
-        n_splits (int): Number of validation splits.
-    """
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
-    scores = cross_val_score(model, X, y, cv=skf, scoring='f1')
-    
-    print(f"Cross-validated F1 scores: {scores}")
-    print(f"Mean F1 score: {scores.mean()}")
+        if len(np.unique(y_tr)) < 2:
+            oof_scores[va_idx] = 1.0 if int((y_tr == 1).sum()) > 0 else 0.0
+            continue
+
+        fold_model = build_validation_model(y_tr, classifier=classifier, random_state=42 + fold_idx)
+        fold_model.fit(X_tr, y_tr)
+        va_score = fold_model.predict_proba(X_va)[:, 1]
+        oof_scores[va_idx] = va_score
+
+        if CATBOOST_AVAILABLE and isinstance(fold_model, CatBoostClassifier):
+            va_pool = Pool(X_va)
+            oof_shap[va_idx, :] = fold_model.get_feature_importance(va_pool, type='ShapValues')[:, :-1]
+        else:
+            dmat = xgb.DMatrix(X_va, feature_names=list(X.columns))
+            oof_shap[va_idx, :] = fold_model.get_booster().predict(dmat, pred_contribs=True)[:, :-1]
+
+        if len(np.unique(y_va)) > 1:
+            f1_scores.append(float(f1_score(y_va, (va_score >= 0.5).astype(int), zero_division=0)))
+            ap_scores.append(float(average_precision_score(y_va, va_score)))
+
+    print(f"Patient-grouped OOF F1 scores ({len(splits)} folds): {f1_scores}")
+    print(f"Mean OOF F1 score: {np.mean(f1_scores) if f1_scores else 0.0:.4f}")
+    print(f"Mean OOF PR-AUC (AP): {np.mean(ap_scores) if ap_scores else 0.0:.4f}")
+    return oof_scores, oof_shap
 
 
 
@@ -581,6 +677,10 @@ def main():
         help='Machine learning classifier architecture to train (catboost or xgboost; default: catboost).',
     )
     parser.add_argument(
+        '--map_file', '--map-file', default=None,
+        help='Optional sample ID mapping file (raw_id mapped_id) for harmonising sample IDs.',
+    )
+    parser.add_argument(
         '--shap_top_features', type=int, default=20,
         help='Number of top features to include in SHAP summary plots.',
     )
@@ -604,14 +704,27 @@ def main():
     dfs = [pd.read_csv(f, sep='\t') for f in tsv_files]
     features_df = pd.concat(dfs, ignore_index=True)
 
+    # Apply optional sample ID map (AUD-030)
+    id_map = {}
+    if args.map_file and os.path.exists(args.map_file):
+        with open(args.map_file, 'r', encoding='utf-8', errors='replace') as mf:
+            for line in mf:
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    id_map[parts[0]] = parts[1]
+        if id_map:
+            features_df['sample_id'] = features_df['sample_id'].apply(lambda s: id_map.get(str(s).strip(), str(s).strip()))
+
     # ── 2. Load and validate truth labels ────────────────────────────────────
-    labels_df = pd.read_csv(args.truth_labels, sep='\t')
+    labels_df = load_truth_labels_table(args.truth_labels)
     required_cols = {'sample_id', 'chrom', 'start', 'end', 'cnv_type', 'truth_label'}
     missing_cols = required_cols - set(labels_df.columns)
     if missing_cols:
         sys.exit(
             f"ERROR: truth_labels file is missing required columns: {missing_cols}"
         )
+    if id_map:
+        labels_df['sample_id'] = labels_df['sample_id'].apply(lambda s: id_map.get(str(s).strip(), str(s).strip()))
 
     # ── 3. Merge features with truth labels ──────────────────────────────────
     merged, exact_match_count, probe_match_count = merge_features_with_truth_labels(
@@ -634,28 +747,39 @@ def main():
     # prepare_training_data validates caller columns and handles legacy supp_vec
     X_raw = prepare_training_data(X_raw)
 
-    # Drop non-numeric, identifier, and capture-biased breakpoint flags before passing to the model.
-    # Note: 'is_precise' and 'is_sv_refined' are intentionally excluded because breakpoint refinement
-    # via split-reads/discordant pairs is inherently limited in short-read exome sequencing, where
-    # breakpoints fall in uncaptured intronic space. Penalizing unrefined calls would cause false-negative
-    # dropouts of genuine macro-deletions and multi-exon CNVs.
-    excluded_cols = [c for c in ('sample_id', 'chrom', 'cnv_type', 'is_precise', 'is_sv_refined') if c in X_raw.columns]
+    # Drop identifiers, raw genomic coordinates, chromosomal encodings, capture-biased flags,
+    # pathogenicity priors, and exact collinear duplicate aliases (AUD-030, AUD-113).
+    excluded_cols = [
+        c for c in (
+            'sample_id', 'chrom', 'chrom_encoded', 'start', 'end', 'cnv_type', 'cnv_type_norm',
+            'is_precise', 'is_sv_refined', 'strvctvre', 'strvctvre_score',
+            'phen2gene_score', 'biological_priority_score',
+            'is_gcnv', 'number_of_callers', 'bin_weight', 'depth_ratio',
+        ) if c in X_raw.columns
+    ]
+    sample_groups = merged['sample_id'].astype(str)
     X = X_raw.drop(columns=excluded_cols).select_dtypes(include=[np.number])
+    # Drop constant / all-NaN dead columns (e.g., unused caller columns)
+    non_const = [c for c in X.columns if X[c].dropna().nunique() > 1]
+    if non_const:
+        X = X[non_const]
 
-    # ── 4. Train and cross-validate model ─────────────────────────────────────
-    model, X_res, y_res = train_validation_model(X, y, classifier=args.classifier)
-    cross_validate_model(model, X_res, y_res)
-    model.fit(X_res, y_res)
+    # ── 4. Patient-grouped Out-of-Fold CV (zero leakage) & deployment model fit ─
+    y_score, shap_values = cross_validate_patient_grouped_oof(
+        X, y, groups=sample_groups, classifier=args.classifier, n_splits=5
+    )
 
-    # ── 5. Persist the trained model ──────────────────────────────────────────
+    model = build_validation_model(y, classifier=args.classifier, random_state=42)
+    model.fit(X, y)
+
+    # ── 5. Persist the trained deployment model ───────────────────────────────
     if hasattr(model, 'save_model'):
         try:
             model.save_model(args.output_model, format="json" if args.output_model.endswith(".json") else "cbm")
         except TypeError:
             model.save_model(args.output_model)
 
-    # ── 6. Evaluation curves (ROC / PR) ──────────────────────────────────────
-    y_score = model.predict_proba(X)[:, 1]
+    # ── 6. Out-of-Fold Evaluation curves (ROC / PR) ──────────────────────────
     fpr, tpr, roc_thresholds = roc_curve(y, y_score)
     precision, recall, pr_thresholds = precision_recall_curve(y, y_score)
     roc_auc = auc(fpr, tpr)
@@ -678,7 +802,7 @@ def main():
         args.output_roc_plot,
         fpr,
         tpr,
-        title=f'ROC curve (AUC={roc_auc:.4f})',
+        title=f'Out-of-Fold ROC curve (AUC={roc_auc:.4f})',
         x_label='False positive rate',
         y_label='True positive rate',
         add_diagonal=True,
@@ -687,23 +811,14 @@ def main():
         args.output_pr_plot,
         recall,
         precision,
-        title=f'Precision-Recall curve (AUPRC={pr_auc:.4f})',
+        title=f'Out-of-Fold Precision-Recall curve (AUPRC={pr_auc:.4f})',
         x_label='Recall',
         y_label='Precision',
     )
 
-    # ── 7. SHAP values computation and plotting ──────────────────────────────
-    if CATBOOST_AVAILABLE and isinstance(model, CatBoostClassifier):
-        pool = Pool(X)
-        shap_all = model.get_feature_importance(pool, type='ShapValues')
-        shap_values = shap_all[:, :-1]
-    else:
-        dmatrix = xgb.DMatrix(X, feature_names=list(X.columns))
-        contribs = model.get_booster().predict(dmatrix, pred_contribs=True)
-        shap_values = contribs[:, :-1]  # last column is the model bias term
-
+    # ── 7. Out-of-Fold SHAP values export and plotting ───────────────────────
     shap_df = pd.DataFrame(shap_values, columns=X.columns)
-    shap_df.insert(0, 'sample_index', np.arange(len(shap_df)))
+    shap_df.insert(0, 'sample_id', sample_groups.values)
     shap_df.to_csv(args.output_shap_values, sep='\t', index=False)
 
     mean_abs_shap = np.mean(np.abs(shap_values), axis=0)

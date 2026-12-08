@@ -12,7 +12,7 @@ nextflow.enable.dsl=2
 process BGZIP_SORT_INDEX_VCF {
     tag "${vcf_file.simpleName}"
     label 'bcftools'
-    publishDir { "${params.outdir}/${dir_suffix}/vcfs" }, mode: 'copy', overwrite: true
+    publishDir { "${params.outdir}/${dir_suffix}/vcfs" }, mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path vcf_file
@@ -76,7 +76,7 @@ process BGZIP_SORT_INDEX_VCF {
 process NORMALISE_CNV_QUALITY_SCORES {
     tag "${vcf.simpleName}"
     label 'pysam'
-    publishDir { "${params.outdir}/${dir_suffix}/vcfs" }, mode: 'copy', overwrite: true
+    publishDir { "${params.outdir}/${dir_suffix}/vcfs" }, mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path vcf
@@ -125,7 +125,7 @@ process NORMALISE_CNV_QUALITY_SCORES {
 process COMPUTE_TARGET_GC_ANNOTATION {
     tag "compute_gc"
     label 'gatk'
-    publishDir "${params.outdir}/reference_gc", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/reference_gc", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path target_bed
@@ -146,7 +146,7 @@ process COMPUTE_TARGET_GC_ANNOTATION {
         --interval-merging-rule OVERLAPPING_ONLY \\
         -O target_gc_annotated.tsv
 
-    # Pre-extract extreme GC targets (< 0.1 or > 0.9) for XHMM
-    awk -F'\\t' 'NR>1 && (\$4 < 0.1 || \$4 > 0.9) { print \$1":"\$2"-"\$3 }' target_gc_annotated.tsv > extreme_gc_targets.txt || true
+    # Pre-extract extreme GC targets (< 0.1 or > 0.9) for XHMM (skipping Picard @ headers and CONTIG header row)
+    awk -F'\\t' '!/^@/ && !/^CONTIG/ && NF>=4 && (\$4 < 0.1 || \$4 > 0.9) { print \$1":"\$2"-"\$3 }' target_gc_annotated.tsv > extreme_gc_targets.txt || true
     """
 }

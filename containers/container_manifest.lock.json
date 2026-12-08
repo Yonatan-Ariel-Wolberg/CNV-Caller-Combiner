@@ -1,0 +1,158 @@
+{
+  "schema_version": "1.0.0",
+  "pipeline": "CNV-Caller-Combiner",
+  "pipeline_version": "1.0.0",
+  "description": "Canonical container image inventory for reproducible and air-gapped OCI/Apptainer execution. Run bin/lock_containers.sh to populate or refresh immutable SHA-256 digests.",
+  "containers": {
+    "xhmm": {
+      "uri": "docker://phelelani/nf-exomecnv:xhmm",
+      "sif_filename": "phelelani-nf-exomecnv-xhmm.img",
+      "digest": null,
+      "tier": "Tier 3 - Caller (XHMM SVD-HMM)"
+    },
+    "canoes": {
+      "uri": "docker://phelelani/nf-exomecnv:canoes",
+      "sif_filename": "phelelani-nf-exomecnv-canoes.img",
+      "digest": null,
+      "tier": "Tier 3 - Caller (CANOES NegBin HMM)"
+    },
+    "clamms": {
+      "uri": "docker://phelelani/nf-exomecnv:clamms",
+      "sif_filename": "phelelani-nf-exomecnv-clamms.img",
+      "digest": null,
+      "tier": "Tier 3 - Caller (CLAMMS Finite Mixture)"
+    },
+    "gatk": {
+      "uri": "docker://broadinstitute/gatk:4.6.2.0",
+      "sif_filename": "broadinstitute-gatk-4.6.2.0.img",
+      "digest": null,
+      "tier": "Tier 3 - Caller (GATK-gCNV 4.6.2.0 ADVI)"
+    },
+    "picard": {
+      "uri": "docker://quay.io/biocontainers/picard:3.4.0--hdfd78af_0",
+      "sif_filename": "quay.io-biocontainers-picard-3.4.0--hdfd78af_0.img",
+      "digest": null,
+      "tier": "Tier 3 - CLAMMS QC Metrics (Picard 3.4.0)"
+    },
+    "exomedepth": {
+      "uri": "docker://quay.io/biocontainers/r-exomedepth:1.1.16--r43hfb3cda0_3",
+      "sif_filename": "quay.io-biocontainers-r-exomedepth-1.1.16--r43hfb3cda0_3.img",
+      "digest": null,
+      "tier": "Tier 3 - Caller (ExomeDepth 1.1.16)"
+    },
+    "cnvkit": {
+      "uri": "docker://quay.io/biocontainers/cnvkit:0.9.12--pyhdfd78af_1",
+      "sif_filename": "quay.io-biocontainers-cnvkit-0.9.12--pyhdfd78af_1.img",
+      "digest": null,
+      "tier": "Tier 3 - Caller & Python Utilities (CNVkit 0.9.12)"
+    },
+    "svaba": {
+      "uri": "docker://quay.io/biocontainers/svaba:1.2.0--h69ac913_1",
+      "sif_filename": "quay.io-biocontainers-svaba-1.2.0--h69ac913_1.img",
+      "digest": null,
+      "tier": "Tier 3 - Split-Read Assembly (SvABA 1.2.0)"
+    },
+    "bedtools": {
+      "uri": "docker://quay.io/biocontainers/bedtools:2.31.1--h13024bc_3",
+      "sif_filename": "quay.io-biocontainers-bedtools-2.31.1--h13024bc_3.img",
+      "digest": null,
+      "tier": "Tier 2/3 - Interval Arithmetic (BEDTools 2.31.1)"
+    },
+    "bcftools": {
+      "uri": "docker://quay.io/biocontainers/bcftools:1.23.1--hb2cee57_0",
+      "sif_filename": "quay.io-biocontainers-bcftools-1.23.1--hb2cee57_0.img",
+      "digest": null,
+      "tier": "Tier 4 - VCF Standardisation (BCFtools 1.23.1)"
+    },
+    "pysam": {
+      "uri": "docker://quay.io/biocontainers/pysam:0.23.3--py313hd07c5dd_2",
+      "sif_filename": "quay.io-biocontainers-pysam-0.23.3--py313hd07c5dd_2.img",
+      "digest": null,
+      "tier": "Tier 4/6 - VCF Normalisation, Filtering & ClassifyCNV Stamping (pysam 0.23.3)"
+    },
+    "samtools": {
+      "uri": "docker://quay.io/biocontainers/samtools:1.21--h96c455f_1",
+      "sif_filename": "quay.io-biocontainers-samtools-1.21--h96c455f_1.img",
+      "digest": null,
+      "tier": "Tier 1 - Alignment Forensics & Slicing (Samtools 1.21)"
+    },
+    "bwa_samtools": {
+      "uri": "docker://quay.io/biocontainers/mulled-v2-fe8faa35dbf6dc65a0f7f5d4ea12e31a79f73e40:219b6c272b25e7e642ae3ff0bf0c5c81a5135ab4-0",
+      "sif_filename": "quay.io-biocontainers-mulled-v2-fe8faa35dbf6dc65a0f7f5d4ea12e31a79f73e40-219b6c272b25e7e642ae3ff0bf0c5c81a5135ab4-0.img",
+      "digest": null,
+      "tier": "Tier 1 - FASTQ Alignment (BWA-MEM + Samtools)"
+    },
+    "mosdepth": {
+      "uri": "docker://quay.io/biocontainers/mosdepth:0.3.14--h05c3d44_0",
+      "sif_filename": "quay.io-biocontainers-mosdepth-0.3.14--h05c3d44_0.img",
+      "digest": null,
+      "tier": "Tier 2 - Consensus Target BED (Mosdepth 0.3.14)"
+    },
+    "qualimap": {
+      "uri": "docker://quay.io/biocontainers/qualimap:2.3--hdfd78af_0",
+      "sif_filename": "quay.io-biocontainers-qualimap-2.3--hdfd78af_0.img",
+      "digest": null,
+      "tier": "Tier 2 - Cohort QC (Qualimap 2.3)"
+    },
+    "multiqc": {
+      "uri": "docker://quay.io/biocontainers/multiqc:1.14--pyhdfd78af_0",
+      "sif_filename": "quay.io-biocontainers-multiqc-1.14--pyhdfd78af_0.img",
+      "digest": null,
+      "tier": "Tier 2 - QC Aggregation (MultiQC 1.14)"
+    },
+    "truvari": {
+      "uri": "docker://quay.io/biocontainers/truvari:5.4.0--pyhdfd78af_0",
+      "sif_filename": "quay.io-biocontainers-truvari-5.4.0--pyhdfd78af_0.img",
+      "digest": null,
+      "tier": "Tier 4 - Consensus SV Merging (Truvari 5.4.0)"
+    },
+    "survivor": {
+      "uri": "docker://quay.io/biocontainers/survivor:1.0.6--h6bb024c_0",
+      "sif_filename": "quay.io-biocontainers-survivor-1.0.6--h6bb024c_0.img",
+      "digest": null,
+      "tier": "Tier 4 - Comparator SV Merging (SURVIVOR 1.0.6)"
+    },
+    "annotsv": {
+      "uri": "docker://quay.io/biocontainers/annotsv:3.5.10--hdfd78af_0",
+      "sif_filename": "quay.io-biocontainers-annotsv-3.5.10--hdfd78af_0.img",
+      "digest": null,
+      "tier": "Tier 6 - Clinical ACMG Annotation (AnnotSV 3.5.10)"
+    },
+    "igv_reports": {
+      "uri": "docker://quay.io/biocontainers/igv-reports:1.16.0--pyh7e72e81_0",
+      "sif_filename": "quay.io-biocontainers-igv-reports-1.16.0--pyh7e72e81_0.img",
+      "digest": null,
+      "tier": "Tier 6 - Offline Visualisation (igv-reports 1.16.0)"
+    },
+    "catboost_train": {
+      "uri": "docker://ywolberg/cnv-caller-combiner:catboost-train-1.0.0",
+      "sif_filename": "ywolberg-cnv-caller-combiner-catboost-train-1.0.0.img",
+      "digest": null,
+      "tier": "Tier 7 - Machine Learning (CatBoost 1.2.10 + Optuna 5.0.0 + SHAP)"
+    },
+    "icav2_cli": {
+      "uri": "docker://ywolberg/cnv-caller-combiner:icav2-cli-2.43.0",
+      "sif_filename": "ywolberg-cnv-caller-combiner-icav2-cli-2.43.0.img",
+      "digest": null,
+      "tier": "Tier 3 - Cloud DRAGEN Orchestration (ICAv2 CLI 2.43.0)"
+    },
+    "seenv": {
+      "uri": "docker://ywolberg/cnv-caller-combiner:seenv-visualizer-1.0.0",
+      "sif_filename": "ywolberg-cnv-caller-combiner-seenv-visualizer-1.0.0.img",
+      "digest": null,
+      "tier": "Tier 6 - Exome CNV Visualisation (SeeNV 1.0.0)"
+    },
+    "denet": {
+      "uri": "docker://ywolberg/cnv-caller-combiner:denet-1.0.0",
+      "sif_filename": "ywolberg-cnv-caller-combiner-denet-1.0.0.img",
+      "digest": null,
+      "tier": "Telemetry - Process Resource Profiling (denet 1.0.0)"
+    },
+    "vg": {
+      "uri": "docker://quay.io/biocontainers/vg:1.73.0--h9ee0642_1",
+      "sif_filename": "quay.io-biocontainers-vg-1.73.0--h9ee0642_1.img",
+      "digest": null,
+      "tier": "Tier 1 - Pangenome Graph Realignment & Linear Surjection (vg 1.73.0)"
+    }
+  }
+}

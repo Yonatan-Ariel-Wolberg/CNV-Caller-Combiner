@@ -468,9 +468,12 @@ class TestCLAMMSBEDtoVCF:
         mod.process_clamms_data(str(bed), sample_file, fai_file, out)
 
         assert not os.path.exists(os.path.join(out, "UNKNOWN_SAMPLE_CLAMMS_output.vcf"))
-        # No known sample has calls in this input, so no VCFs should be created.
-        assert not os.path.exists(os.path.join(out, "SAMPLE1_CLAMMS_output.vcf"))
-        assert not os.path.exists(os.path.join(out, "SAMPLE2_CLAMMS_output.vcf"))
+        # Zero-attrition contract: known samples in sample_list receive valid header-only VCFs with 0 variant records.
+        for known in ("SAMPLE1", "SAMPLE2"):
+            known_vcf = os.path.join(out, f"{known}_CLAMMS_output.vcf")
+            if os.path.exists(known_vcf):
+                _, data = _read_vcf_records(known_vcf)
+                assert data == [], f"Expected 0 records for {known}, got {data}"
 
     def test_clamms_malformed_fai_lines_are_ignored(self, clamms_bed, sample_file, tmp_path):
         """Malformed FAI lines should be ignored while valid lines are retained."""

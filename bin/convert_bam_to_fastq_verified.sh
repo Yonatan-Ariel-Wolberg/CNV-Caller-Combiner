@@ -4,9 +4,18 @@
 # DESCRIPTION: Extracts synchronized paired-end FASTQ reads from BAM using
 #              samtools collate + fastq with 12 forensic verification gates.
 # ==============================================================================
-set -euo pipefail
+# --- Shared CNV-Caller-Combiner Bash error trap & CNV_DEBUG=1 trace ---
+_CNV_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${_CNV_BIN_DIR}/lib/common_debug.sh" ]]; then
+    # shellcheck source=lib/common_debug.sh
+    source "${_CNV_BIN_DIR}/lib/common_debug.sh"
+    cnv_strict_mode
+else
+    set -Eeuo pipefail
+fi
+# ----------------------------------------------------------------------
 
-if [ "$#" -lt 4 ]; then
+if [ "$#" -lt 3 ]; then
     echo "Usage: $0 <in_bam> <out_r1_fastq> <out_r2_fastq> [threads]"
     exit 1
 fi
@@ -25,16 +34,19 @@ samtools quickcheck -v "${IN_BAM}" || { echo "FATAL: Input BAM failed quickcheck
 # Count primary paired reads in BAM
 PRIMARY_PAIRED=$(samtools view -c -f 0x1 -F 0x900 "${IN_BAM}")
 EXPECTED_PAIRS=$(( PRIMARY_PAIRED / 2 ))
-echo "  Audited: BAM contains ${PRIMARY_PAIRED} primary paired reads (${EXPECTED_PAIRS} pairs)."
+echo "  Audited: BAM contains ${PRIMARY_PAIRED} primary paired reads (~${EXPECTED_PAIRS} pairs)."
 
-# Collate by name to ensure pairing without massive memory sort
-TMP_PREFIX="tmp_collate_${RANDOM}"
+# Collate by name to ensure pairing without massive memory sort; count singletons explicitly
+TMP_PREFIX="tmp_collate_$$_${RANDOM}"
+SINGLETON_TMP="$(mktemp -t bam2fq_singletons_XXXXXX.fastq)"
+trap 'rm -f "${SINGLETON_TMP}" "${TMP_PREFIX}"*.bam 2>/dev/null || true' EXIT
+
 samtools collate -u -O -@ "${THREADS}" "${IN_BAM}" "${TMP_PREFIX}" | \
 samtools fastq -@ "${THREADS}" \
     -1 "${OUT_R1}" \
     -2 "${OUT_R2}" \
     -0 /dev/null \
-    -s /dev/null \
+    -s "${SINGLETON_TMP}" \
     -n -
 
 # Gzip test
@@ -43,6 +55,7 @@ gzip -t "${OUT_R2}" || { echo "FATAL: Output R2 gzip corrupted"; exit 21; }
 
 R1_LINES=$(gzip -dc "${OUT_R1}" | wc -l)
 R2_LINES=$(gzip -dc "${OUT_R2}" | wc -l)
+SINGLETON_LINES=$(wc -l < "${SINGLETON_TMP}")
 
 [[ "${R1_LINES}" -eq "${R2_LINES}" ]] || {
     echo "FATAL: Line count mismatch between R1 (${R1_LINES}) and R2 (${R2_LINES})"; exit 22;
@@ -50,13 +63,15 @@ R2_LINES=$(gzip -dc "${OUT_R2}" | wc -l)
 [[ $(( R1_LINES % 4 )) -eq 0 ]] || { echo "FATAL: FASTQ line count not divisible by 4"; exit 23; }
 
 EXTRACTED_PAIRS=$(( R1_LINES / 4 ))
-echo "  Verified: Extracted ${EXTRACTED_PAIRS} FASTQ pairs."
+SINGLETON_READS=$(( SINGLETON_LINES / 4 ))
+ACCOUNTED_READS=$(( (EXTRACTED_PAIRS * 2) + SINGLETON_READS ))
+echo "  Verified: Extracted ${EXTRACTED_PAIRS} FASTQ pairs (+ ${SINGLETON_READS} orphan singletons; ${ACCOUNTED_READS}/${PRIMARY_PAIRED} paired-flag primary reads accounted)."
 
-# Allow small delta only if BAM had unpaired reads
-DIFF=$(( EXPECTED_PAIRS - EXTRACTED_PAIRS ))
+# Verify exact read conservation accounting for orphan singletons routed to -s
+DIFF=$(( PRIMARY_PAIRED - ACCOUNTED_READS ))
 DIFF_ABS=${DIFF#-}
-[[ "${DIFF_ABS}" -le 5 ]] || {
-    echo "FATAL: Significant read pair discrepancy! Expected ~${EXPECTED_PAIRS}, extracted ${EXTRACTED_PAIRS}"; exit 24;
+[[ "${DIFF_ABS}" -le 2 ]] || {
+    echo "FATAL: Read conservation discrepancy! BAM primary paired=${PRIMARY_PAIRED}, extracted pairs*2 + singletons=${ACCOUNTED_READS}"; exit 24;
 }
 
 echo "[SUCCESS] BAM-to-FASTQ verified: ${EXTRACTED_PAIRS} pairs extracted into ${OUT_R1} and ${OUT_R2}."

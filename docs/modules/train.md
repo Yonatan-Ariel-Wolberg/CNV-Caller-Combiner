@@ -1,48 +1,40 @@
 # Machine Learning Training & Prediction (CatBoost & XGBoost)
 
-## 1. Methodology & Algorithm
-Gradient-boosted decision trees represent one of the most effective non-linear classification approaches for genomic variant quality classification. **CNV-Caller-Combiner** utilizes **CatBoost** (by default) and **XGBoost** to distinguish genuine germline copy-number events from false-positive sequencing artifacts:
-* **Overcoming Single-Caller Biases**: While individual callers rely on specific distributional assumptions (e.g. Poisson, negative binomial, or beta-binomial) that often fail in regions with extreme GC content or segmental duplications, the gradient booster learns complex multivariate boundaries between true variants and artifacts.
-* **Handling Categorical & Numerical Features**: CatBoost natively handles categorical combinations (caller subsets) without target leakage, using ordered boosting to mitigate overfitting.
-* **Stratified Cross-Validation**: Implements k-fold cross-validation stratified by variant size class and copy number type (`DEL` vs `DUP`) to prevent data leakage and ensure generalized performance.
-* **Probabilistic Scoring**: Computes a continuous prediction probability score ($0.0 \le P \le 1.0$) representing confidence that a call is a verified true positive. Variants with $P \ge 0.50$ (or custom threshold) are prioritized.
+## Methodology
+**CNV-Caller-Combiner** uses gradient-boosted decision trees — **CatBoost** (default) with optional **XGBoost** comparison — to suppress multi-caller false positives while preserving rare pathogenic CNVs:
+* **Chromosome-Agnostic 40-Feature Core**: Trains on 40 chromosome-agnostic biophysical, read-depth $\log_2$ ratio, target-geometry, and multi-caller concordance features (`chrom_encoded` permanently ablated to prevent spatial leakage), with optional top-$k$ biophysical feature selection (`params.catboost_n_features = 12`).
+* **Strict Patient-Stratified Nested Cross-Validation (`GroupKFold`)**: Groups all candidate segments by `sample_id` during 5-fold CV and nests all preprocessing and Optuna hyperparameter tuning (`params.catboost_n_trials = 30`, optimising `PRAUC`) strictly inside each training fold to prevent data leakage.
+* **Dual-Pathway Integration (`--ml_pathway`)**:
+  - **Pathway B (default)**: Runs CatBoost *in silico* validation ($\hat{p}_w \ge 0.50$) on the full $k \ge 1$ union callset before adaptive cohort-internal allele frequency gating (separating Analytical Validity from Clinical Utility).
+  - **Pathway A (optional high-throughput)**: Applies cohort-internal AF filtering prior to CatBoost prioritisation.
+* **Explainability**: Generates TreeSHAP per-variant attributions for clinical auditability.
 
 ---
 
-## 2. Nextflow Implementation & Processes
-The ML training and prediction modules are encapsulated in `modules/ml/modules-train.nf` and `modules/ml/modules-predict.nf`:
+## Processes in this module
+Implemented in `modules/ml/modules-train.nf` (subworkflow `TRAIN`) and `modules/ml/modules-predict.nf`:
 
-| Process | Container / Label | Function |
+| Process | Label | Function |
 | :--- | :--- | :--- |
-| `TRAIN_CATBOOST_MODEL` | `catboost_train` | Fits the gradient booster on cohort feature matrices joined with gold-standard truth labels (`--truth_labels`). |
-| `EVALUATE_MODEL_PERFORMANCE` | `catboost_train` | Computes precision, recall, F1-score, PR-AUC, and ROC curves across validation folds. |
-| `RUN_CATBOOST_PREDICT` | `catboost_train` | Applies the trained model to unlabelled feature matrices, outputting ranked candidate CNVs with prediction scores. |
-| `FILTER_BY_ML_SCORE` | `python` | Annotates and filters consensus VCFs using the ML confidence score. |
+| `TRAIN_XGBOOST` | `train` | Trains and cross-validates the CatBoost (default) or XGBoost classifier with fold-nested Optuna tuning, TreeSHAP importance, and PR/ROC evaluation metrics. |
+| `RUN_CATBOOST_PREDICT` | `train` | Scores unlabelled cohort candidate variants using a trained model, emitting calibrated probability scores (`ML_SCORE`) and filtered VCF/TSV callsets ($\hat{p}_w \ge$ `params.catboost_threshold`). |
 
 ---
 
-## 3. Truth-Label Input Specifications
-When training a new model via `--workflow train`, a tab-delimited truth table must be supplied:
-```tsv
-sample_id	chrom	start	end	cnv_type	truth_label
-SAMPLE_001	chr1	1000000	1050000	DEL	1
-SAMPLE_001	chr2	2000000	2050000	DUP	0
-```
-* `truth_label = 1`: Verified true positive (e.g., confirmed via qPCR, microarray, or high-confidence orthogonal calling).
-* `truth_label = 0`: Verified false positive / artifact.
+## Required parameters
+* `workflow`: `train` (for training) or invoked automatically in Phase 4 of `local` / `full` / `diagnostic`
+* `--features_dir`: Directory containing per-sample `*_features.tsv` feature matrices.
+* `--truth_labels`: Tab-delimited truth-label TSV (`sample_id`, `chrom`, `start`, `end`, `cnv_type`, `truth_label`).
+* `--outdir`: Output directory.
+
+### Key tuning parameters
+* `--ml_pathway`: `'B'` (default: ML -> IAF) or `'A'` (IAF -> ML).
+* `--catboost_threshold`: Classification probability threshold (default: `0.5`).
+* `--catboost_select_features`: Enable biophysical feature selection (default: `true`, `--catboost_n_features 12`).
+* `--catboost_tune_hyperparameters`: Enable fold-nested Optuna tuning (default: `true`, `--catboost_n_trials 30`, `--catboost_eval_metric PRAUC`).
 
 ---
 
-## 4. Key Parameters & Thresholds
-* `params.ml_classifier`: Classifier architecture (`'catboost'` or `'xgboost'`).
-* `params.ml_score_threshold`: Classification probability cutoff (default: `0.50`).
-* `params.ml_pathway`: Order of operations in full workflow:
-  - `'A'`: Filter dataset-internal AF $\le 5\%$ first, then run ML prediction.
-  - `'B'`: Run ML prediction first, then filter dataset-internal AF $\le 5\%$.
-
----
-
-## 5. Output Files
-* `ml_models/catboost_cnv_model.cbm`: Serialized production model file.
-* `ml_models/model_feature_importance.tsv`: Ranked ranking of predictive features.
-* `ml_predictions/<SAMPLE_ID>_ml_scored.vcf.gz`: Consensus VCF annotated with `ML_SCORE` and `ML_PASS` tags.
+## Output Files
+* `out_TRAIN/catboost_model.cbm` (and CV metrics / SHAP plots): Trained production model and evaluation artefacts.
+* `out_PREDICT/cohort_ml_validated.vcf.gz`: CatBoost-prioritised VCF annotated with `ML_SCORE`.

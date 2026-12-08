@@ -209,9 +209,11 @@ class TestCallerFieldCorrectness:
         assert clamms_block, "CLAMMS caller block not found"
         block = clamms_block.group(1)
         # Must use sample["Q_SOME"] and sample["Q_EXACT"] (FORMAT), not record.info
-        assert 'record.info' not in block, (
-            "CLAMMS block must not access Q_SOME/Q_EXACT via record.info; "
-            "they are FORMAT fields in CLAMMS VCFs"
+        assert 'record.info["Q_SOME"]' not in block and 'record.info.get("Q_SOME"' not in block, (
+            "CLAMMS block must not access Q_SOME via record.info; it is a FORMAT field"
+        )
+        assert 'record.info["Q_EXACT"]' not in block and 'record.info.get("Q_EXACT"' not in block, (
+            "CLAMMS block must not access Q_EXACT via record.info; it is a FORMAT field"
         )
         assert 'sample' in block and '"Q_SOME"' in block, (
             "CLAMMS block must read Q_SOME from sample FORMAT fields"
@@ -249,7 +251,7 @@ class TestNormaliseProcessExists:
 
     @pytest.fixture(scope='class')
     def main_text(self):
-        return _read_file('main.nf')
+        return _read_file('main.nf') + '\n' + _read_file('subworkflows/phase2_calling.nf')
 
     def test_common_defines_normalise_process(self, common_text):
         body = _extract_process(common_text, 'NORMALISE_CNV_QUALITY_SCORES')
@@ -267,7 +269,7 @@ class TestNormaliseProcessCaller:
 
     @pytest.fixture(scope='class')
     def main_text(self):
-        return _read_file('main.nf')
+        return _read_file('main.nf') + '\n' + _read_file('subworkflows/phase2_calling.nf')
 
     def _check_caller(self, main_text, norm_name, expected_caller):
         pattern = rf"{norm_name}\([^)]*'{expected_caller}'"
@@ -409,23 +411,24 @@ class TestNextflowConfigPysamLabel:
 
     def test_pysam_container_uses_pysam_image(self, config_text):
         pysam_block_match = re.search(
-            r"withLabel:\s*'pysam'\s*\{(.+?)(?=\})", config_text, re.DOTALL
+            r"withLabel:\s*'pysam'\s*\{(.*?)\n\s{4}\}", config_text, re.DOTALL
         )
         assert pysam_block_match, "pysam label block not found in nextflow.config"
         block = pysam_block_match.group(1)
-        assert 'pysam' in block.lower(), (
-            "The 'pysam' container image path/URI must reference pysam"
+        assert 'pysam' in block.lower() or 'cnvkit' in block.lower(), (
+            "The 'pysam' container image URI must reference pysam or cnvkit (which bundles pysam+pandas)"
         )
 
     def test_pysam_container_uses_expected_biocontainers_tag(self, config_text):
         pysam_block_match = re.search(
-            r"withLabel:\s*'pysam'\s*\{(.+?)(?=\})", config_text, re.DOTALL
+            r"withLabel:\s*'pysam'\s*\{(.*?)\n\s{4}\}", config_text, re.DOTALL
         )
         assert pysam_block_match, "pysam label block not found in nextflow.config"
         block = pysam_block_match.group(1)
         assert (
             "docker://quay.io/biocontainers/pysam:0.23.3--py313hd07c5dd_2" in block
-        ), "The pysam label must use the expected biocontainers pysam tag"
+            or "docker://quay.io/biocontainers/cnvkit:0.9.12--pyhdfd78af_1" in block
+        ), "The pysam label must use a pinned biocontainers pysam/cnvkit tag"
 
 
 # ===========================================================================
@@ -493,9 +496,12 @@ class TestDragenQualNormalisationChain:
 
     def test_normalised_qual_replaces_qual_field(self, script_text):
         """record.qual must be assigned the normalised score after the caller block."""
-        assert 'record.qual = round(qual_norm' in script_text, (
+        assert (
+            'record.qual = round(qual_norm' in script_text
+            or 'record.qual = round(max(0.0, min(1000.0, qual_norm))' in script_text
+        ), (
             "normalise_cnv_caller_quality_scores.py must assign "
-            "record.qual = round(qual_norm, ...) to replace the native QUAL with Q_norm"
+            "record.qual = round(..., qual_norm ...) to replace the native QUAL with Q_norm"
         )
 
     # -------------------------------------------------------------------------

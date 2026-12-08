@@ -341,16 +341,28 @@ class TestCollapseVcfsProcess:
             f"--sizemin must be 50 bp, got {match.group(1)}"
         )
 
-    def test_truvari_sizemax_is_2000000(self, collapse_vcfs_body):
-        """truvari collapse --sizemax must be 2000000 bp (capture whole-chromosome CNVs)."""
+    def test_truvari_sizemax_is_configurable_50mb_default(self, collapse_vcfs_body):
+        """truvari collapse --sizemax must default to 50000000 bp (50 Mb) and be configurable."""
+        assert re.search(r"params\.get\(['\"]truvari_sizemax['\"],\s*50000000\)", collapse_vcfs_body), (
+            "COLLAPSE_VCFS must resolve truvari_sizemax with a 50000000 bp default"
+        )
         script_section = re.search(r'"""(.+?)"""', collapse_vcfs_body, re.DOTALL)
         assert script_section, "script block not found in COLLAPSE_VCFS"
         script_text = script_section.group(1)
-        match = re.search(r"--sizemax\s+(\d+)", script_text)
-        assert match, "--sizemax not found in truvari collapse command"
-        assert int(match.group(1)) == 2000000, (
-            f"--sizemax must be 2000000 bp (2 Mb) to capture large chromosomal CNVs, "
-            f"got {match.group(1)}"
+        assert re.search(r"--sizemax\s+(\$\{sizemax\}|50000000)", script_text), (
+            "--sizemax must pass ${sizemax} (50000000 default) in truvari collapse"
+        )
+
+    def test_truvari_refdist_is_configurable_100kb_default(self, collapse_vcfs_body):
+        """truvari collapse --refdist must default to 100000 bp (100 kb) to handle WES exon shifts."""
+        assert re.search(r"params\.get\(['\"]truvari_refdist['\"],\s*100000\)", collapse_vcfs_body), (
+            "COLLAPSE_VCFS must resolve truvari_refdist with a 100000 bp default"
+        )
+        script_section = re.search(r'"""(.+?)"""', collapse_vcfs_body, re.DOTALL)
+        assert script_section, "script block not found in COLLAPSE_VCFS"
+        script_text = script_section.group(1)
+        assert re.search(r"--refdist\s+(\$\{refdist\}|100000)", script_text), (
+            "--refdist must pass ${refdist} (100000 default) in truvari collapse"
         )
 
     def test_truvari_fast_cluster_flag(self, collapse_vcfs_body):

@@ -26,6 +26,17 @@ nextflow.enable.dsl=2
  * =================================================================================================
  */
 
+// Import shared VCF/grouping/feature helpers (single source of truth shared with main.nf)
+include {
+    extract_sample_id_from_vcf;
+    infer_caller_from_vcf;
+    build_tool_vcfs_str;
+    group_caller_vcfs;
+    build_feature_inputs;
+    resolve_merger_mode;
+    detect_autosomes
+} from '../common/vcf_helpers.nf'
+
 // Import all process modules
 include { CANOES } from '../callers/modules-canoes.nf'
 include { XHMM } from '../callers/modules-xhmm.nf'
@@ -45,7 +56,8 @@ include { SVABA; RUN_SVABA } from '../callers/modules-svaba.nf'
 include { REFINE_CONSENSUS_BREAKPOINTS; RUN_BREAKPOINT_REFINEMENT } from '../refinement/breakpoint-refinement.nf'
 
 include { MERGE_CONSENSUS_COHORT; SPLIT_COHORT_VCF; SANITIZE_COHORT_VCF; BCFTOOLS_FLATTEN_COHORT; sanitizeCohortVcf; bcftoolsFlattenCohort } from '../consensus/consensus-postprocess.nf'
-include { DOWNLOAD_ANNOTSV_DB; RUN_ANNOTSV; ADD_ACMG_ANNOTATIONS; STRATIFY_VCF_BY_ACMG; runAnnotSV; addACMGAnnotations; stratifyVcfByAcmg } from '../annotation/annotation.nf'
+include { DOWNLOAD_ANNOTSV_DB; RUN_ANNOTSV; ADD_ACMG_ANNOTATIONS; STRATIFY_VCF_BY_ACMG; runAnnotSV; addACMGAnnotations; stratifyVcfByAcmg } from '../annotation/annotsv.nf'
+include { RUN_CLASSIFYCNV; runClassifyCNV } from '../annotation/classifycnv.nf'
 include { FILTER_RARE_CNVS; FILTER_VCF_BY_RARE_REGIONS; filterRareCnvs; filterVcfByRareRegions } from '../filters/allele-frequency-filters.nf'
 include { ANALYZE_CNV_QUALITY_METRICS } from '../evaluation/quality-metric-evaluation.nf'
 include { RUN_CATBOOST_PREDICT } from '../ml/modules-predict.nf'
@@ -57,7 +69,8 @@ workflow RUN_CANOES {
         chroms
         fai
     main:
-        bam_list = bams.collectFile() { item -> [ 'bam_list_unsorted.txt', "${item[1]}" + '\n' ] }
+        // Preserve explicit samplesheet SampleID<TAB>BAM manifest (AUD-071)
+        bam_list = bams.collectFile(sort: true) { item -> [ 'bam_list_unsorted.txt', "${item[0]}\t${item[1]}\n" ] }
         CANOES(bam_list, fai, Channel.from(chroms))
         if (params.get('truth_bed', false) && params.get('probes_bed', false)) {
             EVALUATE(
@@ -160,7 +173,8 @@ workflow RUN_EXOMEDEPTH {
         bams
         fai
     main:
-        bam_list = bams.collectFile() { item -> [ 'bam_list_unsorted.txt', "${item[1]}" + '\n' ] }
+        // Preserve explicit samplesheet SampleID<TAB>BAM manifest (AUD-071)
+        bam_list = bams.collectFile(sort: true) { item -> [ 'bam_list_unsorted.txt', "${item[0]}\t${item[1]}\n" ] }
         probes_f = file(params.get('probes', params.get('targets', params.get('exome_targets', params.get('probes_bed', '')))))
         EXOMEDEPTH(bam_list, probes_f, fai)
         if (params.get('truth_bed', false) && params.get('probes_bed', false)) {
@@ -207,8 +221,8 @@ workflow RUN_FEATURE_EXTRACTION {
     take:
         // Channel of tuples:
         // [ sample_id, merged_vcf, collapsed_vcf, tool_vcfs_str, merger_mode,
-        //   bam_file, reference_fasta, bed_file, mappability_file ]
-        // collapsed_vcf should be [] when not available (SURVIVOR mode or absent).
+        //   bam_file, reference_fasta, bed_file, mappability_file, coverage_file ]
+        // collapsed_vcf and coverage_file should be [] when not available.
         feature_inputs_ch
     main:
         FEATURE_EXTRACTION(feature_inputs_ch)
@@ -268,6 +282,12 @@ workflow RUN_QC {
         mapq_threshold
         threads
     main:
+        // Scoped CRAM reference check (only executes when RUN_QC is invoked)
+        def cram_files = file("${input_dir}/*.cram")
+        if (cram_files.size() > 0 && !ref_genome) {
+            error "ERROR: CRAM files found in '${input_dir}', but no reference genome was provided (--ref_genome)."
+        }
+
         input_ch = Channel.fromPath("${input_dir}/*.{bam,cram}")
 
         input_ch.branch {
@@ -275,39 +295,39 @@ workflow RUN_QC {
             crams: it.name.endsWith('.cram')
         }.set { branched_files }
 
-        // Channel for optional target bed file
+        // Channel for optional target BED and reference FASTA (use [] instead of nonexistent sentinel files)
         bed_ch = target_bed ? Channel.fromPath(target_bed).collect() : Channel.value([])
+        ref_ch = ref_genome ? Channel.fromPath(ref_genome).collect() : Channel.value([])
 
         // Execute BAM pipeline
         SAMTOOLS_QC_BAM(branched_files.bams, bed_ch)
-        
+
         // Execute CRAM pipeline
         if (ref_genome) {
-            ref_ch = Channel.fromPath(ref_genome).collect()
             SAMTOOLS_QC_CRAM(branched_files.crams, ref_ch, bed_ch)
         }
 
-        // QualiMap
-        bam_pairs = SAMTOOLS_QC_BAM.out.bam_and_index
-        cram_pairs = ref_genome ? SAMTOOLS_QC_CRAM.out.cram_and_index : Channel.empty()
-        qualimap_input = bam_pairs.mix(cram_pairs)
+        // QualiMap only supports BAM format (HTSJDK limitation; crashes on CRAM)
+        QUALIMAP(SAMTOOLS_QC_BAM.out.bam_and_index, bed_ch)
 
-        QUALIMAP(qualimap_input, bed_ch)
-
-        // Collect all raw reports for MultiQC
+        // Collect all raw reports for MultiQC (.ifEmpty([]) guards CRAM-only cohorts)
         bam_metrics = SAMTOOLS_QC_BAM.out.flagstat.mix(SAMTOOLS_QC_BAM.out.stats).mix(SAMTOOLS_QC_BAM.out.idxstats)
         cram_metrics = ref_genome ? SAMTOOLS_QC_CRAM.out.flagstat.mix(SAMTOOLS_QC_CRAM.out.stats).mix(SAMTOOLS_QC_CRAM.out.idxstats) : Channel.empty()
 
-        all_qc_metrics = bam_metrics.mix(cram_metrics).mix(QUALIMAP.out.qc_dir).collect()
+        all_qc_metrics = bam_metrics.mix(cram_metrics).mix(QUALIMAP.out.qc_dir.ifEmpty([])).collect()
 
         MULTIQC(all_qc_metrics)
 
-        // Automated Sex & Ploidy Inference
+        // Automated target-aware Sex & Ploidy Inference (uses on-target probe_depth + idxstats + target_bed)
         idxstats_ch = SAMTOOLS_QC_BAM.out.idxstats.mix(ref_genome ? SAMTOOLS_QC_CRAM.out.idxstats : Channel.empty()).collect()
-        INFER_SEX_AND_PLOIDY(idxstats_ch)
+        probe_depth_ch = SAMTOOLS_QC_BAM.out.probe_depth.mix(ref_genome ? SAMTOOLS_QC_CRAM.out.probe_depth : Channel.empty()).collect().ifEmpty([])
+        INFER_SEX_AND_PLOIDY(idxstats_ch, probe_depth_ch, bed_ch)
 
-        // Automated Reference-Free Contamination Estimator (Method A)
-        ESTIMATE_CONTAMINATION(branched_files.bams.collect(), bed_ch)
+        // Automated Polymorphic-Locus Contamination Estimator (stages alignments + .bai/.crai indices + optional ref)
+        all_indexed = SAMTOOLS_QC_BAM.out.bam_and_index.mix(ref_genome ? SAMTOOLS_QC_CRAM.out.cram_and_index : Channel.empty())
+        all_alignments = all_indexed.map { aln, idx -> aln }.collect()
+        all_indices    = all_indexed.map { aln, idx -> idx }.collect()
+        ESTIMATE_CONTAMINATION(all_alignments, all_indices, bed_ch, ref_ch)
 }
 
 workflow RUN_CONSENSUS_ANNOTATION {
@@ -336,6 +356,9 @@ workflow RUN_CONSENSUS_ANNOTATION {
         vcf_acmg_joined = filterVcfByRareRegions.out.rare_vcf.join(runAnnotSV.out.annotated_tsv)
         stratifyVcfByAcmg(vcf_acmg_joined)
 
+        // Stage 15: Independent ClassifyCNV ACMG/ClinGen scoring (AUD-043)
+        runClassifyCNV(stratifyVcfByAcmg.out.annotated_vcf)
+
         // Quality assessment
         metrics_inputs = addACMGAnnotations.out.rare_cnvs_annotated
             .join(runAnnotSV.out.annotated_tsv)
@@ -362,4 +385,8 @@ workflow RUN_CONSENSUS_ANNOTATION {
 
             PLOT_EVALUATION_METRICS(EVALUATE_ACMG_CSV.out.report.collect())
         }
+
+    emit:
+        annotated_vcf = stratifyVcfByAcmg.out.annotated_vcf
+        scored_vcf    = runClassifyCNV.out.scored_vcf
 }

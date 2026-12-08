@@ -20,7 +20,7 @@ jobs:
       - name: Setup Nextflow
         uses: nf-core/setup-nextflow@v2
         with:
-          version: 'latest-stable'
+          version: '25.10.2'
 
       - name: Run Nextflow parameter test (initial run)
         env:
@@ -29,13 +29,10 @@ jobs:
           NXF_APPTAINER_ENABLED: 'false'
         run: |
           nextflow run main.nf \
-            --workflow normalise \
+            -profile standard,test \
             --outdir ./ci_out \
-            --vcf_dir ./tests/data/minimal_vcf_dir \
-            --bam_files "tests/data/developmental_disorders/ddd_patients/*.bam" \
-            --ref_genome "tests/data/developmental_disorders/reference/human_g1k_v37_decoy.fasta" \
-            --target_bed "tests/data/developmental_disorders/targets/exome_targets.bed" \
-            -stub-run
+            -stub-run \
+            -ansi-log false
 
       - name: Run Nextflow parameter test (resume run)
         env:
@@ -44,14 +41,11 @@ jobs:
           NXF_APPTAINER_ENABLED: 'false'
         run: |
           nextflow run main.nf \
-            --workflow normalise \
+            -profile standard,test \
             --outdir ./ci_out \
-            --vcf_dir ./tests/data/minimal_vcf_dir \
-            --bam_files "tests/data/developmental_disorders/ddd_patients/*.bam" \
-            --ref_genome "tests/data/developmental_disorders/reference/human_g1k_v37_decoy.fasta" \
-            --target_bed "tests/data/developmental_disorders/targets/exome_targets.bed" \
             -resume \
-            -stub-run
+            -stub-run \
+            -ansi-log false
 
       - name: Run Trivy container security scan
         uses: aquasecurity/trivy-action@master

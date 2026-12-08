@@ -1,139 +1,149 @@
-# 🧬 Beginner's Guide to CNV-Caller-Combiner
+# Beginner's Guide to CNV-Caller-Combiner
 
-Welcome! If you are a researcher, clinician, or student with limited bioinformatics or programming experience, this guide is written for you. 
+Welcome! If you are a clinician, student, or researcher with little or no bioinformatics programming experience, this guide is written for you.
 
-The **CNV-Caller-Combiner** automatically discovers **Copy Number Variations (CNVs)**—deletions and duplications of genomic segments—from Whole Exome Sequencing (WES) data.
-
----
-
-## 💡 Why Use This Pipeline?
-
-Single CNV callers frequently suffer from high false-positive rates or miss real variants due to PCR bias, GC fluctuations, and uneven capture efficiency:
-* **CANOES** & **CLAMMS** excel at read-depth modeling across targeted intervals.
-* **XHMM** uses Principal Component Analysis (PCA) to remove systematic cohort noise.
-* **CNVkit** models both on-target and off-target read depths.
-* **GATK gCNV** applies Bayesian probabilistic models across intervals.
-* **ExomeDepth** dynamically selects customized reference cohorts per sample.
-* **SvABA** reconstructs structural variant (SV) breakpoints at single-base-pair resolution.
-
-**This pipeline runs these tools together, merges their consensus using geometric overlap, refines the breakpoints to nucleotide resolution using size-aware constraints, annotates with AnnotSV, and classifies variants into clinical ACMG Pathogenic tiers—all automatically.**
+**CNV-Caller-Combiner** finds **Copy Number Variations (CNVs)** — missing (`DEL`) or duplicated (`DUP`) stretches of DNA — from Whole Exome Sequencing (WES) files, filters out technical artefacts with machine learning, scores clinical pathogenicity (ACMG/ClinGen), and produces ready-to-view clinical plots and offline genome-browser reports.
 
 ---
 
-## 🚀 The Quickstart Launcher (`launch.sh`)
+## 1. What Does the Pipeline Actually Do? (In Plain English)
 
-You do not need to write complex command-line scripts or edit configuration files by hand.
+The pipeline is organised into **2 Parts, 8 Phases, and 20 Stages** (full technical map in [docs/ARCHITECTURE_20_STAGES.md](docs/ARCHITECTURE_20_STAGES.md)):
 
-### Mode A: Interactive Guided Wizard (Zero Coding)
+* **Part 1 — Analytical Validity (Stages 1–15):**
+  1. Checks your sequencing files (`BAM`/`CRAM`) and capture regions (`BED`) (**Stages 1–3**).
+  2. Runs **six complementary local CNV callers** (`CANOES`, `CLAMMS`, `CNVkit`, `ExomeDepth`, `GATK-gCNV`, `XHMM`) plus optional breakpoint assembly (`SvABA`) and cloud `DRAGEN` (**Stage 4**).
+  3. Filters noisy calls and puts every caller's confidence score on the same `0–1000` scale (**Stages 5–6**).
+  4. Merges overlapping calls per patient, refines breakpoints, and aligns variants across your cohort (**Stages 7–9**).
+  5. Extracts genomic features and scores real CNVs vs. technical artefacts using a **CatBoost machine learning classifier** (**Stages 10–13**).
+  6. Calculates quality summaries and (if you have a validation truthset) sensitivity/precision plots (**Stages 14–15**).
+* **Part 2 — Clinical Utility (Stages 16–20):**
+  7. Filters out common cohort artefacts using Internal Allele Frequency (`IAF`, default `<= 1%`) (**Stage 16**).
+  8. Annotates genes and calculates clinical **ACMG/ClinGen** pathogenicity tiers (`Class 1` Benign to `Class 5` Pathogenic) using **both AnnotSV and ClassifyCNV** (**Stages 17–18**).
+  9. Generates static read-depth infographics (**SeeNV**, **Stage 19**) and clickable offline **IGV HTML** browser reports (**Stage 20**) that open directly in Chrome/Firefox with zero internet required.
 
-Navigate to the repository folder and run:
+---
+
+## 2. Step 0: Test Your Setup in 10 Seconds (Zero Data Required!)
+
+Before touching real patient files, confirm Nextflow and your container engine (`Docker`, `Apptainer`, `Singularity`, or `Podman`) work properly using the bundled synthetic chr22 test dataset:
+
 ```bash
-cd /home/ywolberg/CNV-Caller-Combiner
+git clone https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner.git
+cd CNV-Caller-Combiner
+
+# Pick ONE matching your machine:
+nextflow run main.nf -profile test,docker       # Laptop / workstation with Docker
+nextflow run main.nf -profile test,apptainer    # HPC cluster with Apptainer / Singularity
+nextflow run main.nf -profile test -stub-run    # Ultra-fast dry run (no containers pulled)
+```
+
+If you see `CNV-Caller-Combiner Run Summary — COMPLETED SUCCESSFULLY`, everything is ready!
+
+---
+
+## 3. Running on Your Own Cohort (Guided Launcher)
+
+You do **not** need to write Nextflow commands by hand. Run the interactive launcher:
+
+```bash
 ./launch.sh
 ```
 
-The launcher will walk you through a setup wizard:
-1. **Workflow Selection**: Choose `local` (default: 6 callers), `cloud` (ICAv2 DRAGEN), `hybrid` (both), or `evaluate`.
-2. **Input alignments folder**: Paste the path to your folder containing `.bam` or `.cram` files (e.g. `/dataG/my_cohort/`).
-3. **Results folder**: Enter where you want your output saved (or press `Enter` to use the default).
-4. **Sex Information**: Automatically inferred from chrX / chrY coverage using `bin/make_sexinfo.py`, or provide a custom file.
-5. **Filtering Profile**:
-   * Press `1` for **Balanced** *(Recommended for most studies; F1-score maximized)*.
-   * Press `2` for **High Precision** *(Strict thresholds, minimal false positives; ideal if validating with qPCR)*.
-   * Press `3` for **Max Sensitivity** *(Relaxed thresholds; ideal for undiagnosed rare diseases)*.
-6. **Launch Mode**: Press `1` to submit the job to the cluster scheduler (SLURM) in the background.
+The wizard automatically detects your cluster scheduler (SLURM or local machine) and container engine, then asks six plain-English questions:
+1. **Workflow mode**: `local` *(recommended default: 6 local callers + SvABA)*, `diagnostic` *(apply a pre-trained CatBoost model)*, `cloud` *(ICAv2 DRAGEN)*, or `evaluate`.
+2. **Input alignments folder**: Path to your folder containing `.bam` or `.cram` files (must have matching `.bai` or `.crai` index files).
+3. **Results folder**: Where outputs should be saved (default: `./results`).
+4. **Sex metadata**: Automatically inferred from chrX/chrY depth via `bin/make_sexinfo.py`, or supply your own `sexinfo.tsv`.
+5. **Filtering profile**:
+   * `balanced` *(Recommended default — best overall balance of recall and precision)*
+   * `high_precision` *(Strictest — minimal false positives, ideal before qPCR/MLPA confirmation)*
+   * `max_sensitivity` *(Broadest — ideal when searching undiagnosed rare-disease cases)*
+6. **Launch mode**: Submit to your HPC scheduler in the background (`--batch`) or run directly in your terminal (`--local`).
 
-### Mode B: Headless Command-Line Flags (For Advanced Users & Batch Scripts)
-
-You can bypass prompts completely by passing flags:
+### Non-Interactive One-Liner (Once You Know Your Paths)
 ```bash
-# Submit local workflow to SLURM cluster:
-./launch.sh -i /spaces/$USER/cohort_bams -o /spaces/$USER/cnv_run -p balanced --batch
+# HPC SLURM + Apptainer (with automatic Rocky/RHEL 9 FIPS handling)
+./launch.sh -i /path/to/cohort_bams -o /path/to/results -p balanced --fips-strategy auto --batch
 
-# Run directly in foreground terminal:
-./launch.sh -i /spaces/$USER/cohort_bams -o /spaces/$USER/cnv_run -p balanced --local
+# Local workstation (8 CPUs, 32 GB RAM)
+./launch.sh -i /path/to/cohort_bams -o /path/to/results -p balanced --max-cpus 8 --max-memory 32.GB --local
 
-# Pre-flight check only (verify files without running):
-./launch.sh -i /spaces/$USER/cohort_bams -o /spaces/$USER/cnv_run --validate-only
+# Check everything BEFORE running (validates files, indexes, disk space & paths)
+./launch.sh -i /path/to/cohort_bams -o /path/to/results --validate-only
 ```
 
 ---
 
-## 🔍 How to Monitor Your Run
-
-You can check on your job anytime with these commands:
+## 4. Monitoring & Troubleshooting (Zero Guesswork)
 
 ```bash
-# Check if your job is running or queued:
-squeue -u $USER
+# Live per-phase progress bar & SLURM queue dashboard (refreshes every 30s)
+python3 bin/monitor_run.py --outdir /path/to/results --watch 30
 
-# Watch live pipeline output:
-tail -f /path/to/results/slurm-cnv-local-<JOB_ID>.out
+# If anything ever fails, run the automatic root-cause diagnoser:
+./launch.sh --diagnose /path/to/results
+./debug_last_failed.sh
 ```
+
+> **Tip (`-resume`):** Nextflow remembers every completed step. If a job stops or you want to try a different filtering preset, add `-resume` to skip already-finished steps automatically.
 
 ---
 
-## 📊 How to Read Your Results (Without Coding!)
+## 5. How to Read Your Clinical Results (No Coding Needed)
 
-When the pipeline completes, navigate to your results folder. You will find:
+When your run completes, open your results folder (`--outdir`):
 
-### 1. The Executive Clinical Summary (`CLINICAL_SUMMARY_REPORT.md`)
-Run the summary tool anytime to get an instant breakdown of findings:
+### 1. Executive Clinical Summary (`CLINICAL_SUMMARY_REPORT.md`)
+Generate a plain-English clinical summary anytime:
 ```bash
-python3 bin/summarize_results.py --results-dir /path/to/results/balanced
+python3 bin/summarize_results.py --results-dir /path/to/results
 ```
-It displays:
-* Total Pathogenic (`ACMG_5`) and Likely Pathogenic (`ACMG_4`) calls.
-* Top recurrent disease genes affected across your cohort.
-* Direct paths to tabular files ready for spreadsheet analysis.
 
-### 2. Opening in Microsoft Excel or Google Sheets
-Open the file:
-```
-consensus_evaluate/*ACMG_4_5.tsv
-```
-This spreadsheet-ready table contains high-confidence clinical candidates with the following columns:
-* **`SampleID`**: The patient / sample identifier.
-* **`CHROM`**, **`POS`**, **`END`**: Refined genomic coordinates (GRCh38).
+### 2. Spreadsheet-Ready Pathogenic Candidates (`*ACMG_4_5.tsv`)
+Open `consensus_evaluate/*ACMG_4_5.tsv` (or `consensus_annotsv/`) in Microsoft Excel, LibreOffice Calc, or Google Sheets:
+* **`SampleID`**: Patient / sample identifier.
+* **`CHROM`, `POS`, `END`**: GRCh38 genomic coordinates.
 * **`SVTYPE`**: `DEL` (Deletion) or `DUP` (Duplication).
-* **`CALLERS`**: Which callers agreed on this variant (e.g. `CANOES;CLAMMS;XHMM;GCNV`).
-* **`NUM_CALLERS`**: Total number of callers supporting the call.
-* **`ACMG_CLASS`**: `5` (Pathogenic) or `4` (Likely Pathogenic).
-* **`GENES`**: Specific disease-associated genes overlapped by the CNV.
-* **`MUTATIONAL_MECHANISM`**: Biophysical formation mechanism (e.g. `NHEJ`, `MMBIR_FOSTES`, `NAHR_CANDIDATE`).
+* **`CALLERS` & `NUM_CALLERS`**: Which algorithms agreed on this variant (e.g., `CANOES;CLAMMS;EXOMEDEPTH;GCNV`).
+* **`ACMG_CLASS`**: `5` (Pathogenic) or `4` (Likely Pathogenic), independently cross-checked by Stage 18 `ClassifyCNV`.
+* **`GENES`**: Overlapped clinical genes.
 
-### 3. Viewing in IGV (Integrative Genomics Viewer)
-To visualize reads confirming a deletion or duplication:
-1. Open IGV on your desktop.
-2. Select genome **Human (hg38)**.
-3. Load the patient BAM: `/path/to/results/converted_bams/<SampleID>.bam`.
-4. Load the consensus VCF: `/path/to/results/consensus_refined/<SampleID>.refined.vcf.gz`.
-5. Jump to the coordinate (e.g. `chr7:117,550,000-117,600,000`) to visually confirm read-depth drop or duplication.
+### 3. Static Read-Depth Infographics (Stage 19 — SeeNV)
+When `--run_seenv true` (or `--workflow visualize`) is enabled, open PNG plots under:
+```text
+<outdir>/infographics/<SampleID>/*.png
+```
+Each image contrasts the patient's exon-level read depth against your cohort's background distribution (detailed walkthrough: [docs/how-to-interpret-seenv-png.md](docs/how-to-interpret-seenv-png.md)).
+
+### 4. Clickable Offline Genome Browser Reports (Stage 20 — IGV)
+When `--run_igv true` (or `--workflow visualize`) is enabled, double-click:
+```text
+<outdir>/igv_reports/<SampleID>_igv_report.html
+```
+Each HTML file is **100% self-contained and offline** (no patient data ever leaves your computer and no desktop IGV installation is required; walkthrough: [docs/how-to-interpret-igv-html.md](docs/how-to-interpret-igv-html.md)).
 
 ---
 
-## 🛠️ Built-in Helper Tools for Beginners
+## 6. Helpful Built-in Utilities
 
-| Tool | Command | What It Does |
+| Utility | Command | What It Does |
 | :--- | :--- | :--- |
-| **Reference Staging Utility** | `./bin/setup_reference_bundle.sh -d ./references` | Downloads and stages CLAMMS, XHMM, and Broad GATK GRCh38 references in one command. |
-| **Sex Metadata Inferrer** | `python3 bin/make_sexinfo.py -s samples.tsv -o sexinfo.tsv` | Automatically infers sample biological sex from chrX/chrY coverage. |
-| **Samplesheet Maker** | `python3 bin/make_samplesheet.py -i /path/to/bams -o samples.tsv` | Automatically scans any folder, checks for `.bai`/`.crai` indexes, and generates a valid samplesheet. |
-| **Pre-Flight Checker** | `python3 bin/validate_run.py -p params.json` | Runs a 10-point audit verifying all reference FASTA files, BEDs, and databases before you start. |
-| **Results Summarizer** | `python3 bin/summarize_results.py -r /path/to/results` | Tallies ACMG classes and lists candidate genes in a clean summary table. |
+| **Reference Setup** | `./bin/setup_reference_bundle.sh -d ./references` | Stages standard GRCh38 reference assets in one command. |
+| **Samplesheet Maker** | `python3 bin/make_samplesheet.py -i /path/to/bams -o samples.tsv` | Scans a folder, verifies `.bai`/`.crai` indexes, and builds a clean samplesheet. |
+| **Sex Inferrer** | `python3 bin/make_sexinfo.py -s samples.tsv -o sexinfo.tsv` | Infers `M`/`F` chromosomal sex automatically from chrX/chrY depth. |
+| **Pre-Flight Validator** | `python3 bin/validate_run.py -p params.json` | Checks reference files, BEDs, and write permissions before launch. |
+| **Results Summariser** | `python3 bin/summarize_results.py -r /path/to/results` | Produces a human-readable clinical ACMG report. |
 
 ---
 
-## ❓ Frequently Asked Questions (FAQ)
+## 7. Frequently Asked Questions
 
-#### Does this pipeline handle both `hg38` and `GRCh38`?
-**Yes.** All analysis scripts use coordinate harmonization (`standardize_chrom`) to automatically recognize and harmonize both UCSC `chr1` and Ensembl `1` naming styles.
-
-#### Does AnnotSV need to be installed manually?
-**No.** If no local database is provided, the pipeline automatically downloads, verifies, compiles, and configures AnnotSV into `${projectDir}/annotsv_db` during the first run.
-
-#### What if some of my BAMs are missing index (`.bai`) files?
-Run `samtools index my_sample.bam` to generate the `.bai` index. The launcher and pre-flight audit will warn you if any indexes are missing or corrupted.
-
-#### Can I re-run with a different filtering profile without re-running all the callers?
-**Yes!** Nextflow's `-resume` feature caches caller results. If you change `-p balanced` to `-p high_precision`, it skips the time-consuming caller runs and re-filters in minutes.
+* **Do I need to install CANOES, GATK, AnnotSV, CatBoost, or IGV manually?**  
+  **No.** Every single one of the 160 pipeline processes runs inside version-pinned containers (`Apptainer`/`Singularity`/`Docker`/`Podman`).
+* **Does the pipeline accept both `chr1` (UCSC) and `1` (Ensembl) chromosome names?**  
+  **Yes.** Contig names are harmonised automatically across callers, BEDs, and annotation tables.
+* **Can I run just ONE stage (e.g., only AnnotSV or only SeeNV/IGV) on an existing VCF?**  
+  **Yes!** Every single stage from Stage 1 to Stage 20 has its own `--workflow <stage>` command — see [docs/ARCHITECTURE_20_STAGES.md](docs/ARCHITECTURE_20_STAGES.md).
+* **How long does a cohort take?**  
+  10–20 exomes: ~1–2 hours; 90–100 exomes: ~4–6 hours on a SLURM HPC cluster. Re-running with `--prebuilt_caller_vcfs` to test another filter or merger takes ~30–45 minutes.

@@ -27,6 +27,7 @@ import os
 import sys
 import csv
 import sqlite3
+import numpy as np
 import pandas as pd
 from itertools import combinations, product
 

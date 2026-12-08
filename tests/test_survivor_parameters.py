@@ -33,21 +33,39 @@ def _read_module():
 def _find_all_survivor_merge_args(content):
     """Return a list of parameter tuples for every SURVIVOR merge call found.
 
-    In Nextflow script blocks backslashes are doubled (\\\\), so each
-    line-continuation appears as \\\\ in the raw file string.
+    Resolves configurable Groovy defaults (${max_dist}, ${min_sv_size}) when present.
     Each tuple is (max_dist, min_support, use_type, use_strand, est_dist, min_sv_size).
     """
+    m_dist = re.search(r"def\s+max_dist\s*=\s*params\.get\([^,]+,\s*(\d+)\)", content)
+    m_size = re.search(r"def\s+min_sv_size\s*=\s*params\.get\([^,]+,\s*(\d+)\)", content)
+    default_dist = int(m_dist.group(1)) if m_dist else 1000
+    default_size = int(m_size.group(1)) if m_size else 50
+
+    def _to_int(tok, fallback):
+        return int(tok) if tok.isdigit() else fallback
+
     pattern = re.compile(
-        r'SURVIVOR\s+merge\s+\\\\\n'   # SURVIVOR merge \\
-        r'\s+\S+\s+\\\\\n'             # \$list_file \\
-        r'\s+(\d+)\s+\\\\\n'           # max_dist \\
-        r'\s+(\d+)\s+\\\\\n'           # min_support \\
-        r'\s+(\d+)\s+\\\\\n'           # use_type \\
-        r'\s+(\d+)\s+\\\\\n'           # use_strand \\
-        r'\s+(\d+)\s+\\\\\n'           # est_dist \\
-        r'\s+(\d+)'                    # min_sv_size
+        r'SURVIVOR\s+merge\s+\\\\\n'          # SURVIVOR merge \\
+        r'\s+\S+\s+\\\\\n'                    # "$list_file" \\
+        r'\s+(\d+|\$\{max_dist\})\s+\\\\\n'   # max_dist \\
+        r'\s+(\d+)\s+\\\\\n'                  # min_support \\
+        r'\s+(\d+)\s+\\\\\n'                  # use_type \\
+        r'\s+(\d+)\s+\\\\\n'                  # use_strand \\
+        r'\s+(\d+)\s+\\\\\n'                  # est_dist \\
+        r'\s+(\d+|\$\{min_sv_size\})'         # min_sv_size
     )
-    return [tuple(int(g) for g in m.groups()) for m in pattern.finditer(content)]
+    results = []
+    for m in pattern.finditer(content):
+        g = m.groups()
+        results.append((
+            _to_int(g[0], default_dist),
+            int(g[1]),
+            int(g[2]),
+            int(g[3]),
+            int(g[4]),
+            _to_int(g[5], default_size),
+        ))
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -135,10 +153,10 @@ def test_both_calls_est_dist():
 
 
 def test_both_calls_min_sv_size():
-    """Both merges: min_sv_size must be 30 bp."""
+    """Both merges: default min_sv_size must be 50 bp (aligned with Truvari --sizemin 50)."""
     for i, call in enumerate(_find_all_survivor_merge_args(_read_module())):
         min_sv_size = call[5]
-        assert min_sv_size == 30, f"Call {i}: min_sv_size expected 30, got {min_sv_size}"
+        assert min_sv_size == 50, f"Call {i}: min_sv_size expected 50, got {min_sv_size}"
 
 
 # ---------------------------------------------------------------------------

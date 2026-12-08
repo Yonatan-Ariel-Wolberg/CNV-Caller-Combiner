@@ -28,7 +28,7 @@ outdir = file(params.outdir, type: 'dir')
 process VCF_TO_BED {
     tag "${vcf.simpleName}"
     label 'pysam'
-    publishDir "${outdir}/out_EVALUATE", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_EVALUATE", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path vcf
@@ -51,7 +51,7 @@ process VCF_TO_BED {
 process COMBINE_BEDS {
     tag "${caller_name}"
     label 'pysam'
-    publishDir "${outdir}/out_EVALUATE", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_EVALUATE", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path beds
@@ -72,26 +72,33 @@ process COMBINE_BEDS {
 process EVALUATE_CALLER {
     tag "${caller_name}"
     label 'cnvkit'
-    publishDir "${outdir}/out_EVALUATE", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_EVALUATE", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path callset_bed
     path truth_bed
     path probes_bed
     val  caller_name
+    path map_file
 
     output:
     path("${caller_name}_performance.txt"), emit: report
 
     script:
-    def map_arg = (params.get('map_file', false) && file(params.map_file).exists()) ? "--map_file ${params.map_file}" : ""
+    def has_map = map_file && !(map_file instanceof List && map_file.isEmpty()) && !(map_file.name in ['NO_MAP', 'NO_FILE'])
+    def map_arg = has_map ? "--map_file \"${map_file}\"" : ""
+    def cohort_src = params.get('cohort_samples', null) ?: params.get('samplesheet_bams', null) ?: params.get('samplesheet_crams', null)
+    def cohort_arg = (cohort_src && file(cohort_src).exists()) ? "--cohort_samples \"${file(cohort_src)}\"" : ""
+    def restrict_arg = params.get('restrict_combos_to_truth_samples', false) ? "--restrict_to_truth_samples" : ""
     """
     evaluate_caller_performance.py \\
-        --truth_bed   ${truth_bed}   \\
-        --callset_bed ${callset_bed} \\
-        --probes_bed  ${probes_bed}  \\
+        --truth_bed   "${truth_bed}"   \\
+        --callset_bed "${callset_bed}" \\
+        --probes_bed  "${probes_bed}"  \\
         ${map_arg} \\
-        --output      ${caller_name}_performance.txt
+        ${cohort_arg} \\
+        ${restrict_arg} \\
+        --output      "${caller_name}_performance.txt"
     """
 }
 
@@ -100,7 +107,7 @@ process EVALUATE_CALLER {
 // ---------------------------------------------------------------------------------
 process EVALUATE_ACMG_CSV {
     tag "${run_name}-${csv.baseName}"
-    publishDir "${params.outdir}/evaluate-results/${run_name}", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/evaluate-results/${run_name}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(run_name), path(csv), path(probes_bed)
@@ -112,6 +119,8 @@ process EVALUATE_ACMG_CSV {
 
     script:
     def base_name = csv.baseName
+    def cohort_src = params.get('cohort_samples', null) ?: params.get('samplesheet_bams', null) ?: params.get('samplesheet_crams', null)
+    def cohort_arg = (cohort_src && file(cohort_src).exists()) ? "--cohort-samples \"${file(cohort_src)}\"" : ""
     """
     evaluate_separated_helper.py \\
         --input-csv "${csv}" \\
@@ -119,6 +128,7 @@ process EVALUATE_ACMG_CSV {
         --truth-bed "${truth_bed}" \\
         --probes-bed "${probes_bed}" \\
         --workflow-type "${run_name}" \\
+        ${cohort_arg} \\
         --output "${run_name}_${base_name}_performance_report.txt"
     """
 }
@@ -127,7 +137,7 @@ process EVALUATE_ACMG_CSV {
 // Process 5: Plot performance comparison metrics dynamic visualization
 // ---------------------------------------------------------------------------------
 process PLOT_EVALUATION_METRICS {
-    publishDir "${params.outdir}/evaluate-results", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/evaluate-results", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path reports
@@ -137,18 +147,23 @@ process PLOT_EVALUATION_METRICS {
 
     script:
     """
-    # Structure files into subdirectories so parser detects Control vs Mosdepth
-    mkdir -p Control Mosdepth
+    shopt -s nullglob
+    # Route report files into workflow-specific subdirectories without conflating arbitrary run names (AUD-088)
     for f in *_performance_report.txt; do
         if [[ "\$f" == *"Control"* ]]; then
-            cp "\$f" Control/
+            wf="Control"
         elif [[ "\$f" == *"Mosdepth"* ]]; then
-            cp "\$f" Mosdepth/
+            wf="Mosdepth"
         else
-            cp "\$f" Control/
+            wf="\${f%%_ACMG*}"
+            if [[ -z "\$wf" || "\$wf" == "\$f" ]]; then
+                wf="Other"
+            fi
         fi
+        mkdir -p "\$wf"
+        cp "\$f" "\$wf/"
     done
-    
+
     plot_evaluation_performance_dynamic.py \\
         --input-dir . \\
         --output-png performance_metrics_comparison.png
@@ -167,13 +182,15 @@ workflow EVALUATE {
 
     main:
     vcf_ch.ifEmpty { error "EVALUATE received no VCF files." }
+    def map_file_in = (params.get('map_file', false) && file(params.map_file).exists()) ? file(params.map_file) : []
     VCF_TO_BED(vcf_ch)
     COMBINE_BEDS(VCF_TO_BED.out.bed.collect(), caller_name)
     EVALUATE_CALLER(
         COMBINE_BEDS.out.combined_bed,
         truth_bed,
         probes_bed,
-        caller_name
+        caller_name,
+        map_file_in
     )
 
     emit:
@@ -204,7 +221,7 @@ workflow CNV_PERFORMANCE_EVALUATION {
 process VCF_TO_BED_COMP {
     tag "${label}-${vcf.simpleName}"
     label 'pysam'
-    publishDir "${params.outdir}/evaluate-results/comparative", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/evaluate-results/comparative", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(label), path(vcf)
@@ -227,7 +244,7 @@ process VCF_TO_BED_COMP {
 process COMBINE_BEDS_COMP {
     tag "${label}"
     label 'pysam'
-    publishDir "${params.outdir}/evaluate-results/comparative", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/evaluate-results/comparative", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(label), path(beds)
@@ -247,25 +264,69 @@ process COMBINE_BEDS_COMP {
 process EVALUATE_CALLER_COMP {
     tag "${label}"
     label 'cnvkit'
-    publishDir "${params.outdir}/evaluate-results/comparative", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/evaluate-results/comparative", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(label), path(callset_bed)
     path truth_bed
     path probes_bed
+    path map_file
 
     output:
     tuple val(label), path("${label}_performance.txt"), emit: report
 
     script:
-    def map_arg = (params.get('map_file', false) && file(params.map_file).exists()) ? "--map_file ${params.map_file}" : ""
+    def has_map = map_file && !(map_file instanceof List && map_file.isEmpty()) && !(map_file.name in ['NO_MAP', 'NO_FILE'])
+    def map_arg = has_map ? "--map_file \"${map_file}\"" : ""
+    def cohort_src = params.get('cohort_samples', null) ?: params.get('samplesheet_bams', null) ?: params.get('samplesheet_crams', null)
+    def cohort_arg = (cohort_src && file(cohort_src).exists()) ? "--cohort_samples \"${file(cohort_src)}\"" : ""
+    def restrict_arg = params.get('restrict_combos_to_truth_samples', false) ? "--restrict_to_truth_samples" : ""
     """
     evaluate_caller_performance.py \\
-        --truth_bed   ${truth_bed}   \\
-        --callset_bed ${callset_bed} \\
-        --probes_bed  ${probes_bed}  \\
+        --truth_bed   "${truth_bed}"   \\
+        --callset_bed "${callset_bed}" \\
+        --probes_bed  "${probes_bed}"  \\
         ${map_arg} \\
-        --output      ${label}_performance.txt
+        ${cohort_arg} \\
+        ${restrict_arg} \\
+        --output      "${label}_performance.txt"
+    """
+}
+
+// ---------------------------------------------------------------------------------
+// Process 6: Stage-by-Stage x 192-Combination Empirical Analytical Validity Audit
+// ---------------------------------------------------------------------------------
+process EVALUATE_ANALYTICAL_VALIDITY_COMBOS {
+    tag "analytical_validity_192_combos"
+    label 'cnvkit'
+    publishDir "${params.outdir}/evaluate-results/analytical_validity_combos", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
+
+    input:
+    path stage_done_reports
+    path truth_bed
+    path probes_bed
+    path map_file
+
+    output:
+    path "analytical_validity_stages_192_combos.tsv", emit: combos_tsv
+    path "analytical_validity_invariants_report.md", emit: invariants_md
+    path "analytical_validity_invariants.json", emit: invariants_json
+
+    script:
+    def has_map = map_file && !(map_file instanceof List && map_file.isEmpty()) && !(map_file.name in ['NO_MAP', 'NO_FILE'])
+    def map_arg = has_map ? "--map-file \"${map_file}\"" : ""
+    def restrict_arg = params.get('restrict_combos_to_truth_samples', false) ? "--restrict-to-truth-samples" : ""
+    """
+    python3 "${projectDir}/bin/evaluate_analytical_validity_stages_by_combo.py" \\
+        --results-dir "${params.outdir}" \\
+        --truth-bed "${truth_bed}" \\
+        --probes-bed "${probes_bed}" \\
+        ${map_arg} \\
+        ${restrict_arg} \\
+        --include-clinical-af \\
+        --output-tsv analytical_validity_stages_192_combos.tsv \\
+        --output-invariant-md analytical_validity_invariants_report.md \\
+        --output-invariant-json analytical_validity_invariants.json
     """
 }
 
@@ -279,10 +340,11 @@ workflow EVALUATE_COMPARATIVE {
     probes_bed
 
     main:
+    def map_file_in = (params.get('map_file', false) && file(params.map_file).exists()) ? file(params.map_file) : []
     VCF_TO_BED_COMP(labeled_vcf_ch)
     grouped_beds = VCF_TO_BED_COMP.out.bed.groupTuple()
     COMBINE_BEDS_COMP(grouped_beds)
-    EVALUATE_CALLER_COMP(COMBINE_BEDS_COMP.out.combined_bed, truth_bed, probes_bed)
+    EVALUATE_CALLER_COMP(COMBINE_BEDS_COMP.out.combined_bed, truth_bed, probes_bed, map_file_in)
 
     emit:
     performance_reports = EVALUATE_CALLER_COMP.out.report

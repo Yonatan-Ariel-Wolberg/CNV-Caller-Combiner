@@ -42,6 +42,20 @@ import subprocess
 import sys
 
 
+# --- Shared CNV-Caller-Combiner error-handling & CNV_DEBUG=1 diagnostics ---
+try:
+    _bin_dir = str(__import__('pathlib').Path(__file__).resolve().parent)
+    if _bin_dir not in __import__('sys').path:
+        __import__('sys').path.insert(0, _bin_dir)
+    from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
+except Exception:
+    def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
+            __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
+    def _cnv_run_diag(fn, *_a, **_kw):
+        return fn() or 0
+# ---------------------------------------------------------------------------
+
 def parse_args():
     """
     Parses and sanitizes command-line arguments controlling breakpoint search tolerance,
@@ -104,7 +118,7 @@ def parse_args():
         "--min-recip-overlap",
         type=float,
         default=0.20,
-        help="Minimum reciprocal overlap required between consensus CNV and candidate SV for focal events (default: 0.20).",
+        help="Minimum reciprocal overlap required between consensus CNV and candidate SV for both focal and macro events (default: 0.20).",
     )
     parser.add_argument(
         "--allow-filtered-sv",
@@ -131,14 +145,19 @@ def open_vcf_read(filepath):
 def parse_info(info_str):
     """
     Deconstructs a VCF INFO string into an accessible key-value dictionary,
-    gracefully preserving boolean presence flags as True.
+    gracefully preserving boolean presence flags as True and skipping empty '.' tokens.
     """
     info_dict = {}
+    if not info_str or info_str.strip() == ".":
+        return info_dict
     for item in info_str.split(";"):
+        item = item.strip()
+        if not item or item == ".":
+            continue
         if "=" in item:
             k, v = item.split("=", 1)
             info_dict[k] = v
-        elif item:
+        else:
             info_dict[item] = True
     return info_dict
 
@@ -148,24 +167,32 @@ def normalize_svtype(alt, info_dict, id_val=None):
     Harmonizes heterogeneous structural variant type representations into canonical DEL or DUP states.
 
     Inspects ALT allele strings (<DEL>, <DUP>), INFO/SVTYPE fields, ID field tokens,
-    and INFO/SVLEN sign conventions.
+    and INFO/SVLEN sign conventions. Multi-allelic ALT lists (e.g. '<DEL>,<DUP>') defer
+    to explicit INFO/SVTYPE rather than defaulting to the first symbolic allele.
     """
-    alt_upper = str(alt).upper()
-    if "<DEL" in alt_upper or alt_upper == "DEL":
-        return "DEL"
-    if "<DUP" in alt_upper or alt_upper == "DUP":
-        return "DUP"
-    if "<INS" in alt_upper or alt_upper == "INS":
-        return "INS"
-    if "<INV" in alt_upper or alt_upper == "INV":
-        return "INV"
+    alt_types = set()
+    for raw_tok in str(alt or "").split(","):
+        tok = raw_tok.strip().upper()
+        if not tok:
+            continue
+        if "<DEL" in tok or tok == "DEL":
+            alt_types.add("DEL")
+        elif "<DUP" in tok or tok == "DUP":
+            alt_types.add("DUP")
+        elif "<INS" in tok or tok == "INS":
+            alt_types.add("INS")
+        elif "<INV" in tok or tok == "INV":
+            alt_types.add("INV")
 
-    svtype = info_dict.get("SVTYPE", None)
+    if len(alt_types) == 1:
+        return next(iter(alt_types))
+
+    svtype = info_dict.get("SVTYPE", None) if info_dict else None
     if svtype:
         s = str(svtype).upper()
-        if "DEL" in s:
+        if "DEL" in s or "LOSS" in s:
             return "DEL"
-        if "DUP" in s:
+        if "DUP" in s or "GAIN" in s:
             return "DUP"
         if "INS" in s:
             return "INS"
@@ -190,8 +217,8 @@ def normalize_svtype(alt, info_dict, id_val=None):
                 return "DEL"
             elif val > 0:
                 return "DUP"
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as _exc:
+            _cnv_log_suppressed("refine_breakpoints.py:207", _exc)
 
     return "CNV"
 
@@ -205,7 +232,7 @@ def standardize_chrom(c):
     return c_str[3:] if c_str.lower().startswith("chr") else c_str
 
 
-def classify_mutational_mechanism(homlen=0, homseq="", inslen=0, insertion=""):
+def classify_mutational_mechanism(homlen=None, homseq="", inslen=None, insertion=""):
     """
     Classifies structural variant mutational mechanisms based on breakpoint junction microhomology
     and non-templated nucleotide insertions.
@@ -224,42 +251,57 @@ def classify_mutational_mechanism(homlen=0, homseq="", inslen=0, insertion=""):
       5. UNKNOWN: Insufficient breakpoint sequence metrics reported by the assembly caller.
 
     Args:
-        homlen (int): Length of junction microhomology sequence in base pairs.
+        homlen (int|None): Length of junction microhomology sequence in base pairs (None if unreported).
         homseq (str): Nucleotide sequence of microhomology.
-        inslen (int): Length of non-templated insertion at junction in base pairs.
+        inslen (int|None): Length of non-templated insertion at junction in base pairs (None if unreported).
         insertion (str): Nucleotide sequence of non-templated insertion.
 
     Returns:
         str: Mutational mechanism classification label.
     """
-    try:
-        homlen = int(homlen or 0)
-    except (ValueError, TypeError):
-        homlen = 0
-    try:
-        inslen = int(inslen or 0)
-    except (ValueError, TypeError):
-        inslen = 0
+    has_hom = (homlen is not None) or bool(homseq)
+    has_ins = (inslen is not None) or bool(insertion)
+    if not has_hom and not has_ins:
+        return "UNKNOWN"
 
-    if homseq and homlen == 0:
-        homlen = len(homseq)
-    if insertion and inslen == 0:
-        inslen = len(insertion)
+    parsed_homlen = None
+    if homlen is not None:
+        try:
+            parsed_homlen = int(homlen)
+        except (ValueError, TypeError):
+            parsed_homlen = None
+    if homseq and (parsed_homlen is None or parsed_homlen == 0):
+        parsed_homlen = len(homseq)
+
+    parsed_inslen = None
+    if inslen is not None:
+        try:
+            parsed_inslen = int(inslen)
+        except (ValueError, TypeError):
+            parsed_inslen = None
+    if insertion and (parsed_inslen is None or parsed_inslen == 0):
+        parsed_inslen = len(insertion)
+
+    if parsed_homlen is None and parsed_inslen is None:
+        return "UNKNOWN"
+
+    h_val = parsed_homlen if parsed_homlen is not None else 0
+    i_val = parsed_inslen if parsed_inslen is not None else 0
 
     # 1. Complex Rearrangements with large non-templated inserts
-    if inslen > 10:
+    if i_val > 10:
         return "COMPLEX_INS"
 
     # 2. Non-Allelic Homologous Recombination (NAHR) mediated by extended homology blocks
-    if homlen >= 25:
+    if h_val >= 25:
         return "NAHR_CANDIDATE"
 
     # 3. Microhomology-Mediated Break-Induced Replication (MMBIR) / Fork Stalling (FoSTeS)
-    if 4 <= homlen < 25:
+    if 4 <= h_val < 25:
         return "MMBIR_FOSTES"
 
     # 4. Canonical Non-Homologous End Joining (NHEJ) with blunt or minimal microhomology
-    if 0 <= homlen <= 3:
+    if 0 <= h_val <= 3:
         return "NHEJ"
 
     return "UNKNOWN"
@@ -270,36 +312,48 @@ def extract_sv_mechanisms_and_signatures(info):
     Extracts microhomology, insertion sequence, and mutational mechanism metrics from VCF INFO fields.
 
     Parses standard SV attributes produced by SvABA (HOMSEQ, HOMLEN, INSERTION) and
-    DRAGEN-SV (SVINSSEQ, INSLEN) to populate uniform biological annotations.
+    DRAGEN-SV (SVINSSEQ, INSLEN, SVINSLEN) to populate uniform biological annotations.
+    Returns mech='UNKNOWN' when no junction homology/insertion tags are reported.
     """
     homseq_raw = info.get("HOMSEQ", "")
     homseq = "" if (homseq_raw is True or homseq_raw is None or str(homseq_raw) in (".", "None")) else str(homseq_raw)
 
-    homlen_raw = info.get("HOMLEN", 0)
-    try:
-        homlen = int(homlen_raw)
-    except (ValueError, TypeError):
-        homlen = len(homseq) if homseq else 0
-    if homlen == 0 and homseq:
-        homlen = len(homseq)
+    homlen_opt = None
+    if "HOMLEN" in info and info["HOMLEN"] not in (True, None, ".", "None", ""):
+        try:
+            homlen_opt = int(str(info["HOMLEN"]).split(",")[0].strip())
+        except (ValueError, TypeError):
+            homlen_opt = None
+    if (homlen_opt is None or homlen_opt == 0) and homseq:
+        homlen_opt = len(homseq)
 
     ins_raw = info.get("INSERTION", info.get("SVINSSEQ", ""))
     insertion = "" if (ins_raw is True or ins_raw is None or str(ins_raw) in (".", "None")) else str(ins_raw)
 
-    inslen_raw = info.get("INSLEN", 0)
-    try:
-        inslen = int(inslen_raw)
-    except (ValueError, TypeError):
-        inslen = len(insertion) if insertion else 0
-    if inslen == 0 and insertion:
-        inslen = len(insertion)
+    inslen_opt = None
+    for ins_key in ("INSLEN", "SVINSLEN"):
+        if ins_key in info and info[ins_key] not in (True, None, ".", "None", ""):
+            try:
+                inslen_opt = int(str(info[ins_key]).split(",")[0].strip())
+                break
+            except (ValueError, TypeError):
+                pass
+    if (inslen_opt is None or inslen_opt == 0) and insertion:
+        inslen_opt = len(insertion)
 
-    mech = classify_mutational_mechanism(homlen=homlen, homseq=homseq, inslen=inslen, insertion=insertion)
+    mech = classify_mutational_mechanism(
+        homlen=homlen_opt,
+        homseq=homseq,
+        inslen=inslen_opt,
+        insertion=insertion,
+    )
     return {
         "homseq": homseq,
-        "homlen": homlen,
+        "homlen": homlen_opt if homlen_opt is not None else 0,
+        "has_homlen": homlen_opt is not None,
         "insertion": insertion,
-        "inslen": inslen,
+        "inslen": inslen_opt if inslen_opt is not None else 0,
+        "has_inslen": inslen_opt is not None,
         "mech": mech,
     }
 
@@ -312,7 +366,8 @@ def load_sv_records(sv_vcf_path, allow_filtered_sv=False):
     In targeted exome sequencing, DRAGEN-SV routinely flags true breakends overlapping
     captured exons with 'MaxDepth' because local coverage (>60x) exceeds 3x the whole-chromosome
     median (~0.1x across unsequenced introns). Therefore, 'MaxDepth' is an expected capture
-    depth artifact rather than a true SV quality failure and is allowed by default.
+    depth artifact rather than a true SV quality failure and is allowed ONLY when no other
+    failure filter tokens are present (strict subset check).
 
     Returns:
         Dict[str, List[Dict]]: Spatial records dictionary indexed by standardized chromosome.
@@ -333,40 +388,83 @@ def load_sv_records(sv_vcf_path, allow_filtered_sv=False):
 
             filt = parts[6]
             if not allow_filtered_sv:
-                filt_tokens = set(filt.split(";"))
-                allowed_filters = {"PASS", ".", "", "MaxDepth"}
-                if not (filt_tokens & allowed_filters or "PASS" in filt):
+                filt_tokens = {t.strip() for t in filt.split(";") if t.strip()}
+                allowed_filters = {"PASS", ".", "MaxDepth"}
+                if not filt_tokens or not filt_tokens.issubset(allowed_filters):
                     continue
 
             info = parse_info(parts[7])
-            c_std = standardize_chrom(chrom)
+            # Reject IMPRECISE SVs so low-resolution read-pair-only SVs are never promoted to PRECISE
+            if "IMPRECISE" in info:
+                continue
 
-            # Resolve end coordinate: direct INFO/END or mate breakend notation (BND [chr:pos[)
+            c_std = standardize_chrom(chrom)
+            ref_allele = parts[3].strip()
+            alt_allele = parts[4].strip()
+            first_alt = alt_allele.split(",")[0].strip()
+
+            # Resolve end coordinate: direct INFO/END, BND mate notation, sequence-resolved REF, or SVLEN
+            bnd_inferred_type = None
+            end = None
             end_val = info.get("END")
             if end_val is not None:
                 try:
                     end = int(end_val)
                 except (ValueError, TypeError):
-                    end = pos + 1
-            else:
-                m = re.search(r'[\[\]]([^:]+):(\d+)[\[\]]', parts[4])
+                    end = None
+
+            if end is None or end <= pos:
+                m = re.search(r'([\[\]])([^:\[\]]+):(\d+)([\[\]])', alt_allele)
                 if m:
-                    mate_c = standardize_chrom(m.group(1))
+                    b1, mate_c_raw, mate_p_raw, b2 = m.group(1), m.group(2), m.group(3), m.group(4)
+                    mate_c = standardize_chrom(mate_c_raw)
                     try:
-                        mate_p = int(m.group(2))
+                        mate_p = int(mate_p_raw)
                         if mate_c == c_std:
-                            pos, end = min(pos, mate_p), max(pos, mate_p)
+                            raw_pos = pos
+                            alt_s = alt_allele
+                            # VCF 4.2 intrachromosomal BND orientation decoding (SvABA):
+                            #   t[p[ with raw_pos < mate_p OR ]p]t with raw_pos > mate_p -> DEL
+                            #   ]p]t with raw_pos < mate_p OR t[p[ with raw_pos > mate_p -> DUP
+                            #   t]p] or [p[t -> INV
+                            if b1 == '[' and b2 == '[' and not alt_s.startswith('['):
+                                bnd_inferred_type = "DEL" if raw_pos < mate_p else "DUP"
+                            elif b1 == ']' and b2 == ']' and alt_s.startswith(']'):
+                                bnd_inferred_type = "DUP" if raw_pos < mate_p else "DEL"
+                            else:
+                                bnd_inferred_type = "INV"
+                            pos, end = min(raw_pos, mate_p), max(raw_pos, mate_p)
                         else:
-                            end = pos + 1
+                            # Interchromosomal translocation cannot refine intrachromosomal CNV
+                            continue
                     except ValueError:
-                        end = pos + 1
+                        continue
                 else:
-                    end = pos + 1
+                    # Sequence-resolved focal SV (e.g. DRAGEN-SV / Manta explicit REF deletion without INFO/END)
+                    is_symbolic = first_alt.startswith("<") or first_alt in (".", "*")
+                    if not is_symbolic and len(ref_allele) > 1:
+                        end = pos + len(ref_allele) - 1
+                    elif "SVLEN" in info:
+                        try:
+                            svlen_num = abs(int(float(str(info["SVLEN"]).split(",")[0].strip())))
+                            if svlen_num > 0:
+                                end = pos + svlen_num
+                        except (ValueError, TypeError):
+                            end = None
 
-            if end < pos:
-                pos, end = end, pos
+            # Reject degenerate or inverted intervals (end <= pos)
+            if end is None or end <= pos:
+                continue
 
-            svtype = normalize_svtype(parts[4], info, id_val=parts[2])
+            svtype = normalize_svtype(alt_allele, info, id_val=parts[2])
+            if svtype == "BND" and bnd_inferred_type in ("DEL", "DUP", "INV"):
+                svtype = bnd_inferred_type
+            elif svtype == "CNV" and not first_alt.startswith("<") and first_alt not in (".", "*"):
+                if len(ref_allele) > len(first_alt) + 1:
+                    svtype = "DEL"
+                elif len(first_alt) > len(ref_allele) + 1:
+                    svtype = "INS"
+
             sig_dict = extract_sv_mechanisms_and_signatures(info)
 
             if c_std not in sv_records_by_chrom:
@@ -377,13 +475,15 @@ def load_sv_records(sv_vcf_path, allow_filtered_sv=False):
                 "pos": pos,
                 "end": end,
                 "svtype": svtype,
-                "ref": parts[3],
-                "alt": parts[4],
+                "ref": ref_allele,
+                "alt": alt_allele,
                 "info": info,
                 "homseq": sig_dict["homseq"],
                 "homlen": sig_dict["homlen"],
+                "has_homlen": sig_dict["has_homlen"],
                 "insertion": sig_dict["insertion"],
                 "inslen": sig_dict["inslen"],
+                "has_inslen": sig_dict["has_inslen"],
                 "mech": sig_dict["mech"],
                 "raw_line": line,
             })
@@ -511,7 +611,7 @@ def main():
                 if not has_inslen_def:
                     out_f.write('##INFO=<ID=INSLEN,Number=1,Type=Integer,Description="Length of non-templated insertion at structural breakpoint (bp)">\n')
                 if not has_mech_def:
-                    out_f.write('##INFO=<ID=MECH,Number=1,Type=String,Description="Inferred mutational mechanism (NHEJ, MMBIR_FOSTES, NAHR_CANDIDATE, COMPLEX_INS, UNREFINED)">\n')
+                    out_f.write('##INFO=<ID=MECH,Number=1,Type=String,Description="Inferred mutational mechanism (NHEJ, MMBIR_FOSTES, NAHR_CANDIDATE, COMPLEX_INS, UNKNOWN, UNREFINED)">\n')
                 out_f.write(line)
             else:
                 total_cnvs += 1
@@ -528,17 +628,19 @@ def main():
                     continue
 
                 info = parse_info(parts[7])
+                c_end = c_pos
                 if "END" in info:
                     try:
                         c_end = int(info["END"])
                     except (ValueError, TypeError):
-                        c_end = c_pos + 1
-                elif "SVLEN" in info:
+                        c_end = c_pos
+                if c_end <= c_pos and "SVLEN" in info:
                     try:
-                        c_end = c_pos + abs(int(info["SVLEN"]))
+                        svlen_raw = str(info["SVLEN"]).split(",")[0].strip()
+                        c_end = c_pos + abs(int(float(svlen_raw)))
                     except (ValueError, TypeError):
-                        c_end = c_pos + 1
-                else:
+                        c_end = c_pos
+                if c_end <= c_pos:
                     m = re.search(r'_(\d+)_(\d+)', parts[2])
                     if m:
                         try:
@@ -579,8 +681,10 @@ def main():
 
                 candidates = sv_by_chrom.get(standardize_chrom(chrom), [])
                 for sv in candidates:
-                    # Require biophysical type matching (DEL to DEL, DUP to DUP)
+                    # Require biophysical type matching (DEL to DEL, DUP to DUP; never snap CNV onto INS/INV)
                     if c_type in ("DEL", "DUP") and sv["svtype"] != c_type:
+                        continue
+                    if c_type == "CNV" and sv["svtype"] not in ("DEL", "DUP"):
                         continue
 
                     s_pos = sv["pos"]
@@ -600,19 +704,24 @@ def main():
 
                     # Compute intersection and reciprocal metrics
                     overlap = max(0, min(c_end, s_end) - max(c_pos, s_pos) + 1)
+                    # Require physical overlap > 0 for BOTH focal AND macro CNVs (never snap onto disjoint SVs)
+                    if overlap <= 0:
+                        continue
                     ro = overlap / max(c_len, s_len) if max(c_len, s_len) > 0 else 0.0
                     size_sim = min(c_len, s_len) / max(c_len, s_len) if max(c_len, s_len) > 0 else 0.0
 
-                    # For focal CNVs: require physical overlap and either >=20% RO or complete containment
+                    # Enforce reciprocal overlap for BOTH focal (permitting full encapsulation of
+                    # ultra-focal exons within flanking intronic SVs) AND macro CNVs (blocking
+                    # 1-bp abutting adjacent/disjoint SV snapping and false PRECISE stamping).
                     if is_focal:
                         encapsulates = (s_pos <= c_pos and s_end >= c_end)
-                        if overlap <= 0:
-                            continue
                         if ro < args.min_recip_overlap and not encapsulates:
                             continue
+                    elif ro < args.min_recip_overlap:
+                        continue
 
-                    # Greedily retain the candidate with minimal coordinate displacement
-                    if delta < min_delta:
+                    # Greedily retain the candidate with minimal coordinate displacement (ties broken by higher RO)
+                    if delta < min_delta or (delta == min_delta and ro > best_ro):
                         min_delta = delta
                         best_sv = sv
                         best_ro = ro
@@ -655,12 +764,12 @@ def main():
                     info["REFINED_RECIP_OVERLAP"] = f"{best_ro:.4f}"
                     info["REFINED_SIZE_SIM"] = f"{best_size_sim:.4f}"
 
-                    # Annotate junction mutational signatures
-                    if best_sv["homlen"] > 0 or best_sv["homseq"]:
+                    # Annotate junction mutational signatures (only when actually reported)
+                    if best_sv.get("has_homlen") or best_sv["homseq"]:
                         info["HOMLEN"] = str(best_sv["homlen"])
                     if best_sv["homseq"]:
                         info["HOMSEQ"] = str(best_sv["homseq"])
-                    if best_sv["inslen"] > 0 or best_sv["insertion"]:
+                    if best_sv.get("has_inslen") or best_sv["insertion"]:
                         info["INSLEN"] = str(best_sv["inslen"])
                     if best_sv["insertion"]:
                         info["INSERTION"] = str(best_sv["insertion"])
@@ -699,55 +808,69 @@ def main():
     out_f.close()
 
     # -------------------------------------------------------------------------
-    # STAGE 4: Block-Compression and Tabix Indexing
+    # STAGE 4: Karyotypic Header-Contig Sorting, Block-Compression & Tabix Indexing
     # -------------------------------------------------------------------------
+    sorted_tmp = f"{temp_out_uncompressed}.sorted"
+    with open(temp_out_uncompressed, "r", encoding="utf-8") as f_in:
+        lines = f_in.readlines()
+    headers = [line for line in lines if line.startswith("#")]
+    records = [line for line in lines if not line.startswith("#") and line.strip()]
+
+    # Build header ##contig order map with karyotypic fallback (1..22, X, Y, M)
+    contig_order = {}
+    for hline in headers:
+        if hline.startswith("##contig=<"):
+            cm = re.search(r'ID=([^,>]+)', hline)
+            if cm and cm.group(1) not in contig_order:
+                contig_order[cm.group(1)] = len(contig_order)
+
+    def _karyo_fallback(chrom_name):
+        c = standardize_chrom(chrom_name).upper()
+        if c.isdigit():
+            return (0, int(c), c)
+        if c == "X":
+            return (1, 23, c)
+        if c == "Y":
+            return (1, 24, c)
+        if c in ("M", "MT"):
+            return (1, 25, c)
+        return (2, 999, c)
+
+    def sort_key(rec):
+        parts = rec.split("\t", 3)
+        chrom = parts[0]
+        pos = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        c_rank = (0, contig_order[chrom]) if chrom in contig_order else (1, _karyo_fallback(chrom))
+        return (c_rank, pos)
+
+    records.sort(key=sort_key)
+    with open(sorted_tmp, "w", encoding="utf-8") as f_out:
+        f_out.writelines(headers)
+        f_out.writelines(records)
+
+    if os.path.exists(temp_out_uncompressed):
+        os.remove(temp_out_uncompressed)
+
     if args.output_vcf.endswith(".gz"):
-        sorted_tmp = f"{temp_out_uncompressed}.sorted"
-        with open(temp_out_uncompressed, "r", encoding="utf-8") as f_in:
-            lines = f_in.readlines()
-        headers = [line for line in lines if line.startswith("#")]
-        records = [line for line in lines if not line.startswith("#")]
-
-        def sort_key(rec):
-            parts = rec.split("\t", 3)
-            chrom = parts[0]
-            pos = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-            return (chrom, pos)
-
-        records.sort(key=sort_key)
-        with open(sorted_tmp, "w", encoding="utf-8") as f_out:
-            f_out.writelines(headers)
-            f_out.writelines(records)
-
         has_bgzip = shutil.which("bgzip") is not None
         has_tabix = shutil.which("tabix") is not None
         if has_bgzip and has_tabix:
             with open(args.output_vcf, "wb") as f_out_gz:
                 subprocess.run(["bgzip", "-c", sorted_tmp], stdout=f_out_gz, check=True)
             subprocess.run(["tabix", "-p", "vcf", "-f", args.output_vcf], check=True)
-            if os.path.exists(sorted_tmp):
-                os.remove(sorted_tmp)
-            if os.path.exists(temp_out_uncompressed):
-                os.remove(temp_out_uncompressed)
         else:
             try:
                 import pysam
                 pysam.tabix_compress(sorted_tmp, args.output_vcf, force=True)
                 pysam.tabix_index(args.output_vcf, preset="vcf", force=True)
-                if os.path.exists(sorted_tmp):
-                    os.remove(sorted_tmp)
-                if os.path.exists(temp_out_uncompressed):
-                    os.remove(temp_out_uncompressed)
-            except Exception:
-                with open(sorted_tmp if os.path.exists(sorted_tmp) else temp_out_uncompressed, "rb") as f_in:
-                    with gzip.open(args.output_vcf, "wb") as f_out:
-                        shutil.copyfileobj(f_in, f_out)
-                if os.path.exists(sorted_tmp):
-                    os.remove(sorted_tmp)
-                if os.path.exists(temp_out_uncompressed):
-                    os.remove(temp_out_uncompressed)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Cannot BGZF-compress and tabix-index {args.output_vcf}: neither bgzip/tabix CLI nor pysam succeeded ({exc})"
+                ) from exc
+        if os.path.exists(sorted_tmp):
+            os.remove(sorted_tmp)
     else:
-        shutil.move(temp_out_uncompressed, args.output_vcf)
+        shutil.move(sorted_tmp, args.output_vcf)
 
     # -------------------------------------------------------------------------
     # STAGE 5: Refinement Performance Audit Summary
@@ -760,23 +883,23 @@ def main():
         "==========================================================================",
         " POST-CONSENSUS BREAKPOINT REFINEMENT AUDIT REPORT",
         "==========================================================================",
-        f"Orthogonal SV Engine:      {engine}",
-        f"Total Input Consensus CNVs:{total_cnvs}",
-        f"  - Focal (< {args.focal_threshold} bp):   {total_focal}",
-        f"  - Macro (>= {args.focal_threshold} bp):  {total_macro}",
-        f"Refined to Base-Pair Exact:{refined_cnvs} ({pct_refined:.2f}%)",
-        f"  - Focal Refined:         {focal_refined} ({pct_focal_refined:.2f}%)",
-        f"  - Macro Refined:         {macro_refined} ({pct_macro_refined:.2f}%)",
-        f"  - Deletions Refined:     {del_refined}",
-        f"  - Duplications Refined:  {dup_refined}",
+        f"Orthogonal SV Engine:     {engine}",
+        f"Total Input CNVs:         {total_cnvs}",
+        f"  - Focal (< {args.focal_threshold} bp):  {total_focal}",
+        f"  - Macro (>= {args.focal_threshold} bp): {total_macro}",
+        f"Refined (Base-Pair Exact):{refined_cnvs} ({pct_refined:.2f}%)",
+        f"  - Focal Refined:        {focal_refined} ({pct_focal_refined:.2f}%)",
+        f"  - Macro Refined:        {macro_refined} ({pct_macro_refined:.2f}%)",
+        f"  - Deletions Refined:    {del_refined}",
+        f"  - Duplications Refined: {dup_refined}",
         "Inferred Mutational Mechanisms at Reconciled Junctions:",
-        f"  - Canonical NHEJ (0-3 bp microhomology):          {mech_counts.get('NHEJ', 0)}",
-        f"  - MMBIR / FoSTeS (4-24 bp microhomology):         {mech_counts.get('MMBIR_FOSTES', 0)}",
-        f"  - NAHR Candidate (>= 25 bp homologous blocks):    {mech_counts.get('NAHR_CANDIDATE', 0)}",
-        f"  - Complex Insertions (> 10 bp non-templated):     {mech_counts.get('COMPLEX_INS', 0)}",
-        f"  - Unknown / Untagged Assembly Breakends:          {mech_counts.get('UNKNOWN', 0)}",
-        f"Unrefined Depth Calls (Preserved Exon-Bounds):      {unrefined_cnvs} ({100.0 - pct_refined:.2f}%)",
-        "Clinical Sensitivity Retention:                     100.0% (Zero calls discarded)",
+        f"  - NHEJ (0-3 bp homology):              {mech_counts.get('NHEJ', 0)}",
+        f"  - MMBIR/FoSTeS (4-24 bp homology):     {mech_counts.get('MMBIR_FOSTES', 0)}",
+        f"  - NAHR Candidate (>= 25 bp homology):  {mech_counts.get('NAHR_CANDIDATE', 0)}",
+        f"  - Complex Insertion (> 10 bp ins):     {mech_counts.get('COMPLEX_INS', 0)}",
+        f"  - Unknown (Untagged Breakends):        {mech_counts.get('UNKNOWN', 0)}",
+        f"Unrefined (Exon-Bounds):  {unrefined_cnvs} ({100.0 - pct_refined:.2f}%)",
+        "Clinical Sensitivity Retention: 100.0% (Zero calls discarded)",
         "==========================================================================",
     ]
     summary_text = "\n".join(summary_lines)
@@ -788,4 +911,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    __import__("sys").exit(_cnv_run_diag(main, "refine_breakpoints.py"))

@@ -15,6 +15,23 @@ import pandas as pd
 import numpy as np
 from bisect import bisect_left
 
+# --- Shared CNV-Caller-Combiner error-handling & exact interval utilities ---
+try:
+    _bin_dir = str(__import__('pathlib').Path(__file__).resolve().parent)
+    if _bin_dir not in __import__('sys').path:
+        __import__('sys').path.insert(0, _bin_dir)
+    from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
+    from lib.interval_utils import build_interval_index as _build_interval_index, count_overlaps as _count_overlaps
+except Exception:
+    _build_interval_index = None
+    _count_overlaps = None
+    def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
+            __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
+    def _cnv_run_diag(fn, *_a, **_kw):
+        return fn() or 0
+# ---------------------------------------------------------------------------
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Extract and assess CNV call-level VCF quality metrics.")
     parser.add_argument('--input-csv', required=True, help="Path to the annotated rare CNVs CSV file.")
@@ -32,23 +49,53 @@ def standardize_chrom(c):
         return c_str[3:]
     return c_str
 
+def _safe_float(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if s in ('', '.', 'NA', 'NaN', 'nan', 'None'):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _safe_int(val):
+    f = _safe_float(val)
+    if f is None:
+        return None
+    try:
+        return int(round(f))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _normalize_svtype(raw_val, alt_val=""):
+    s = str(raw_val or "").strip().upper()
+    if s.startswith("DEL") or s == "LOSS":
+        return "DEL"
+    if s.startswith("DUP") or s == "GAIN":
+        return "DUP"
+    a = str(alt_val or "").strip().upper()
+    if "DEL" in a:
+        return "DEL"
+    if "DUP" in a:
+        return "DUP"
+    return s if s else "UNKNOWN"
+
+
 def parse_vcf(vcf_path):
     """
     Parses a single sample CNV VCF file to extract records grouped by chromosome and sorted by position.
-    
-    Args:
-        vcf_path (str): Path to the VCF file.
-        
-    Returns:
-        dict: A dictionary mapping chrom_std -> list of dicts (sorted by pos).
     """
     records_by_chrom = {}
     if not os.path.exists(vcf_path):
         return records_by_chrom
-        
+
     parsed_records = []
     opener = gzip.open if vcf_path.endswith('.gz') else open
-    
+
     with opener(vcf_path, 'rt', encoding='utf-8', errors='replace') as f:
         for line in f:
             if line.startswith('#'):
@@ -56,56 +103,67 @@ def parse_vcf(vcf_path):
             parts = line.strip().split('\t')
             if len(parts) < 10:
                 continue
-                
+
             chrom = standardize_chrom(parts[0])
-            pos = int(parts[1])
-            qual = float(parts[5]) if parts[5] != '.' else None
-            
+            pos = _safe_int(parts[1])
+            if pos is None:
+                continue
+            alt = parts[4]
+            qual = _safe_float(parts[5])
+
             info = parts[7]
-            end = pos
+            end = None
+            svlen = None
+            svtype_raw = ""
             for field in info.split(';'):
                 if field.startswith('END='):
-                    try:
-                        end = int(field.split('=')[1])
-                    except:
-                        pass
-            
+                    end = _safe_int(field.split('=', 1)[1])
+                elif field.startswith('SVLEN='):
+                    svlen_v = _safe_int(field.split('=', 1)[1].split(',')[0])
+                    if svlen_v is not None:
+                        svlen = abs(svlen_v)
+                elif field.startswith('SVTYPE='):
+                    svtype_raw = field.split('=', 1)[1]
+
+            if end is None:
+                end = (pos + svlen) if (svlen is not None and svlen > 0) else pos
+            svtype = _normalize_svtype(svtype_raw, alt)
+
             fmt_keys = parts[8].split(':')
             fmt_vals = parts[9].split(':')
             fmt_map = dict(zip(fmt_keys, fmt_vals))
-            
-            sm = float(fmt_map['SM']) if 'SM' in fmt_map and fmt_map['SM'] != '.' else None
-            cn = int(fmt_map['CN']) if 'CN' in fmt_map and fmt_map['CN'] != '.' else None
-            bc = int(fmt_map['BC']) if 'BC' in fmt_map and fmt_map['BC'] != '.' else None
-            lr = float(fmt_map['LR']) if 'LR' in fmt_map and fmt_map['LR'] != '.' else None
-            
+
+            sm = _safe_float(fmt_map.get('SM'))
+            cn = _safe_int(fmt_map.get('CN'))
+            bc = _safe_int(fmt_map.get('BC'))
+            lr = _safe_float(fmt_map.get('LR'))
+
             pe_val = 0
-            if 'PE' in fmt_map and fmt_map['PE'] != '.':
+            if 'PE' in fmt_map and fmt_map['PE'] not in ('.', '', 'NA'):
                 try:
-                    pe_val = sum(map(int, fmt_map['PE'].split(',')))
-                except:
-                    pass
-                    
+                    pe_val = sum(int(x) for x in fmt_map['PE'].split(',') if x not in ('', '.'))
+                except Exception as _exc:
+                    _cnv_log_suppressed("analyze_cnv_quality_metrics.py:pe", _exc)
+
             parsed_records.append({
                 'chrom': chrom,
                 'pos': pos,
                 'end': end,
+                'svtype': svtype,
                 'qual': qual,
                 'sm': sm,
                 'cn': cn,
                 'bc': bc,
                 'lr': lr,
-                'pe': pe_val
+                'pe': pe_val,
             })
-            
-    # Group by chromosome
+
     for rec in parsed_records:
         records_by_chrom.setdefault(rec['chrom'], []).append(rec)
-        
-    # Sort each chromosome list by start position
+
     for chrom in records_by_chrom:
         records_by_chrom[chrom].sort(key=lambda x: x['pos'])
-        
+
     return records_by_chrom
 
 def load_probes(probes_bed_path):
@@ -124,41 +182,33 @@ def load_probes(probes_bed_path):
 
 def build_probe_counter(probes_df):
     """
-    Builds a high-performance bisect-based helper function to count probe overlaps.
-    Precalculates interval lists and start indexes once during setup.
+    Builds an exact O(log N + k) IntervalIndex probe-overlap counter (AUD-082)
+    with zero 50 kb heuristic cutoff and strict 0-based BED coordinate alignment.
     """
-    if probes_df is None:
+    if probes_df is None or probes_df.empty:
         return None
-    
-    # Organize probes by standardized chromosome in sorted order for fast lookup
-    probe_dict = {}
-    probe_starts = {}
+
+    probe_indices = {}
     for chrom, group in probes_df.groupby('CHROM_std'):
-        sorted_probes = sorted(list(zip(group['START'].astype(int), group['END'].astype(int))))
-        probe_dict[chrom] = sorted_probes
-        probe_starts[chrom] = [int(p[0]) for p in sorted_probes]
-        
-    def count_overlapping_probes(chrom_std, pos, end):
-        if chrom_std not in probe_dict:
+        ivs = list(zip(group['START'].astype(int), group['END'].astype(int)))
+        if _build_interval_index is not None:
+            probe_indices[chrom] = _build_interval_index(ivs)
+        else:
+            sorted_ivs = sorted((s, e) for s, e in ivs if e > s)
+            probe_indices[chrom] = sorted_ivs
+
+    def count_overlapping_probes(chrom_std, pos_1based, end_1based):
+        idx_obj = probe_indices.get(chrom_std)
+        if not idx_obj:
             return 0
-        chrom_probes = probe_dict[chrom_std]
-        starts = probe_starts[chrom_std]
-        pos = int(pos)
-        end = int(end)
-        
-        # Binary search for the first probe starting after or at the CNV end coordinate
-        idx_end = bisect_left(starts, end)
-        
-        # Count probes before this index that overlap the CNV query window
-        overlap_count = 0
-        for i in range(idx_end - 1, -1, -1):
-            p_start, p_end = chrom_probes[i]
-            if p_start < end and p_end > pos:
-                overlap_count += 1
-            # Stop early if probe starts way before the CNV window starts (50kb target buffer)
-            if p_start < pos - 50000:
-                break
-        return overlap_count
+        q_start = max(0, int(pos_1based) - 1)
+        q_end = int(end_1based)
+        if q_end <= q_start:
+            return 0
+        if _count_overlaps is not None and _build_interval_index is not None:
+            return _count_overlaps(idx_obj, q_start, q_end)
+        return sum(1 for p_start, p_end in idx_obj if p_start < q_end and p_end > q_start)
+
     return count_overlapping_probes
 
 def main():
@@ -178,7 +228,7 @@ def main():
     df['Size'] = df['END'] - df['POS']
     
     svtype_map = None
-    if os.path.exists(args.annotsv-tsv if hasattr(args, 'annotsv-tsv') else args.annotsv_tsv):
+    if args.annotsv_tsv and os.path.exists(args.annotsv_tsv):
         annotsv_path = args.annotsv_tsv
         try:
             annotsv_full = pd.read_csv(annotsv_path, sep='\t', keep_default_na=False, low_memory=False)
@@ -188,7 +238,9 @@ def main():
             annotsv_map['POS'] = annotsv_map['SV_start'].astype(int)
             annotsv_map['END'] = annotsv_map['SV_end'].astype(int)
             annotsv_map = annotsv_map.rename(columns={'SV_type': 'AnnotSV_SV_type'})
-            svtype_map = annotsv_map[['CHROM_std', 'POS', 'END', 'AnnotSV_SV_type']].drop_duplicates()
+            svtype_map = annotsv_map[['CHROM_std', 'POS', 'END', 'AnnotSV_SV_type']].drop_duplicates(
+                subset=['CHROM_std', 'POS', 'END'], keep='first'
+            )
         except Exception as e:
             print(f"Error loading AnnotSV map: {e}")
             
@@ -207,6 +259,7 @@ def main():
     
     # Process each sample using fast itertuples loops
     for sample, sample_group in df.groupby('SAMPLE'):
+        # Delimiter-anchored patterns prevent prefix collisions (e.g. Sample1 vs Sample10; AUD-087)
         candidate_patterns = [
             f"{sample}.breakpoint-refined*.vcf*",
             f"{sample}.intra-sample-merged*.vcf*",
@@ -217,48 +270,54 @@ def main():
             f"{sample}.intra-merge*.vcf*",
             f"{sample}.md_filtered.cnv.vcf*",
             f"{sample}_filtered.cnv.vcf*",
-            f"{sample}*.vcf*",
+            f"{sample}.vcf*",
+            f"{sample}.*.vcf*",
+            f"{sample}_*.vcf*",
+            f"{sample}-*.vcf*",
         ]
         vcf_path = None
         for pat in candidate_patterns:
-            matches = glob.glob(os.path.join(args.vcf_dir, pat))
+            matches = sorted(glob.glob(os.path.join(args.vcf_dir, pat)))
             matches = [m for m in matches if not m.endswith(('.tbi', '.csi'))]
             if matches:
                 vcf_path = matches[0]
                 break
 
         if not vcf_path or not os.path.exists(vcf_path):
-            # Fallback: check if vcf_dir is actually a single VCF file
             if os.path.isfile(args.vcf_dir):
                 vcf_path = args.vcf_dir
             else:
-                continue
+                vcf_path = None
 
-        if vcf_path not in vcf_cache:
-            vcf_cache[vcf_path] = parse_vcf(vcf_path)
-            
-        vcf_records = vcf_cache[vcf_path]
-        
-        # Itertuples (10x faster than iterrows)
+        if vcf_path is not None:
+            if vcf_path not in vcf_cache:
+                vcf_cache[vcf_path] = parse_vcf(vcf_path)
+            vcf_records = vcf_cache[vcf_path]
+        else:
+            # Retain sample rows with None VCF metrics & exact Probe_Count (AUD-087)
+            vcf_records = {}
+
         for row in sample_group.itertuples(index=False):
             chrom = row.CHROM_std
             pos = row.POS
             end = row.END
-            
+            row_svtype = _normalize_svtype(row.SVTYPE)
+
             best_match = None
             best_overlap = -1
-            
-            # Retrieve chromosome-specific sorted list
+
             chrom_recs = vcf_records.get(chrom, [])
             if chrom_recs:
-                # Binary search for the first VCF record starting within the buffer window
                 starts = [r['pos'] for r in chrom_recs]
                 idx = bisect_left(starts, pos - 1000)
-                
+
                 for i in range(idx, len(chrom_recs)):
                     rec = chrom_recs[i]
                     if rec['pos'] > pos + 1000:
                         break
+                    rec_svtype = rec.get('svtype', 'UNKNOWN')
+                    if row_svtype in ('DEL', 'DUP') and rec_svtype in ('DEL', 'DUP') and rec_svtype != row_svtype:
+                        continue
                     if abs(rec['end'] - end) <= 1000:
                         overlap_start = max(rec['pos'], pos)
                         overlap_end = min(rec['end'], end)
@@ -381,4 +440,4 @@ def main():
     print(f"Metrics summary written to {args.output_summary}")
 
 if __name__ == '__main__':
-    main()
+    __import__("sys").exit(_cnv_run_diag(main, "analyze_cnv_quality_metrics.py"))

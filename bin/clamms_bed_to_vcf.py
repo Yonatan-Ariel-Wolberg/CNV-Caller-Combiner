@@ -2,8 +2,9 @@
 
 # =============================================================================
 # Detailed documentation: clamms_bed_to_vcf.py
-# Purpose: This pipeline helper script converts CLAMMS caller output BED files
-#   into individual-sample VCF files containing called CNV mutations.
+# Purpose: Converts CLAMMS caller output BED files into individual-sample
+#   VCFv4.2 files containing called CNV mutations (including valid header-only
+#   VCFs for samples with 0 calls).
 # Inputs:
 #   - --input_file: The tab-separated CLAMMS output BED file.
 #   - --sample_file: A text file listing sample IDs, one per line.
@@ -13,30 +14,27 @@
 # Outputs:
 #   - Individual VCF files named <sample_id>_CLAMMS_output.vcf in the output directory.
 # Operational notes:
-#   - Reads and maps BED coordinates to standard VCF format (POS start is extracted).
-#   - Maps standard ALT alleles to <DEL> and <DUP> representing deletion and duplication events.
-#   - Translates genotype information (1 for DEL, 2 for DUP, 0 fallback) and extracts quality parameters
-#     (Q_SOME, Q_EXACT).
-#   - Builds chromosome contig headers from the FAI index for canonical chromosomes (chr1-chr22).
-#   - Filters variants using the standard CLAMMS quality rules: PASS if Q_SOME >= 500 and Q_EXACT >= 0,
-#     otherwise LowQuality.
+#   - Converts 0-based half-open BED coordinates to 1-based closed VCF coordinates
+#     (POS = start + 1, END = end, signed SVLEN).
+#   - Resolves CHROM naming strictly against contigs declared in --fai_file.
+#   - Emits FILTER=. (unfiltered raw caller output; downstream quality-filters.nf
+#     applies cohort-configurable Q_SOME and Q_EXACT thresholds).
+#   - Emits INFO/MLCN, FORMAT/CN, and MLCN-derived diploid GT (1/1 for DEL with
+#     MLCN==0 or DUP with MLCN>=4; 0/1 otherwise).
 # =============================================================================
 
-# Import necessary libraries
-import argparse  # For parsing command-line arguments
-import os  # For file and directory operations
-import csv  # For reading and writing CSV files
-import logging  # For logging errors and other messages
-from datetime import datetime  # For getting the current date and time
+import argparse
+import logging
+import math
+import os
+from datetime import datetime
 
 
 def setup_logging(log_file=None):
-    """
-    Set up standard logging configuration.
-
-    Parameters:
-    - log_file: Optional log file path to record errors.
-    """
+    """Set up standard logging configuration."""
+    root = logging.getLogger()
+    if root.handlers:
+        return
     if log_file:
         logging.basicConfig(
             filename=log_file,
@@ -48,101 +46,137 @@ def setup_logging(log_file=None):
             level=logging.ERROR,
             format='%(asctime)s - %(levelname)s - %(message)s'
         )
-    logging.getLogger().addHandler(logging.StreamHandler())
+    root.addHandler(logging.StreamHandler())
 
 
 def read_sample_list(sample_file):
-    """
-    Read unique sample IDs from a text file, one sample per line.
-
-    Parameters:
-    - sample_file: Path to the text file containing sample IDs.
-
-    Returns:
-    - List of unique, stripped sample ID strings.
-    """
+    """Read unique sample IDs from a text file, one sample per line."""
     sample_list = []
+    seen = set()
     try:
         with open(sample_file, 'r') as f:
             for line in f:
-                # Read sample IDs, strip whitespace and maintain order
                 sample_id = line.strip()
-                if sample_id and sample_id not in sample_list:
+                if sample_id and sample_id not in seen:
+                    seen.add(sample_id)
                     sample_list.append(sample_id)
-
     except IOError as e:
         logging.error(f"Error reading sample IDs from {sample_file}: {e}")
-
     return sample_list
 
 
-def safe_int(value):
-    """
-    Safely convert a string/float value to an integer, returning 0 on failure.
-
-    Parameters:
-    - value: The input value to convert.
-
-    Returns:
-    - Converted integer value or 0.
-    """
+def safe_int(value, default=0):
+    """Safely convert a value to a finite integer, returning default on failure/NaN/Inf."""
+    if value is None:
+        return default
     try:
-        return int(value)
-    except ValueError:
-        return 0
+        fval = float(str(value).strip())
+        if not math.isfinite(fval):
+            return default
+        return int(round(fval))
+    except (ValueError, TypeError):
+        return default
 
 
-def safe_float(value):
-    """
-    Safely convert a string value to a float, returning 0.0 on failure.
-
-    Parameters:
-    - value: The input value to convert.
-
-    Returns:
-    - Converted float value or 0.0.
-    """
+def safe_float(value, default=0.0):
+    """Safely convert a value to a finite float, returning default on failure/NaN/Inf."""
+    if value is None:
+        return default
     try:
-        return float(value)
-    except ValueError:
-        return 0.0
+        fval = float(str(value).strip())
+        if not math.isfinite(fval):
+            return default
+        return fval
+    except (ValueError, TypeError):
+        return default
+
+
+def load_fai_contigs(fai_file):
+    """
+    Parse FASTA index (.fai) file and return:
+      - contig_lines: list of VCF ##contig header strings
+      - contig_set: set of exact contig names in the reference
+      - use_chr_prefix: True if reference uses UCSC 'chr' prefix on autosomes
+    """
+    contig_lines = []
+    contig_set = set()
+    chr_prefixed = 0
+    bare_autosome = 0
+
+    with open(fai_file, 'r') as fai:
+        for line in fai:
+            parts = line.strip().split("\t")
+            if len(parts) < 2:
+                logging.error(f"Malformed FAI line (expected >=2 columns): {line.strip()}")
+                continue
+            contig_name = parts[0]
+            try:
+                contig_length = int(parts[1])
+            except ValueError:
+                logging.error(f"Invalid contig length in FAI line: {line.strip()}")
+                continue
+
+            contig_set.add(contig_name)
+            contig_lines.append(f"##contig=<ID={contig_name},length={contig_length}>")
+            if contig_name.startswith("chr") and contig_name[3:].isdigit():
+                chr_prefixed += 1
+            elif contig_name.isdigit():
+                bare_autosome += 1
+
+    use_chr_prefix = chr_prefixed >= bare_autosome
+    return contig_lines, contig_set, use_chr_prefix
+
+
+def create_vcf_contig_lines(fai_file):
+    """Create VCF contig definition lines parsed from the FASTA index (.fai) file."""
+    contig_lines, _, _ = load_fai_contigs(fai_file)
+    return contig_lines
+
+
+def resolve_chrom(raw_chr, contig_set=None, use_chr_prefix=True):
+    """Resolve raw chromosome string to match the exact contig naming in the .fai file."""
+    s = str(raw_chr).strip()
+    bare = s[3:] if s.startswith("chr") else s
+    prefixed = f"chr{bare}"
+
+    if contig_set:
+        if s in contig_set:
+            return s
+        if prefixed in contig_set:
+            return prefixed
+        if bare in contig_set:
+            return bare
+
+    return prefixed if use_chr_prefix else bare
 
 
 def convert_clamms_bed_to_dict(input_file, sample_file, log_file=None):
     """
     Convert a CLAMMS BED file to a dictionary of mutations organized by sample ID.
 
-    The BED file is expected to be tab-separated, containing fields:
+    Expected tab-separated fields (18 columns):
       0: CHROM, 1: START, 2: END, 3: INTERVAL, 4: SAMPLE, 5: CNV_TYPE, 6: MLCN,
-      7: NUM_WINDOWS, 8: Q_SOME, 9: Q_EXACT, 10: Q_LEFT_EXTEND, 11: LEFT_EXTEND_COORD,
-      12: Q_RIGHT_EXTEND, 13: RIGHT_EXTEND_COORD, 14: Q_LEFT_CONTRACT, 15: LEFT_CONTRACT_COORD,
-      16: Q_RIGHT_CONTRACT, 17: RIGHT_CONTRACT_COORD.
-
-    Parameters:
-    - input_file: Path to the input BED file.
-    - sample_file: Path to the sample list file.
-    - log_file: Optional log file to record errors.
-
-    Returns:
-    - A tuple containing:
-      1. List of all mutations parsed.
-      2. Dict mapping sample IDs to lists of their respective mutations.
+      7: NUM_WINDOWS, 8: Q_SOME, 9: Q_EXACT, ...
     """
-    # Set up logging
     if log_file:
         setup_logging(log_file)
 
     sample_list = read_sample_list(sample_file)
-
     mutations_by_sample = {sample: [] for sample in sample_list}
     mutation_list = []
+
+    if not os.path.exists(input_file) or os.path.getsize(input_file) == 0:
+        return mutation_list, mutations_by_sample
 
     try:
         with open(input_file, 'r') as bedfile:
             for row_number, row in enumerate(bedfile):
-                fields = row.strip().split('\t')
+                stripped = row.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                fields = stripped.split('\t')
                 if len(fields) < 18:
-                    logging.error(f"Row {row_number+1} does not have enough fields: {row.strip()}")
+                    logging.error(f"Row {row_number+1} does not have enough fields: {stripped}")
                     continue
 
                 mutation = {
@@ -166,8 +200,7 @@ def convert_clamms_bed_to_dict(input_file, sample_file, log_file=None):
                 }
 
                 mutation_list.append(mutation)
-
-                sample_id = fields[4]
+                sample_id = fields[4].strip()
                 if sample_id in mutations_by_sample:
                     mutations_by_sample[sample_id].append(mutation)
                 else:
@@ -178,179 +211,135 @@ def convert_clamms_bed_to_dict(input_file, sample_file, log_file=None):
 
     except IOError as e:
         logging.error(f"Error reading input BED file {input_file}: {e}")
-        return [], {}
+        return [], mutations_by_sample
 
     return mutation_list, mutations_by_sample
 
 
 def extract_ref_name(fai_file):
-    """
-    Extract reference name from the filename of the FASTA index file.
-
-    Parameters:
-    - fai_file: Path to the FASTA index file.
-
-    Returns:
-    - String representing reference genome name.
-    """
+    """Extract reference name from the filename of the FASTA index file."""
     base_name = os.path.basename(fai_file)
     ref_name = base_name.rsplit('.', 2)[0]
     return ref_name
 
 
-def create_vcf_contig_lines(fai_file):
-    """
-    Create VCF contig definition lines parsed from the FASTA index (.fai) file.
-    Filters to keep only canonical chromosomes (chr1-chr22).
-
-    Parameters:
-    - fai_file: Path to FASTA index file.
-
-    Returns:
-    - List of VCF contig line headers.
-    """
-    contig_lines = []
-    valid_contigs = [
-        'chr1', 'chr2', 'chr3', 'chr4', 'chr5', 'chr6', 'chr7', 'chr8',
-        'chr9', 'chr10', 'chr11', 'chr12', 'chr13', 'chr14', 'chr15',
-        'chr16', 'chr17', 'chr18', 'chr19', 'chr20', 'chr21', 'chr22'
-    ]
-
-    valid_contig_set = set(valid_contigs)
-
-    with open(fai_file) as fai:
-        for line in fai:
-            parts = line.strip().split("\t")
-            if len(parts) < 2:
-                logging.error(f"Malformed FAI line (expected >=2 columns): {line.strip()}")
-                continue
-            contig_name = parts[0]
-            try:
-                contig_length = int(parts[1])
-            except ValueError:
-                logging.error(f"Invalid contig length in FAI line: {line.strip()}")
-                continue
-
-            if contig_name in valid_contig_set:
-                contig_lines.append(f"##contig=<ID={contig_name},length={contig_length}>")
-
-    return contig_lines
-
-
-def write_vcf_header(vcf_file, fai_file, individual_sample):
-    """
-    Write complete VCF headers including format attributes, custom info tags, and chromosomes.
-
-    Parameters:
-    - vcf_file: VCF file context to write the header into.
-    - fai_file: Reference genome FASTA index file.
-    - individual_sample: Sample name for the individual VCF.
-    """
+def write_vcf_header(vcf_file, fai_file, individual_sample, contig_lines=None):
+    """Write complete VCFv4.2 headers including format attributes, INFO tags, and contigs."""
     ref_name = extract_ref_name(fai_file)
-    sorted_contig_lines = create_vcf_contig_lines(fai_file)
+    if contig_lines is None:
+        contig_lines = create_vcf_contig_lines(fai_file)
 
-    vcf_file.write("##fileformat=VCFv4.1\n")
-    vcf_file.write("##fileDate=" + datetime.now().strftime("%d%m%Y") + "\n")
+    vcf_file.write("##fileformat=VCFv4.2\n")
+    vcf_file.write("##fileDate=" + datetime.now().strftime("%Y%m%d") + "\n")
     vcf_file.write("##source=CLAMMS\n")
     vcf_file.write(f"##reference={ref_name}\n")
-    vcf_file.write("##phasing=partial\n")
 
-    for line in sorted_contig_lines:
+    for line in contig_lines:
         vcf_file.write(line + "\n")
 
     vcf_file.write("##ALT=<ID=DEL,Description=\"Deletion\">\n")
     vcf_file.write("##ALT=<ID=DUP,Description=\"Duplication\">\n")
     vcf_file.write('##FILTER=<ID=PASS,Description="All filters passed">\n')
-    vcf_file.write('##FILTER=<ID=LowQuality,Description="Low quality SV">\n')
     vcf_file.write("##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position of the structural variant\">\n")
-    vcf_file.write("##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"Length of the SV\">\n")
+    vcf_file.write("##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"Signed length of the SV (negative for DEL, positive for DUP)\">\n")
     vcf_file.write("##INFO=<ID=TOOL,Number=1,Type=String,Description=\"CNV Caller used to call CNV\">\n")
-    vcf_file.write("##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type of the SV\">\n")
+    vcf_file.write("##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type of the SV (DEL or DUP)\">\n")
     vcf_file.write("##INFO=<ID=STRANDS,Number=1,Type=String,Description=\"Strand direction\">\n")
+    vcf_file.write("##INFO=<ID=NP,Number=1,Type=Integer,Description=\"Number of CLAMMS target windows supporting the CNV\">\n")
+    vcf_file.write("##INFO=<ID=MLCN,Number=1,Type=Integer,Description=\"Most likely copy number\">\n")
     vcf_file.write("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n")
-    vcf_file.write("##FORMAT=<ID=Q_SOME,Number=1,Type=Float,Description=\"Quality score of the CNV event\">\n")
+    vcf_file.write("##FORMAT=<ID=Q_SOME,Number=1,Type=Float,Description=\"Phred-scaled quality score of the CNV event\">\n")
     vcf_file.write("##FORMAT=<ID=Q_EXACT,Number=1,Type=Float,Description=\"Exact boundary quality score of the CNV event\">\n")
+    vcf_file.write("##FORMAT=<ID=CN,Number=1,Type=Integer,Description=\"Most likely copy number\">\n")
 
     vcf_file.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + individual_sample + "\n")
 
 
-def write_vcf_mutations(vcf_file, input_file, sample_file, individual_sample, log_file=None, sample_mutations=None):
-    """
-    Write variant records for an individual sample to the VCF file.
-
-    Parameters:
-    - vcf_file: File handle of the output VCF.
-    - input_file: Path to CLAMMS BED output.
-    - sample_file: Path to sample list file.
-    - individual_sample: Sample ID string.
-    - log_file: Optional log path.
-    - sample_mutations: Optional pre-parsed mutations list for individual_sample.
-    """
+def write_vcf_mutations(vcf_file, input_file, sample_file, individual_sample, log_file=None,
+                        sample_mutations=None, contig_set=None, use_chr_prefix=True):
+    """Write VCFv4.2 variant records for an individual sample."""
     if log_file:
         setup_logging(log_file)
 
     if sample_mutations is None:
-        mutation_list, mutations_by_sample = convert_clamms_bed_to_dict(input_file, sample_file, log_file)
+        _, mutations_by_sample = convert_clamms_bed_to_dict(input_file, sample_file, log_file)
         sample_mutations = mutations_by_sample.get(individual_sample, [])
 
     for mutation in sample_mutations:
-        chr_num = mutation['CHROM']
+        cnv = str(mutation.get('CNV_TYPE', '')).strip().upper()
+        if cnv not in ("DEL", "DUP"):
+            logging.error(f"Unknown CNV_TYPE '{cnv}' for sample {individual_sample}; skipping record")
+            continue
 
-        cnv = mutation['CNV_TYPE']
-        start = mutation['START']
-        end = mutation['END']
-        mlcn = mutation['MLCN']
-        num_windows = mutation['NUM_WINDOWS']
-        q_some = safe_float(mutation['Q_SOME'])
-        q_exact = safe_float(mutation['Q_EXACT'])
+        chrom_formatted = resolve_chrom(mutation.get('CHROM', ''), contig_set, use_chr_prefix)
 
-        svmethod = 'CLAMMS'
-        strand = '.'
+        try:
+            start_0 = int(str(mutation['START']).strip())
+            end_i = int(str(mutation['END']).strip())
+        except (ValueError, KeyError, TypeError):
+            logging.error(f"Malformed BED coordinates for sample {individual_sample}; skipping record")
+            continue
+
+        pos_1 = max(1, start_0 + 1)
+        if end_i < pos_1:
+            logging.error(f"Invalid interval END < POS ({end_i} < {pos_1}) for sample {individual_sample}; skipping record")
+            continue
+
+        mlcn = safe_int(mutation.get('MLCN'), default=-1)
+        if mlcn < 0:
+            mlcn = 1 if cnv == "DEL" else 3
+        num_windows = max(1, safe_int(mutation.get('NUM_WINDOWS'), default=1))
+        q_some = safe_float(mutation.get('Q_SOME'), default=0.0)
+        q_exact = safe_float(mutation.get('Q_EXACT'), default=0.0)
+
+        span_bp = max(1, end_i - start_0)
+        svlen = -span_bp if cnv == "DEL" else span_bp
+
+        if cnv == "DEL":
+            gt_val = "1/1" if mlcn == 0 else "0/1"
+        else:
+            gt_val = "1/1" if mlcn >= 4 else "0/1"
+
         ref = 'N'
-        alt = f"<{cnv}>" if cnv in ["DEL", "DUP"] else '<DEL>,<DUP>'
+        alt = f"<{cnv}>"
+        info = f"END={end_i};SVLEN={svlen};SVTYPE={cnv};TOOL=CLAMMS;STRANDS=.;NP={num_windows};MLCN={mlcn}"
+        format_field = "GT:Q_SOME:Q_EXACT:CN"
 
-        svlen = safe_int(end) - safe_int(start) + 1
-
-        info = f"END={end};SVLEN={svlen};SVTYPE={cnv};TOOL={svmethod};STRANDS={strand}"
-
-        # Standard CLAMMS filters: PASS if Q_SOME >= 50 and Q_EXACT >= 0 (or >= -0.5 for DUP), otherwise LowQuality
-        filter_status = 'PASS' if q_some >= 50 and ((cnv == 'DEL' and q_exact >= 0) or (cnv == 'DUP' and q_exact >= -0.5) or (cnv not in ['DEL', 'DUP'] and q_exact >= 0)) else 'LowQuality'
-        format_field = "GT:Q_SOME:Q_EXACT"
-        chrom_formatted = f"chr{chr_num}" if not str(chr_num).startswith("chr") else chr_num
-
-        gt_val = "1" if cnv == "DEL" else ("2" if cnv == "DUP" else "0")
-
-        vcf_file.write(f"{chrom_formatted}\t{start}\t.\t{ref}\t{alt}\t.\t{filter_status}\t{info}\t{format_field}\t{gt_val}:{q_some}:{q_exact}\n")
+        # Unfiltered raw caller output (FILTER=.); downstream quality-filters.nf applies Q_SOME/Q_EXACT cutoffs
+        vcf_file.write(
+            f"{chrom_formatted}\t{pos_1}\t.\t{ref}\t{alt}\t.\t.\t{info}\t{format_field}\t"
+            f"{gt_val}:{q_some:g}:{q_exact:g}:{mlcn}\n"
+        )
 
 
 def process_clamms_data(input_file, sample_file, fai_file, output_dir, log_file=None):
-    """
-    Load data for all samples, and generate individual output VCF files for each.
-
-    Parameters:
-    - input_file: Tabular input file path.
-    - sample_file: Target samples list.
-    - fai_file: Reference FAI index.
-    - output_dir: Target output folder path.
-    - log_file: Optional logger path.
-    """
+    """Load data for all samples and generate individual VCFv4.2 files (including 0-call samples)."""
     if log_file:
         setup_logging(log_file)
 
     sample_list = read_sample_list(sample_file)
-    mutation_list, mutations_by_sample = convert_clamms_bed_to_dict(input_file, sample_file, log_file)
+    _, mutations_by_sample = convert_clamms_bed_to_dict(input_file, sample_file, log_file)
+    contig_lines, contig_set, use_chr_prefix = load_fai_contigs(fai_file)
 
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
 
+    # Always emit a valid VCF (header-only when 0 calls) for every sample in sample_list
     for sample in sample_list:
         sample_mutations = mutations_by_sample.get(sample, [])
-        if not sample_mutations:
-            continue
         individual_vcf_path = os.path.join(output_dir, f"{sample}_CLAMMS_output.vcf")
         with open(individual_vcf_path, 'w') as vcf_file:
-            write_vcf_header(vcf_file, fai_file, individual_sample=sample)
-            write_vcf_mutations(vcf_file, input_file, sample_file, individual_sample=sample, log_file=None, sample_mutations=sample_mutations)
+            write_vcf_header(vcf_file, fai_file, individual_sample=sample, contig_lines=contig_lines)
+            write_vcf_mutations(
+                vcf_file,
+                input_file,
+                sample_file,
+                individual_sample=sample,
+                log_file=None,
+                sample_mutations=sample_mutations,
+                contig_set=contig_set,
+                use_chr_prefix=use_chr_prefix
+            )
 
 
 def main():
@@ -363,7 +352,6 @@ def main():
     parser.add_argument('--log_file', type=str, default=None, help="Optional log file.")
 
     args = parser.parse_args()
-
     process_clamms_data(args.input_file, args.sample_file, args.fai_file, args.output_dir, log_file=args.log_file)
 
 

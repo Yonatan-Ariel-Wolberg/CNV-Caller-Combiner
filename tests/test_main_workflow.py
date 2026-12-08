@@ -94,6 +94,18 @@ def _read_main():
     if os.path.isfile(workflows_nf):
         with open(workflows_nf) as fh:
             content += "\n" + fh.read()
+    subwf_dir = os.path.join(REPO_ROOT, "subworkflows")
+    if os.path.isdir(subwf_dir):
+        for fname in sorted(os.listdir(subwf_dir)):
+            if fname.endswith(".nf"):
+                with open(os.path.join(subwf_dir, fname)) as fh:
+                    content += "\n" + fh.read()
+    lib_dir = os.path.join(REPO_ROOT, "lib")
+    if os.path.isdir(lib_dir):
+        for fname in sorted(os.listdir(lib_dir)):
+            if fname.endswith(".groovy"):
+                with open(os.path.join(lib_dir, fname)) as fh:
+                    content += "\n" + fh.read()
     return content
 
 
@@ -155,9 +167,11 @@ class TestWorkflowSwitchCases:
     def test_default_case_with_error_message(self, main_text):
         """The switch block must have a default case that exits with an error message."""
         assert "default:" in main_text, "main.nf must have a default: case in switch"
-        # The default branch must throw / exit with an error
+        # Anchor inside switch(...) so 'default: ./results]' inside help text is not matched
+        switch_idx = main_text.find("switch (params.workflow")
+        assert switch_idx != -1, "switch block not found in main.nf"
         default_branch = re.search(
-            r"default:\s*(.+?)(?=\n\s*\}|\Z)", main_text, re.DOTALL
+            r"\bdefault:\s*(.+?)(?=\n\s*\}|\Z)", main_text[switch_idx:], re.DOTALL
         )
         assert default_branch is not None, "default case block not found"
         body = default_branch.group(1)
@@ -234,7 +248,7 @@ class TestRequiredParamsValidation:
     def test_required_params_map_matches_params_templates(self, main_text, workflow_name):
         filename = PARAMS_FILES[workflow_name]
         data = _load_params(filename)
-        expected_params = [k for k in data.keys() if k != "workflow"]
+        expected_params = [k for k in data.keys() if k not in ("workflow", "merger_mode")]
         workflow_block = re.search(
             rf"'{re.escape(workflow_name)}':\s*\[(.*?)\]",
             main_text,
@@ -251,11 +265,11 @@ class TestRequiredParamsValidation:
             )
 
     def test_full_validation_requires_truth_labels(self, main_text):
-        assert "'full': ['truth_labels']" in main_text
+        assert re.search(r"'full'\s*:\s*\['truth_labels'\]", main_text)
 
     def test_full_validation_requires_at_least_two_callers(self, main_text):
         assert "configured_caller_count" in main_text
-        assert "configured_caller_count += 3" in main_text
+        assert "configured_caller_count++" in main_text or "configured_caller_count += 1" in main_text
         assert "configured_caller_count < 2" in main_text
         assert "--workflow full requires at least 2 configured CNV callers out of 7" in main_text
 
@@ -372,12 +386,14 @@ class TestWorkflowErrorHandling:
         )
 
     def test_full_workflow_dragen_path_guards_empty_file_pairs(self, main_text):
-        """full workflow DRAGEN path should guard empty file pairs with .ifEmpty."""
-        full_case = re.search(r"case\['full'\]:(.+?)(?:\ndefault:|\Z)", main_text, re.DOTALL)
-        assert full_case is not None, "case['full'] block not found"
+        """full workflow DRAGEN path (inside PHASE2_CALLING / RUN_BENCHMARK_PIPELINE) should guard empty file pairs with .ifEmpty."""
+        phase2_wf = re.search(r"workflow PHASE2_CALLING\s*\{(.+?)(?=\nworkflow |\Z)", main_text, re.DOTALL)
+        bench_wf = re.search(r"workflow RUN_BENCHMARK_PIPELINE\s*\{(.+?)\nworkflow\s*\{", main_text, re.DOTALL)
+        combined = (phase2_wf.group(1) if phase2_wf else "") + "\n" + (bench_wf.group(1) if bench_wf else "")
+        assert combined.strip(), "Neither PHASE2_CALLING nor RUN_BENCHMARK_PIPELINE block found"
         dragen_section = re.search(
-            r"if\s*\(\s*params\.get\('cramFilePairsUploadPath', false\)\s*\)\s*\{(.+?)DRAGEN\(ch_cramPairs_full_dragen\)",
-            full_case.group(1),
+            r"cramFilePairsUploadPath(.+?)DRAGEN\(",
+            combined,
             re.DOTALL,
         )
         assert dragen_section is not None, "full workflow DRAGEN section not found"
@@ -460,10 +476,9 @@ class TestGatherVcfsFunction:
         )
 
     def test_gather_vcfs_requires_at_least_two_dirs(self, main_text):
-        """gather_vcfs() must exit with error if fewer than 2 caller dirs are given."""
-        assert "dir_count < 2" in main_text, (
-            "gather_vcfs() must check dir_count < 2 and exit 1 when fewer than "
-            "two caller directories are provided"
+        """gather_vcfs() must exit with error if fewer than min_dirs/2 caller dirs are given."""
+        assert "dir_count < 2" in main_text or "dir_count < min_dirs" in main_text, (
+            "gather_vcfs() must check dir_count < min_dirs (or < 2) and exit 1 when insufficient caller dirs are provided"
         )
 
     def test_gather_vcfs_error_message_mentions_two_callers(self, main_text):
@@ -583,11 +598,14 @@ class TestGatherVcfsFunction:
         )
 
     def test_get_id_cnv_vcf_gz_regex_in_main_nf(self, main_text):
-        """gather_vcfs() get_id closure must strip .cnv.vcf.gz suffixes for DRAGEN."""
-        assert r'\.cnv\.vcf' in main_text or '.cnv.vcf' in main_text, (
-            "get_id in gather_vcfs() must handle .cnv.vcf.gz filenames "
-            "produced by DRAGEN Germline Enrichment"
-        )
+        """extract_sample_id_from_vcf (in vcf_helpers.nf / main.nf) must strip .cnv and .vcf suffixes."""
+        helpers_text = open(os.path.join(REPO_ROOT, "modules", "common", "vcf_helpers.nf")).read()
+        combined = main_text + "\n" + helpers_text
+        assert (
+            r'\.cnv\.vcf' in combined
+            or '.cnv.vcf' in combined
+            or r'\.cnv' in combined
+        ), "Sample ID extractor must handle .cnv.vcf.gz filenames produced by DRAGEN"
 
 
 # ===========================================================================
@@ -595,21 +613,23 @@ class TestGatherVcfsFunction:
 # ===========================================================================
 
 class TestConsensusWorkflowFiltering:
-    """RUN_SURVIVOR and RUN_TRUVARI must only process samples with ≥2 caller VCFs."""
+    """RUN_SURVIVOR and RUN_TRUVARI must group caller VCFs via group_caller_vcfs."""
 
     def test_group_caller_vcfs_helper_enforces_min_two_callers(self, main_text):
+        helpers_text = open(os.path.join(REPO_ROOT, "modules", "common", "vcf_helpers.nf")).read()
+        combined = main_text + "\n" + helpers_text
         helper = re.search(
             r"def group_caller_vcfs\(vcf_ch\)\s*\{(.+?)\n\}",
-            main_text,
+            combined,
             re.DOTALL,
         )
-        assert helper, "main.nf must define group_caller_vcfs(vcf_ch)"
+        assert helper, "main.nf or vcf_helpers.nf must define group_caller_vcfs(vcf_ch)"
         helper_body = helper.group(1)
         assert ".groupTuple()" in helper_body, (
             "group_caller_vcfs() must aggregate VCFs by sample_id with .groupTuple()"
         )
-        assert "vcfs.size() >= 2" in helper_body, (
-            "group_caller_vcfs() must enforce vcfs.size() >= 2"
+        assert "vcfs.size() >= 2" in helper_body or "vcfs.size() >= min_c" in helper_body, (
+            "group_caller_vcfs() must enforce minimum caller count per sample"
         )
 
     def test_run_survivor_filters_single_caller_samples(self, main_text):
@@ -911,9 +931,26 @@ class TestFullWorkflowWiring:
     """The full workflow mode must chain callers -> consensus -> features -> train."""
 
     def _get_case_body(self, main_text):
-        case_match = re.search(r"case\['full'\](.+?)break", main_text, re.DOTALL)
+        case_match = re.search(r"case\['full'\](.+?)\bbreak\b", main_text, re.DOTALL)
         assert case_match, "case['full'] block not found in main.nf"
-        return case_match.group(1)
+        body = case_match.group(1)
+        if "RUN_BENCHMARK_PIPELINE()" in body:
+            bench_match = re.search(
+                r"workflow RUN_BENCHMARK_PIPELINE\s*\{(.+?)\nworkflow\s*\{",
+                main_text,
+                re.DOTALL,
+            )
+            assert bench_match, "workflow RUN_BENCHMARK_PIPELINE not found in main.nf"
+            # Also include modular subworkflows invoked by RUN_BENCHMARK_PIPELINE
+            subwf_dir = os.path.join(REPO_ROOT, "subworkflows")
+            extra = ""
+            if os.path.isdir(subwf_dir):
+                for fname in sorted(os.listdir(subwf_dir)):
+                    if fname.endswith(".nf"):
+                        with open(os.path.join(subwf_dir, fname)) as fh:
+                            extra += "\n" + fh.read()
+            return body + "\n" + bench_match.group(1) + extra
+        return body
 
     def test_full_case_exists(self, main_text):
         assert "case['full']" in main_text
@@ -954,7 +991,7 @@ class TestFeatureExtractionCase:
 
     def _get_case_body(self, main_text, case_name):
         m = re.search(
-            rf"case\['{re.escape(case_name)}'\](.+?)break",
+            rf"case\['{re.escape(case_name)}'\](.+?)\bbreak\b",
             main_text,
             re.DOTALL,
         )
@@ -1124,18 +1161,25 @@ class TestMergerModeValidation:
         )
 
     def test_merger_mode_validation_is_case_insensitive(self, main_text):
-        """merger_mode validation must normalise to lower-case before comparing."""
+        """merger_mode validation/resolution must normalise to lower-case before comparing."""
+        helpers_text = open(os.path.join(REPO_ROOT, "modules", "common", "vcf_helpers.nf")).read()
+        combined = main_text + "\n" + helpers_text
         validate_fn_block = re.search(
             r"def validate_required_params\(.+?\n\}",
-            main_text,
+            combined,
+            re.DOTALL,
+        )
+        resolve_fn_block = re.search(
+            r"def resolve_merger_mode\(.+?\n\}",
+            combined,
             re.DOTALL,
         )
         assert validate_fn_block is not None, (
             "validate_required_params function not found in main.nf"
         )
-        block = validate_fn_block.group(0)
-        assert "toLowerCase()" in block, (
-            "merger_mode validation must call .toLowerCase() to accept "
+        combined_block = validate_fn_block.group(0) + "\n" + (resolve_fn_block.group(0) if resolve_fn_block else "")
+        assert "toLowerCase()" in combined_block, (
+            "merger_mode validation/resolution must call .toLowerCase() to accept "
             "'Survivor' or 'TRUVARI' in addition to lower-case values"
         )
 

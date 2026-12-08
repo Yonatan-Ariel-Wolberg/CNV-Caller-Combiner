@@ -55,7 +55,7 @@ def tx():
 EXPECTED_TRUTH_LABEL_COLUMNS = ['sample_id', 'chrom', 'start', 'end', 'cnv_type', 'truth_label']
 # merge_features_with_truth_labels joins on cnv_type_norm where cnv_type values
 # are normalized into canonical labels (e.g. 1/DUP -> DUP, 0/DEL -> DEL).
-EXPECTED_MERGE_KEYS = ['sample_id', 'chrom', 'start', 'end', 'cnv_type_norm']
+EXPECTED_MERGE_KEYS = ['sample_id', 'chrom_norm', 'start', 'end', 'cnv_type_norm']
 
 
 # ===========================================================================
@@ -370,7 +370,8 @@ class TestProbeOverlapMatching:
             probes_bed=self._write_probe_bed(tmp_path),
             min_shared_probes=4,
         )
-        # only the exact S2 match remains when threshold is too strict for S1
-        assert len(merged) == 1
+        # Strict min_shared_probes=4 prevents S1 from probe-matching; unmatched S1 stays negative (0)
         assert exact_count == 1
         assert probe_count == 0
+        s1_rows = merged[merged['sample_id'] == 'S1']
+        assert s1_rows.empty or int(s1_rows['truth_label'].iloc[0]) == 0

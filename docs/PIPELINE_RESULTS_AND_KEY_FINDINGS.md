@@ -153,7 +153,7 @@ Analyzing probe discordance across support tiers confirms the power of ensemble 
 
 ## 7. Key Finding 6: Machine Learning In Silico Validation (CatBoost)
 
-The CatBoost gradient-boosted decision tree model ([`bin/train_predict_catboost.py`](file:///home/ywolberg/CNV-Caller-Combiner/bin/train_predict_catboost.py)) evaluates multi-caller feature vectors to reclassify borderline calls:
+The CatBoost gradient-boosted decision tree model ([`bin/train_predict_catboost.py`](../bin/train_predict_catboost.py)) evaluates multi-caller feature vectors to reclassify borderline calls:
 
 ### Statistical Impact:
 * **Net Reclassification Improvement (NRI)**: **$+1.1674$** ($95\%\text{ CI: } [1.087, 1.247], p = 4.50 \times 10^{-16}$).
@@ -172,7 +172,7 @@ The CatBoost gradient-boosted decision tree model ([`bin/train_predict_catboost.
 
 ## 8. Key Finding 7: DRAGEN Post-Consensus Breakpoint Refinement
 
-Post-consensus breakpoint refinement ([`bin/refine_breakpoints.py`](file:///home/ywolberg/CNV-Caller-Combiner/bin/refine_breakpoints.py)) was executed across all 180 sample pairs (90 Mosdepth Consensus + 90 Standard Control):
+Post-consensus breakpoint refinement ([`bin/refine_breakpoints.py`](../bin/refine_breakpoints.py)) was executed across all 180 sample pairs (90 Mosdepth Consensus + 90 Standard Control):
 
 ### Cohort Refinement Metrics
 
@@ -270,5 +270,5 @@ flowchart TD
 * **Comparative Statistics TSV**: [pipeline_statistical_comparisons.tsv](file:///spaces/ywolberg/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_comparisons.tsv)
 * **Mosdepth Consensus Refined VCFs**: `/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/consensus_refined/`
 * **Standard Control Refined VCFs**: `/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/control_refined/`
-* **Core Breakpoint Refinement Script**: [`bin/refine_breakpoints.py`](file:///home/ywolberg/CNV-Caller-Combiner/bin/refine_breakpoints.py)
-* **Machine Learning Validation Engine**: [`bin/train_predict_catboost.py`](file:///home/ywolberg/CNV-Caller-Combiner/bin/train_predict_catboost.py)
+* **Core Breakpoint Refinement Script**: [`bin/refine_breakpoints.py`](../bin/refine_breakpoints.py)
+* **Machine Learning Validation Engine**: [`bin/train_predict_catboost.py`](../bin/train_predict_catboost.py)

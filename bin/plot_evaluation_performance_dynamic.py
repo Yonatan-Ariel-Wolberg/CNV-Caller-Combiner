@@ -83,26 +83,29 @@ def main():
         print(f"Error: Input directory {args.input_dir} does not exist.")
         return
         
-    # Walk workflow subfolders (e.g. Control, Mosdepth)
-    for sub in os.listdir(args.input_dir):
+    # Walk workflow subfolders deterministically (e.g. Control, Mosdepth)
+    for sub in sorted(os.listdir(args.input_dir)):
         sub_path = os.path.join(args.input_dir, sub)
         if not os.path.isdir(sub_path):
             continue
-            
+
         workflow = sub
         # Find ACMG performance reports in folder
-        for fname in os.listdir(sub_path):
+        for fname in sorted(os.listdir(sub_path)):
             if fname.endswith('_performance_report.txt'):
-                match = re.search(r'ACMG([a-zA-Z0-9_]+)_performance_report\.txt', fname)
+                match = re.search(r'ACMG_?([a-zA-Z0-9_]+)_performance_report\.txt', fname)
                 if not match:
                     continue
-                # Normalize clinical classification tags (e.g. 4_5)
-                acmg_class = match.group(1).replace('_', ' ')
-                acmg_display = f"ACMG {acmg_class}"
-                
+                # Normalize clinical classification tags cleanly (e.g. ACMG_4_5 -> 'ACMG 4_5')
+                raw_cls = match.group(1).strip('_')
+                if raw_cls in ('4_5', '4 5'):
+                    acmg_display = 'ACMG 4_5'
+                else:
+                    acmg_display = f"ACMG {raw_cls.replace('_', ' ').strip()}"
+
                 report_path = os.path.join(sub_path, fname)
                 metrics = parse_report(report_path)
-                
+
                 for metric_name, val in metrics.items():
                     data.append({
                         "Workflow": workflow,
@@ -110,24 +113,28 @@ def main():
                         "Metric": metric_name,
                         "Value": val
                     })
-                    
+
     # Handle empty/missing data scenario by creating an elegant placeholder plot
     if not data:
         print("No evaluation report files found or successfully parsed. Generating blank comparison plot.")
         fig, ax = plt.subplots(figsize=(8, 6))
-        ax.text(0.5, 0.5, "No variants called or evaluated\nin the current run context.", 
+        ax.text(0.5, 0.5, "No variants called or evaluated\nin the current run context.",
                 ha='center', va='center', fontsize=14, weight='bold', color='gray')
         ax.set_axis_off()
         os.makedirs(os.path.dirname(os.path.abspath(args.output_png)), exist_ok=True)
         plt.savefig(args.output_png, dpi=300)
+        plt.close(fig)
         return
-        
+
     df = pd.DataFrame(data)
-    df['ACMG'] = df['ACMG'].str.replace('4 5', '4_5')
-    
-    # Enforce priority categorical ordering for clinical classifications
-    acmg_order = ['ACMG 4_5', 'ACMG 5', 'ACMG 4', 'ACMG 3', 'ACMG 1', 'ACMG NA']
-    present_order = [x for x in acmg_order if x in df['ACMG'].unique()]
+    df['ACMG'] = df['ACMG'].str.replace(r'\s+', ' ', regex=True).str.replace('4 5', '4_5', regex=False)
+
+    # Enforce priority categorical ordering for all clinical classifications including ACMG 2 (AUD-088)
+    acmg_order = ['ACMG 4_5', 'ACMG 5', 'ACMG 4', 'ACMG 3', 'ACMG 2', 'ACMG 1', 'ACMG NA']
+    present_unique = list(df['ACMG'].unique())
+    present_order = [x for x in acmg_order if x in present_unique] + sorted(
+        x for x in present_unique if x not in acmg_order
+    )
     
     # Configure plotting parameters
     plt.style.use('ggplot')
@@ -171,7 +178,9 @@ def main():
             ax.set_title(titles[i])
             continue
             
-        pivot_df = sub_df.pivot(index='ACMG', columns='Workflow', values='Value').reindex(present_order)
+        pivot_df = sub_df.pivot_table(
+            index='ACMG', columns='Workflow', values='Value', aggfunc='mean'
+        ).reindex(present_order)
         pivot_df.plot(
             kind='bar',
             ax=ax,
@@ -196,6 +205,7 @@ def main():
     plt.tight_layout()
     os.makedirs(os.path.dirname(os.path.abspath(args.output_png)), exist_ok=True)
     plt.savefig(args.output_png, dpi=300)
+    plt.close(fig)
     print(f"Successfully generated and saved comparison plot to: {args.output_png}")
 
 if __name__ == '__main__':

@@ -64,7 +64,16 @@
 #   ./convert_bam_to_cram_verified.sh <input.bam> <reference.fasta> [output.cram] [threads]
 #
 
-set -euo pipefail
+# --- Shared CNV-Caller-Combiner Bash error trap & CNV_DEBUG=1 trace ---
+_CNV_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${_CNV_BIN_DIR}/lib/common_debug.sh" ]]; then
+    # shellcheck source=lib/common_debug.sh
+    source "${_CNV_BIN_DIR}/lib/common_debug.sh"
+    cnv_strict_mode
+else
+    set -Eeuo pipefail
+fi
+# ----------------------------------------------------------------------
 
 if [ "$#" -lt 2 ]; then
     echo "Usage: $0 <input.bam> <reference.fasta> [output.cram] [threads]" >&2
@@ -113,6 +122,20 @@ abort_and_clean() {
     exit 1
 }
 
+# Safe head wrapper under pipefail: tolerates SIGPIPE (141) from early stream close
+# while propagating genuine non-zero samtools errors.
+safe_samtools_head() {
+    local limit="$1"; shift
+    (
+        rc=0
+        samtools "$@" || rc=$?
+        if [ "${rc}" -eq 0 ] || [ "${rc}" -eq 141 ]; then
+            exit 0
+        fi
+        exit "${rc}"
+    ) | head -n "${limit}"
+}
+
 # -----------------------------------------------------------------------------
 # SECTION A: PRE-FLIGHT & PHYSICAL SYSTEM GATES (1-8)
 # -----------------------------------------------------------------------------
@@ -149,8 +172,8 @@ BAM_BYTES=$(stat -L -c%s "${BAM_IN}" 2>/dev/null || stat -L -f%z "${BAM_IN}")
 CRAM_BYTES=$(stat -L -c%s "${CRAM_OUT}" 2>/dev/null || stat -L -f%z "${CRAM_OUT}")
 CRAI_BYTES=$(stat -L -c%s "${CRAM_OUT}.crai" 2>/dev/null || stat -L -f%z "${CRAM_OUT}.crai")
 
-if [ "${CRAM_BYTES}" -le 1048576 ]; then
-    abort_and_clean "Gate 5" "CRAM size is suspiciously small (<1 MB: ${CRAM_BYTES} bytes)!"
+if [ "${CRAM_BYTES}" -le 0 ] || { [ "${BAM_BYTES}" -gt 2097152 ] && [ "${CRAM_BYTES}" -le 1048576 ]; }; then
+    abort_and_clean "Gate 5" "CRAM size is suspiciously small (${CRAM_BYTES} bytes for ${BAM_BYTES}-byte BAM)!"
 fi
 if [ "${CRAI_BYTES}" -le 0 ]; then
     abort_and_clean "Gate 5" "CRAM index (.crai) is 0 bytes!"
@@ -168,7 +191,7 @@ echo "[Gate 7/40] Checking compression reduction ratio..."
 RATIO=$(awk "BEGIN {printf \"%.2f\", ${CRAM_BYTES}/${BAM_BYTES}}")
 SAVINGS=$(awk "BEGIN {printf \"%.1f\", (1.0 - ${CRAM_BYTES}/${BAM_BYTES})*100}")
 echo "  BAM: $(( BAM_BYTES / 1024 / 1024 )) MB | CRAM: $(( CRAM_BYTES / 1024 / 1024 )) MB (Ratio: ${RATIO}x, Storage Savings: ${SAVINGS}%)"
-if (( $(awk "BEGIN {print (${RATIO} > 1.1)}") )); then
+if [ "${BAM_BYTES}" -gt 1048576 ] && (( $(awk "BEGIN {print (${RATIO} > 1.1)}") )); then
     abort_and_clean "Gate 7" "CRAM is larger than BAM (${RATIO}x). Compression abnormal!"
 fi
 
@@ -179,7 +202,7 @@ samtools quickcheck -v "${CRAM_OUT}" || abort_and_clean "Gate 8" "CRAM failed co
 # SECTION B: SAM HEADER & METADATA DICTIONARY PARITY (9-13)
 # -----------------------------------------------------------------------------
 echo "[Gate 9/40] Verifying coordinate sort order header (@HD SO:coordinate)..."
-CRAM_HD=$(samtools view -H "${CRAM_OUT}" | head -n 1)
+CRAM_HD=$(safe_samtools_head 1 view -H "${CRAM_OUT}")
 if ! echo "${CRAM_HD}" | grep -q 'SO:coordinate'; then
     abort_and_clean "Gate 9" "CRAM header missing 'SO:coordinate'. CRAM is not coordinate-sorted!"
 fi
@@ -214,9 +237,10 @@ if [ "${BAM_PG_CNT}" -gt 0 ] && [ "${CRAM_PG_CNT}" -eq 0 ]; then
 fi
 
 echo "[Gate 13/40] Validating reference sequence M5 checksum in CRAM..."
-CRAM_M5=$(samtools view -H "${CRAM_OUT}" | grep '^@SQ' | head -n 1 | grep -o 'M5:[0-9a-fA-F]*' | cut -d: -f2 || true)
+FIRST_SQ_CRAM=$(samtools view -H "${CRAM_OUT}" | awk '/^@SQ/{print; exit}')
+CRAM_M5=$(echo "${FIRST_SQ_CRAM}" | grep -o 'M5:[0-9a-fA-F]*' | cut -d: -f2 || true)
 if [ -n "${CRAM_M5}" ]; then
-    REF_CHR=$(samtools view -H "${CRAM_OUT}" | grep '^@SQ' | head -n 1 | grep -o 'SN:[^	]*' | cut -d: -f2)
+    REF_CHR=$(echo "${FIRST_SQ_CRAM}" | grep -o 'SN:[^	]*' | cut -d: -f2)
     FA_M5=$(samtools faidx "${REF_FA}" "${REF_CHR}" | grep -v '^>' | tr -d '\n\r ' | tr '[:lower:]' '[:upper:]' | md5sum | awk '{print $1}')
     if [ "${CRAM_M5}" = "${FA_M5}" ]; then
         echo "  Reference M5 verified: ${CRAM_M5} (${REF_CHR})"
@@ -333,10 +357,10 @@ C_QUAL=$(get_stat "${CRAM_ST}" "average quality")
 echo "  Mean Phred Quality: BAM ${B_QUAL} | CRAM ${C_QUAL}"
 [ "${B_QUAL}" = "${C_QUAL}" ] || abort_and_clean "Gate 23" "Mean base quality score mismatch!"
 
-echo "[Gate 24/40] Verifying base quality quartiles (1st quartile, median, 3rd quartile)..."
-B_MED_Q=$(grep "^FFQ" "${BAM_ST}" | head -n 1 | awk '{print $2}' || echo "Q_OK")
-C_MED_Q=$(grep "^FFQ" "${CRAM_ST}" | head -n 1 | awk '{print $2}' || echo "Q_OK")
-[ "${B_MED_Q}" = "${C_MED_Q}" ] || abort_and_clean "Gate 24" "Base quality distribution quartiles mismatch!"
+echo "[Gate 24/40] Verifying base quality distribution concordance (FFQ/LFQ histograms)..."
+if ! diff -u <(grep -E '^(FFQ|LFQ)' "${BAM_ST}" || true) <(grep -E '^(FFQ|LFQ)' "${CRAM_ST}" || true) > /dev/null 2>&1; then
+    abort_and_clean "Gate 24" "Base quality distribution (FFQ/LFQ) mismatch between BAM and CRAM!"
+fi
 
 echo "[Gate 25/40] Verifying paired-end template length (insert size) distribution..."
 B_INS=$(get_stat "${BAM_ST}" "insert size average")
@@ -362,10 +386,10 @@ C_MIS=$(get_stat "${CRAM_ST}" "mismatches")
 echo "  Mismatches: ${C_MIS} | Error Rate: ${C_ERR}"
 [ "${B_MIS}" = "${C_MIS}" ] && [ "${B_ERR}" = "${C_ERR}" ] || abort_and_clean "Gate 27" "Mismatch/error rate discrepancy (reference mismatch)!"
 
-echo "[Gate 28/40] Verifying raw sequencing GC percentage concordance..."
-B_GC=$(get_stat "${BAM_ST}" "percentage of properly paired reads (%)")
-C_GC=$(get_stat "${CRAM_ST}" "percentage of properly paired reads (%)")
-[ "${B_GC}" = "${C_GC}" ] || abort_and_clean "Gate 28" "GC percentage mismatch!"
+echo "[Gate 28/40] Verifying raw sequencing GC distribution concordance (GCF/GCL)..."
+if ! diff -u <(grep -E '^(GCF|GCL)' "${BAM_ST}" || true) <(grep -E '^(GCF|GCL)' "${CRAM_ST}" || true) > /dev/null 2>&1; then
+    abort_and_clean "Gate 28" "Raw sequencing GC distribution (GCF/GCL) mismatch between BAM and CRAM!"
+fi
 
 echo "[Gate 29/40] Verifying CIGAR insertion count concordance..."
 B_INS_CNT=$(awk '/^ID/ {ins += $3} END {print ins+0}' "${BAM_ST}")
@@ -377,15 +401,15 @@ B_DEL_CNT=$(awk '/^ID/ {del += $4} END {print del+0}' "${BAM_ST}")
 C_DEL_CNT=$(awk '/^ID/ {del += $4} END {print del+0}' "${CRAM_ST}")
 [ "${B_DEL_CNT}" = "${C_DEL_CNT}" ] || abort_and_clean "Gate 30" "CIGAR deletion count mismatch!"
 
-echo "[Gate 31/40] Verifying CIGAR soft-clipped bases count..."
-B_SC=$(get_stat "${BAM_ST}" "bases mapped (cigar)")
-C_SC=$(get_stat "${CRAM_ST}" "bases mapped (cigar)")
-[ "${B_SC}" = "${C_SC}" ] || abort_and_clean "Gate 31" "CIGAR soft-clipped bases mismatch!"
+echo "[Gate 31/40] Verifying CIGAR soft-clipped bases parity (sampled 20k records)..."
+B_SC=$(safe_samtools_head 20000 view "${BAM_IN}" | awk '{c=$6; while(match(c, /[0-9]+S/)) {s += substr(c, RSTART, RLENGTH-1) + 0; c = substr(c, RSTART+RLENGTH)}} END {print s+0}')
+C_SC=$(safe_samtools_head 20000 view -T "${REF_FA}" "${CRAM_OUT}" | awk '{c=$6; while(match(c, /[0-9]+S/)) {s += substr(c, RSTART, RLENGTH-1) + 0; c = substr(c, RSTART+RLENGTH)}} END {print s+0}')
+[ "${B_SC}" = "${C_SC}" ] || abort_and_clean "Gate 31" "CIGAR soft-clipped bases mismatch (BAM: ${B_SC} vs CRAM: ${C_SC})!"
 
-echo "[Gate 32/40] Verifying CIGAR hard-clipped bases count..."
-B_HC=$(get_stat "${BAM_ST}" "bases duplicated")
-C_HC=$(get_stat "${CRAM_ST}" "bases duplicated")
-[ "${B_HC}" = "${C_HC}" ] || abort_and_clean "Gate 32" "CIGAR hard-clipped bases mismatch!"
+echo "[Gate 32/40] Verifying CIGAR hard-clipped bases parity (sampled 20k records)..."
+B_HC=$(safe_samtools_head 20000 view "${BAM_IN}" | awk '{c=$6; while(match(c, /[0-9]+H/)) {h += substr(c, RSTART, RLENGTH-1) + 0; c = substr(c, RSTART+RLENGTH)}} END {print h+0}')
+C_HC=$(safe_samtools_head 20000 view -T "${REF_FA}" "${CRAM_OUT}" | awk '{c=$6; while(match(c, /[0-9]+H/)) {h += substr(c, RSTART, RLENGTH-1) + 0; c = substr(c, RSTART+RLENGTH)}} END {print h+0}')
+[ "${B_HC}" = "${C_HC}" ] || abort_and_clean "Gate 32" "CIGAR hard-clipped bases mismatch (BAM: ${B_HC} vs CRAM: ${C_HC})!"
 
 rm -f "${BAM_ST}" "${CRAM_ST}"
 
@@ -393,13 +417,13 @@ rm -f "${BAM_ST}" "${CRAM_ST}"
 # SECTION E: STRUCTURAL COMPLIANCE & SPECIFICATION AUDIT (33-40)
 # -----------------------------------------------------------------------------
 echo "[Gate 33/40] Verifying unmapped read formatting rules (MAPQ == 0, CIGAR == *)..."
-BAD_UNMAPPED=$(samtools view -f 4 "${CRAM_OUT}" | head -n 1000 | awk '$5 != 0 || $6 != "*" {count++} END {print count+0}')
+BAD_UNMAPPED=$(safe_samtools_head 1000 view -T "${REF_FA}" -f 4 "${CRAM_OUT}" | awk '$5 != 0 || $6 != "*" {count++} END {print count+0}')
 if [ "${BAD_UNMAPPED}" -ne 0 ]; then
     abort_and_clean "Gate 33" "Unmapped reads violating SAM specifications (non-zero MAPQ or non-* CIGAR)!"
 fi
 
 echo "[Gate 34/40] Verifying read ID (QNAME) ASCII integrity & whitespace compliance..."
-BAD_QNAME=$(samtools view "${CRAM_OUT}" | head -n 50000 | awk '$1 ~ /[ \t\r\n]/ {count++} END {print count+0}')
+BAD_QNAME=$(safe_samtools_head 50000 view -T "${REF_FA}" "${CRAM_OUT}" | awk '$1 ~ /[ \t\r\n]/ {count++} END {print count+0}')
 if [ "${BAD_QNAME}" -ne 0 ]; then
     abort_and_clean "Gate 34" "Illegal whitespace detected in read QNAME identifiers!"
 fi
@@ -407,18 +431,19 @@ fi
 echo "[Gate 35/40] Verifying Read Group auxiliary tag (RG:Z:) preservation in records..."
 HAS_RG_HEADER=$(samtools view -H "${CRAM_OUT}" | grep -c '^@RG' || true)
 if [ "${HAS_RG_HEADER}" -gt 0 ]; then
-    HAS_RG_READS=$(samtools view "${CRAM_OUT}" | head -n 500 | grep -c 'RG:Z:' || true)
+    HAS_RG_READS=$(safe_samtools_head 500 view -T "${REF_FA}" "${CRAM_OUT}" | grep -c 'RG:Z:' || true)
     if [ "${HAS_RG_READS}" -eq 0 ]; then
         abort_and_clean "Gate 35" "@RG read group tags missing from alignment records!"
     fi
 fi
 
 echo "[Gate 36/40] Verifying base quality ASCII score range compliance (ASCII 33-126)..."
-BAD_QUAL=$(samtools view "${CRAM_OUT}" | head -n 10000 | awk '{
+BAD_QUAL=$(safe_samtools_head 10000 view -T "${REF_FA}" "${CRAM_OUT}" | awk '{
+    if (count > 0) next;
     len = length($11);
     for(i=1; i<=len; i++) {
         c = substr($11, i, 1);
-        if (c < "!" || c > "~") { count++; exit; }
+        if (c < "!" || c > "~") { count++; break; }
     }
 } END {print count+0}')
 if [ "${BAD_QUAL}" -ne 0 ]; then
@@ -426,21 +451,22 @@ if [ "${BAD_QUAL}" -ne 0 ]; then
 fi
 
 echo "[Gate 37/40] Verifying coordinate 1-based indexing compliance (POS >= 1 for mapped reads)..."
-BAD_POS=$(samtools view -F 4 "${CRAM_OUT}" | head -n 50000 | awk '$4 < 1 {count++} END {print count+0}')
+BAD_POS=$(safe_samtools_head 50000 view -T "${REF_FA}" -F 4 "${CRAM_OUT}" | awk '$4 < 1 {count++} END {print count+0}')
 if [ "${BAD_POS}" -ne 0 ]; then
     abort_and_clean "Gate 37" "Mapped reads found with invalid coordinate POS < 1!"
 fi
 
 echo "[Gate 38/40] Verifying contig boundary coordinate bounds (no POS + len > contig length)..."
-FIRST_CTG_LEN=$(samtools view -H "${CRAM_OUT}" | grep '^@SQ' | head -n 1 | grep -o 'LN:[0-9]*' | cut -d: -f2)
-FIRST_CTG_NAME=$(samtools view -H "${CRAM_OUT}" | grep '^@SQ' | head -n 1 | grep -o 'SN:[^	]*' | cut -d: -f2)
-OVERRUN_CNT=$(samtools view "${CRAM_OUT}" "${FIRST_CTG_NAME}" | tail -n 1000 | awk -v maxlen="${FIRST_CTG_LEN}" '$4 > maxlen {count++} END {print count+0}')
+FIRST_SQ_OUT=$(samtools view -H "${CRAM_OUT}" | awk '/^@SQ/{print; exit}')
+FIRST_CTG_LEN=$(echo "${FIRST_SQ_OUT}" | grep -o 'LN:[0-9]*' | cut -d: -f2)
+FIRST_CTG_NAME=$(echo "${FIRST_SQ_OUT}" | grep -o 'SN:[^	]*' | cut -d: -f2)
+OVERRUN_CNT=$(samtools view -T "${REF_FA}" "${CRAM_OUT}" "${FIRST_CTG_NAME}" | tail -n 1000 | awk -v maxlen="${FIRST_CTG_LEN}" '$4 > maxlen {count++} END {print count+0}')
 if [ "${OVERRUN_CNT}" -ne 0 ]; then
     abort_and_clean "Gate 38" "Reads mapped past the physical end of contig ${FIRST_CTG_NAME}!"
 fi
 
 echo "[Gate 39/40] Verifying random-access index seeking across 3 chromosomes (CRAI seek)..."
-CONTIGS=$(samtools idxstats "${CRAM_OUT}" | awk '$3 > 5000 {print $1}' | head -n 3)
+CONTIGS=$(samtools idxstats "${CRAM_OUT}" | awk '$3 > 5000 {print $1; n++; if (n == 3) exit}')
 for ctg in ${CONTIGS}; do
     REGION="${ctg}:1000000-2000000"
     B_CNT=$(samtools view -c "${BAM_IN}" "${REGION}" 2>/dev/null || echo "0")
@@ -475,10 +501,11 @@ if [ "${B_MD5}" != "${C_MD5}" ]; then
 fi
 
 echo "[Gate 41/44] Validating auxiliary optional tags format & character syntax..."
-BAD_TAGS=$(samtools view "${CRAM_OUT}" | head -n 10000 | awk '{
+BAD_TAGS=$(safe_samtools_head 10000 view -T "${REF_FA}" "${CRAM_OUT}" | awk '{
+    if (count > 0) next;
     for(i=12; i<=NF; i++) {
         if ($i !~ /^[A-Za-z][A-Za-z0-9]:[AifZHB]:/) {
-            count++; exit;
+            count++; break;
         }
     }
 } END {print count+0}')
@@ -487,7 +514,7 @@ if [ "${BAD_TAGS}" -ne 0 ]; then
 fi
 
 echo "[Gate 42/44] Verifying mate-pair coordinate reciprocity (RNEXT / PNEXT)..."
-BAD_MATES=$(samtools view -f 1 -F 12 "${CRAM_OUT}" | head -n 50000 | awk '$7 == "=" && $8 <= 0 {count++} END {print count+0}')
+BAD_MATES=$(safe_samtools_head 50000 view -T "${REF_FA}" -f 1 -F 12 "${CRAM_OUT}" | awk '$7 == "=" && $8 <= 0 {count++} END {print count+0}')
 if [ "${BAD_MATES}" -ne 0 ]; then
     abort_and_clean "Gate 42" "Paired reads with mapped mates have invalid mate positions (PNEXT <= 0)!"
 fi

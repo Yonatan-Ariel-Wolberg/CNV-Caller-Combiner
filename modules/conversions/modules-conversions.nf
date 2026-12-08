@@ -2,19 +2,36 @@
 nextflow.enable.dsl=2
 
 /**
- * MODULE: modules-conversions.nf
+ * =================================================================================================
+ * MODULE: modules-conversions.nf (Verified Alignment Conversions, Slicing & FASTQ Acquisition)
+ * =================================================================================================
+ * Purpose:
+ *   Provides atomic, forensically verified alignment conversion and FASTQ-to-BAM/CRAM alignment
+ *   processes adhering to the 40-Point Forensic Verification Suite (zero-tolerance header, EOF,
+ *   flagstat, and index checks before downstream CNV/SV calling).
  *
- * Implements verified alignment format conversions between CRAM and BAM
- * using the 44-Point Forensic Verification Suite:
- *   - CONVERT_CRAM_TO_BAM_VERIFIED
- *   - CONVERT_BAM_TO_CRAM_VERIFIED
+ * Processes & Subworkflows:
+ *   - CRAM <-> BAM <-> SAM conversions : CONVERT_{CRAM,BAM,SAM}_TO_{BAM,CRAM,SAM}_VERIFIED,
+ *                                        CONVERT_CRAM_TO_TARGET_PADDED_BAM
+ *   - Alignment -> FASTQ extraction    : CONVERT_{BAM,CRAM,SAM}_TO_FASTQ_VERIFIED
+ *   - FASTQ -> SAM/BAM/CRAM alignment  : ALIGN_FASTQ_TO_{SAM,BAM,CRAM}_VERIFIED,
+ *                                        ALIGN_FASTQ_TO_{BAM,CRAM}_SANGER_VERIFIED
+ *   - Remote 1KGP S3 acquisition       : DOWNLOAD_1KGP_FASTQS / RUN_1KGP_FASTQ_ACQUISITION
+ *
+ * Usage:
+ *   Included by main.nf for Phase 1 alignment preparation and standalone conversion workflows.
+ * Author/Context: CNV-Caller-Combiner Nextflow DSL2 Pipeline
+ * =================================================================================================
  */
 
+// -----------------------------------------------------------------------------
+// Section 1: Verified CRAM <-> BAM conversions (40-point forensic gate barrier)
+// -----------------------------------------------------------------------------
+// Decompress CRAM to coordinate-sorted indexed BAM with full forensic verification
 process CONVERT_CRAM_TO_BAM_VERIFIED {
     tag "$sample_id"
     label 'samtools'
-    container 'quay.io/biocontainers/samtools:1.21--h96c455f_1'
-    publishDir "${params.outdir}/converted_bams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/converted_bams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(cram), path(crai)
@@ -34,11 +51,12 @@ process CONVERT_CRAM_TO_BAM_VERIFIED {
     """
 }
 
+// Convert CRAM directly to target-padded BAM (+/- params.padding_bp around targets)
+// Published into a distinct directory & filename to avoid races with CONVERT_CRAM_TO_BAM_VERIFIED
 process CONVERT_CRAM_TO_TARGET_PADDED_BAM {
     tag "$sample_id"
     label 'samtools'
-    container 'quay.io/biocontainers/samtools:1.21--h96c455f_1'
-    publishDir "${params.outdir}/converted_bams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/converted_target_bams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(cram), path(crai)
@@ -47,7 +65,7 @@ process CONVERT_CRAM_TO_TARGET_PADDED_BAM {
     path target_bed
 
     output:
-    tuple val(sample_id), path("${sample_id}.bam"), path("${sample_id}.bam.bai"), emit: bam_and_index
+    tuple val(sample_id), path("${sample_id}.target_padded.bam"), path("${sample_id}.target_padded.bam.bai"), emit: bam_and_index
 
     script:
     def pad = params.get('padding_bp', 250)
@@ -56,17 +74,17 @@ process CONVERT_CRAM_TO_TARGET_PADDED_BAM {
         ${cram} \\
         ${fasta} \\
         ${target_bed} \\
-        ${sample_id}.bam \\
+        ${sample_id}.target_padded.bam \\
         ${task.cpus} \\
         ${pad}
     """
 }
 
+// Compress BAM back to reference-encoded CRAM + CRAI with forensic verification
 process CONVERT_BAM_TO_CRAM_VERIFIED {
     tag "$sample_id"
     label 'samtools'
-    container 'quay.io/biocontainers/samtools:1.21--h96c455f_1'
-    publishDir "${params.outdir}/converted_crams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/converted_crams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(bam), path(bai)
@@ -83,6 +101,11 @@ process CONVERT_BAM_TO_CRAM_VERIFIED {
         ${fasta} \\
         ${sample_id}.cram \\
         ${task.cpus}
+    """
+
+    stub:
+    """
+    touch "${sample_id}.cram" "${sample_id}.cram.crai"
     """
 }
 
@@ -126,11 +149,14 @@ workflow RUN_CRAM_TO_TARGET_PADDED_BAM_CONVERSION {
     bams = CONVERT_CRAM_TO_TARGET_PADDED_BAM.out.bam_and_index
 }
 
+// -----------------------------------------------------------------------------
+// Section 2: Verified SAM <-> BAM/CRAM and alignment-to-FASTQ conversions
+// -----------------------------------------------------------------------------
+// Convert SAM to sorted, indexed BAM with header/flagstat validation
 process CONVERT_SAM_TO_BAM_VERIFIED {
     tag "$sample_id"
     label 'samtools'
-    container 'quay.io/biocontainers/samtools:1.21--h96c455f_1'
-    publishDir "${params.outdir}/converted_bams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/converted_bams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(sam)
@@ -147,11 +173,11 @@ process CONVERT_SAM_TO_BAM_VERIFIED {
     """
 }
 
+// Convert SAM to reference-compressed CRAM + CRAI with integrity checks
 process CONVERT_SAM_TO_CRAM_VERIFIED {
     tag "$sample_id"
     label 'samtools'
-    container 'quay.io/biocontainers/samtools:1.21--h96c455f_1'
-    publishDir "${params.outdir}/converted_crams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/converted_crams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(sam)
@@ -171,11 +197,11 @@ process CONVERT_SAM_TO_CRAM_VERIFIED {
     """
 }
 
+// Export BAM back to uncompressed SAM with record-count verification
 process CONVERT_BAM_TO_SAM_VERIFIED {
     tag "$sample_id"
     label 'samtools'
-    container 'quay.io/biocontainers/samtools:1.21--h96c455f_1'
-    publishDir "${params.outdir}/converted_sams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/converted_sams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(bam), path(bai)
@@ -192,11 +218,11 @@ process CONVERT_BAM_TO_SAM_VERIFIED {
     """
 }
 
+// Export CRAM to uncompressed SAM with reference decoding verification
 process CONVERT_CRAM_TO_SAM_VERIFIED {
     tag "$sample_id"
     label 'samtools'
-    container 'quay.io/biocontainers/samtools:1.21--h96c455f_1'
-    publishDir "${params.outdir}/converted_sams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/converted_sams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(cram), path(crai)
@@ -216,11 +242,11 @@ process CONVERT_CRAM_TO_SAM_VERIFIED {
     """
 }
 
+// Extract paired-end R1/R2 gzipped FASTQs from BAM (read-count verified)
 process CONVERT_BAM_TO_FASTQ_VERIFIED {
     tag "$sample_id"
     label 'samtools'
-    container 'quay.io/biocontainers/samtools:1.21--h96c455f_1'
-    publishDir "${params.outdir}/extracted_fastqs", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/extracted_fastqs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(bam), path(bai)
@@ -236,13 +262,18 @@ process CONVERT_BAM_TO_FASTQ_VERIFIED {
         ${sample_id}_2.fastq.gz \\
         ${task.cpus}
     """
+
+    stub:
+    """
+    touch "${sample_id}_1.fastq.gz" "${sample_id}_2.fastq.gz"
+    """
 }
 
+// Extract paired-end R1/R2 gzipped FASTQs from CRAM (read-count verified)
 process CONVERT_CRAM_TO_FASTQ_VERIFIED {
     tag "$sample_id"
     label 'samtools'
-    container 'quay.io/biocontainers/samtools:1.21--h96c455f_1'
-    publishDir "${params.outdir}/extracted_fastqs", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/extracted_fastqs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(cram), path(crai)
@@ -261,13 +292,18 @@ process CONVERT_CRAM_TO_FASTQ_VERIFIED {
         ${sample_id}_2.fastq.gz \\
         ${task.cpus}
     """
+
+    stub:
+    """
+    touch "${sample_id}_1.fastq.gz" "${sample_id}_2.fastq.gz"
+    """
 }
 
+// Extract paired-end R1/R2 gzipped FASTQs from SAM (read-count verified)
 process CONVERT_SAM_TO_FASTQ_VERIFIED {
     tag "$sample_id"
     label 'samtools'
-    container 'quay.io/biocontainers/samtools:1.21--h96c455f_1'
-    publishDir "${params.outdir}/extracted_fastqs", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/extracted_fastqs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(sam)
@@ -285,11 +321,14 @@ process CONVERT_SAM_TO_FASTQ_VERIFIED {
     """
 }
 
+// -----------------------------------------------------------------------------
+// Section 3: Verified BWA-MEM FASTQ-to-SAM/BAM/CRAM alignment pipelines
+// -----------------------------------------------------------------------------
+// Align paired-end FASTQs to SAM with FASTQ QC JSON emission
 process ALIGN_FASTQ_TO_SAM_VERIFIED {
     tag "$sample_id"
     label 'bwa'
-    container 'quay.io/biocontainers/mulled-v2-fe8faa35dbf6dc65a0f7f5d4ea12e31a79f73e40:219b6c272b25e7e642ae3ff0bf0c5c81a5135ab4-0'
-    publishDir "${params.outdir}/aligned_sams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/aligned_sams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(r1), path(r2)
@@ -312,11 +351,11 @@ process ALIGN_FASTQ_TO_SAM_VERIFIED {
     """
 }
 
+// Align paired-end FASTQs to sorted, indexed GRCh38 BAM (with flagstat & QC)
 process ALIGN_FASTQ_TO_BAM_VERIFIED {
     tag "$sample_id"
     label 'bwa'
-    container 'quay.io/biocontainers/mulled-v2-fe8faa35dbf6dc65a0f7f5d4ea12e31a79f73e40:219b6c272b25e7e642ae3ff0bf0c5c81a5135ab4-0'
-    publishDir "${params.outdir}/aligned_bams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/aligned_bams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(r1), path(r2)
@@ -342,11 +381,11 @@ process ALIGN_FASTQ_TO_BAM_VERIFIED {
     """
 }
 
+// Align paired-end FASTQs to sorted, indexed CRAM (with flagstat & QC)
 process ALIGN_FASTQ_TO_CRAM_VERIFIED {
     tag "$sample_id"
     label 'bwa'
-    container 'quay.io/biocontainers/mulled-v2-fe8faa35dbf6dc65a0f7f5d4ea12e31a79f73e40:219b6c272b25e7e642ae3ff0bf0c5c81a5135ab4-0'
-    publishDir "${params.outdir}/aligned_crams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/aligned_crams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(r1), path(r2)
@@ -422,11 +461,14 @@ workflow RUN_CRAM_TO_FASTQ_EXTRACTION {
     fastqs = CONVERT_CRAM_TO_FASTQ_VERIFIED.out.fastq_pair
 }
 
+// -----------------------------------------------------------------------------
+// Section 4: Sanger-protocol alignment (fastp + PhiX filter + markdup) & S3 fetch
+// -----------------------------------------------------------------------------
+// Align paired-end FASTQs to BAM using Sanger QC/PhiX/markdup workflow
 process ALIGN_FASTQ_TO_BAM_SANGER_VERIFIED {
     tag "$sample_id"
     label 'bwa'
-    container 'quay.io/biocontainers/mulled-v2-fe8faa35dbf6dc65a0f7f5d4ea12e31a79f73e40:219b6c272b25e7e642ae3ff0bf0c5c81a5135ab4-0'
-    publishDir "${params.outdir}/aligned_sanger_bams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/aligned_sanger_bams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(r1), path(r2)
@@ -457,11 +499,11 @@ process ALIGN_FASTQ_TO_BAM_SANGER_VERIFIED {
     """
 }
 
+// Align paired-end FASTQs to CRAM using Sanger QC/PhiX/markdup workflow
 process ALIGN_FASTQ_TO_CRAM_SANGER_VERIFIED {
     tag "$sample_id"
     label 'bwa'
-    container 'quay.io/biocontainers/mulled-v2-fe8faa35dbf6dc65a0f7f5d4ea12e31a79f73e40:219b6c272b25e7e642ae3ff0bf0c5c81a5135ab4-0'
-    publishDir "${params.outdir}/aligned_sanger_crams", mode: 'copy', overwrite: true
+    publishDir "${params.outdir}/aligned_sanger_crams", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(r1), path(r2)
@@ -516,12 +558,11 @@ workflow RUN_FASTQ_TO_CRAM_SANGER_ALIGNMENT {
     crams = ALIGN_FASTQ_TO_CRAM_SANGER_VERIFIED.out.cram_and_index
 }
 
+// Download paired-end 1000 Genomes exome FASTQs from public S3 mirrors
 process DOWNLOAD_1KGP_FASTQS {
     tag "$sample_id"
-    cpus 2
-    memory '4 GB'
-    time '4h'
-    publishDir "${params.outdir}/downloaded_fastqs", mode: 'copy', overwrite: false
+    label 'pysam'
+    publishDir "${params.outdir}/downloaded_fastqs", mode: params.get('publish_dir_mode', 'copy'), overwrite: false
 
     input:
     tuple val(sample_id), val(run_accession), val(r1_url), val(r2_url)

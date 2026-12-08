@@ -11,31 +11,65 @@ the patient/sample ID, and annotates:
   4. FORMAT/QS_<CALLER>: Per-caller normalized quality scores.
   5. FORMAT/OQ_<CALLER>: Per-caller original raw quality scores (from FORMAT/OQ).
   6. FORMAT/OAS_<CALLER>: Per-caller original algorithm metric names (from FORMAT/OAS).
-  7. INFO/TOOLS & INFO/NUM_TOOLS: Summary caller names and count.
+  7. FORMAT/CN: Resolved copy-number state (when reported by supporting callers).
+  8. INFO/TOOLS & INFO/NUM_TOOLS: Summary caller names and count.
 """
 
 import argparse
 from collections import defaultdict
+import gzip
 import logging
 import os
 import re
 import sys
-import numpy as np
+import tempfile
 import pysam
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
+# Explicit 7-caller filename/token matching order (boundary-anchored to avoid sample-ID substring collisions)
 _CALLER_FILENAME_PATTERNS = [
-    ('CANOES',     re.compile(r'CANOES', re.IGNORECASE)),
-    ('CLAMMS',     re.compile(r'CLAMMS', re.IGNORECASE)),
-    ('XHMM',       re.compile(r'XHMM', re.IGNORECASE)),
-    ('GATK_GCNV',  re.compile(r'GCN[V]|GCNV|GATK', re.IGNORECASE)),
-    ('CNVKIT',     re.compile(r'CNVKit|CNVKIT', re.IGNORECASE)),
-    ('DRAGEN',     re.compile(r'DRAGEN|\.cnv\.vcf', re.IGNORECASE)),
-    ('EXOMEDEPTH', re.compile(r'EXOMEDEPTH', re.IGNORECASE)),
+    ('EXOMEDEPTH', re.compile(r'(?:^|[^A-Za-z0-9])EXOME[-_]?DEPTH(?:$|[^A-Za-z0-9])', re.IGNORECASE)),
+    ('GATK_GCNV',  re.compile(r'(?:^|[^A-Za-z0-9])(?:GATK[-_]?GCNV|GCNV|GATK)(?:$|[^A-Za-z0-9])', re.IGNORECASE)),
+    ('CANOES',     re.compile(r'(?:^|[^A-Za-z0-9])CANOES(?:$|[^A-Za-z0-9])', re.IGNORECASE)),
+    ('CLAMMS',     re.compile(r'(?:^|[^A-Za-z0-9])CLAMMS(?:$|[^A-Za-z0-9])', re.IGNORECASE)),
+    ('XHMM',       re.compile(r'(?:^|[^A-Za-z0-9])XHMM(?:$|[^A-Za-z0-9])', re.IGNORECASE)),
+    ('CNVKIT',     re.compile(r'(?:^|[^A-Za-z0-9])CNV[-_]?KIT(?:$|[^A-Za-z0-9])', re.IGNORECASE)),
+    ('DRAGEN',     re.compile(r'(?:^|[^A-Za-z0-9])DRAGEN(?:$|[^A-Za-z0-9])', re.IGNORECASE)),
 ]
 
-SUPPORTED_CALLERS = [name for name, _ in _CALLER_FILENAME_PATTERNS]
+SUPPORTED_CALLERS = [
+    'CANOES',
+    'CLAMMS',
+    'XHMM',
+    'GATK_GCNV',
+    'CNVKIT',
+    'DRAGEN',
+    'EXOMEDEPTH',
+]
+
+_STANDARD_QC_FILTERS = [
+    ("QC_CORRELATION_WARN", "Call identified in library with low autosomal depth correlation (r < 0.85)"),
+    ("QC_HIGH_DUPLICATION", "Call identified in library with elevated PCR duplication rate (>20%)"),
+    ("QC_LOW_DEPTH", "Call identified in library with suboptimal mean on-target read depth (<30x)"),
+    ("QC_LOW_BREADTH", "Call identified in library with low target breadth of coverage at >=10x (<75%)"),
+    ("QC_LOW_MAPPING", "Call identified in library with low high-quality read mapping rate (<95%)"),
+]
+
+
+# --- Shared CNV-Caller-Combiner error-handling & CNV_DEBUG=1 diagnostics ---
+try:
+    _bin_dir = str(__import__('pathlib').Path(__file__).resolve().parent)
+    if _bin_dir not in __import__('sys').path:
+        __import__('sys').path.insert(0, _bin_dir)
+    from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
+except Exception:
+    def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
+            __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
+    def _cnv_run_diag(fn, *_a, **_kw):
+        return fn() or 0
+# ---------------------------------------------------------------------------
 
 
 def parse_args():
@@ -48,7 +82,162 @@ def parse_args():
     parser.add_argument("--tool-vcfs", default="", help="Comma-separated list of caller=path or VCF paths.")
     parser.add_argument("--merger-mode", default="auto", choices=["auto", "survivor", "truvari"], help="Merger used.")
     parser.add_argument("--collapsed-vcf", default=None, help="Optional Truvari collapsed VCF (truvari collapse -c).")
+    parser.add_argument(
+        "--max-dist",
+        type=int,
+        default=1000,
+        help="Maximum breakpoint matching tolerance (bp) for SURVIVOR partner lookup (default: 1000).",
+    )
     return parser.parse_args()
+
+
+def _normalize_chrom(chrom):
+    c = str(chrom).strip()
+    return c[3:] if c.lower().startswith("chr") else c
+
+
+def _infer_caller(text):
+    if not text:
+        return None
+    s = str(text)
+    for caller, pat in _CALLER_FILENAME_PATTERNS:
+        if pat.search(s):
+            return caller
+    return None
+
+
+def _infer_callers(tool_val):
+    """Extract all canonical caller names from a tuple/list or comma/semicolon-delimited TOOL/TOOLS value."""
+    if tool_val is None:
+        return []
+    if isinstance(tool_val, (list, tuple)):
+        raw_tokens = []
+        for item in tool_val:
+            raw_tokens.extend(re.split(r'[,;|]+', str(item)))
+    else:
+        raw_tokens = re.split(r'[,;|]+', str(tool_val))
+    callers = []
+    seen = set()
+    for tok in raw_tokens:
+        c = _infer_caller(tok.strip())
+        if c and c not in seen:
+            seen.add(c)
+            callers.append(c)
+    return callers
+
+
+def _normalize_svtype(rec):
+    alts = rec.alts or ()
+    if len(alts) == 1:
+        a = alts[0].upper()
+        if "DEL" in a:
+            return "DEL"
+        if "DUP" in a:
+            return "DUP"
+    svt = safe_info_get(rec.info, "SVTYPE", "")
+    if isinstance(svt, (list, tuple)):
+        svt = svt[0] if svt else ""
+    s = str(svt).upper()
+    if "DEL" in s or "LOSS" in s:
+        return "DEL"
+    if "DUP" in s or "GAIN" in s:
+        return "DUP"
+    if len(alts) > 1:
+        # Resolve multi-allelic ALT from sample GT if available
+        for samp in rec.samples.values():
+            gt = samp.get("GT")
+            if gt:
+                called = next((g for g in gt if g is not None and g > 0), None)
+                if called is not None and 1 <= called <= len(alts):
+                    a = alts[called - 1].upper()
+                    if "DEL" in a:
+                        return "DEL"
+                    if "DUP" in a:
+                        return "DUP"
+    svlen = safe_info_get(rec.info, "SVLEN")
+    if svlen is not None:
+        if isinstance(svlen, (list, tuple)):
+            svlen = svlen[0] if svlen else None
+        try:
+            v = int(float(svlen))
+            if v < 0:
+                return "DEL"
+            if v > 0:
+                return "DUP"
+        except (ValueError, TypeError):
+            pass
+    return s if s else "CNV"
+
+
+def _resolve_rec_end(rec):
+    pos = rec.pos
+    rec_end = rec.stop
+    info_end = safe_info_get(rec.info, "END")
+    if info_end is not None:
+        try:
+            rec_end = int(info_end)
+        except (ValueError, TypeError):
+            pass
+    if rec_end <= pos:
+        svlen_val = safe_info_get(rec.info, "SVLEN")
+        if svlen_val is not None:
+            if isinstance(svlen_val, (list, tuple)):
+                svlen_val = svlen_val[0] if svlen_val else None
+            try:
+                rec_end = pos + abs(int(float(svlen_val)))
+            except (ValueError, TypeError):
+                pass
+    return max(pos + 1, int(rec_end))
+
+
+def _extract_cn(rec, sample=None):
+    """Extract integer copy number from FORMAT/CN, FORMAT/MLCN, INFO/CN, or INFO/MLCN."""
+    if sample is not None:
+        for tag in ("CN", "MLCN"):
+            if tag in sample and sample[tag] is not None:
+                val = sample[tag]
+                if isinstance(val, (list, tuple)):
+                    val = val[0] if val else None
+                try:
+                    return int(round(float(val)))
+                except (ValueError, TypeError):
+                    pass
+    for tag in ("CN", "MLCN"):
+        val = safe_info_get(rec.info, tag)
+        if val is not None:
+            if isinstance(val, (list, tuple)):
+                val = val[0] if val else None
+            try:
+                return int(round(float(val)))
+            except (ValueError, TypeError):
+                pass
+    return None
+
+
+def _has_alt_gt(gt):
+    if not gt:
+        return False
+    return any(a is not None and a > 0 for a in gt)
+
+
+def _derive_diploid_gt(svtype, cn_candidates, gt_candidates):
+    """
+    Derive biologically accurate diploid genotype (0/1 vs 1/1) from copy number
+    (CN/MLCN) first, falling back to observed diploid genotypes without hardcoding (0, 1).
+    """
+    valid_cns = [c for c in cn_candidates if c is not None]
+    if valid_cns:
+        # Prefer consensus/first reported CN: CN=0 (hom DEL) or CN>=4 (hom DUP) -> 1/1
+        cn_val = valid_cns[0]
+        if cn_val == 0 or (svtype == "DUP" and cn_val >= 4) or (svtype != "DEL" and cn_val >= 4):
+            return (1, 1), cn_val
+        if cn_val in (1, 3):
+            return (0, 1), cn_val
+        # If CN=2 on a sex chromosome DUP or ambiguous state, fall through to observed GT
+    for gt in gt_candidates:
+        if gt and len(gt) >= 2 and all(a is not None and a > 0 for a in gt[:2]):
+            return (1, 1), (valid_cns[0] if valid_cns else None)
+    return (0, 1), (valid_cns[0] if valid_cns else None)
 
 
 def parse_tool_vcfs(tool_vcfs_arg):
@@ -61,14 +250,14 @@ def parse_tool_vcfs(tool_vcfs_arg):
         if "=" in token:
             k, v = token.split("=", 1)
             k_upper = k.strip().upper().replace("-", "_")
+            if k_upper in ("GATK", "GCNV"):
+                k_upper = "GATK_GCNV"
             res[k_upper] = v.strip()
         else:
-            # Infer caller from path
             v = token.strip()
-            for caller, pat in _CALLER_FILENAME_PATTERNS:
-                if pat.search(v):
-                    res[caller] = v
-                    break
+            caller = _infer_caller(os.path.basename(v)) or _infer_caller(v)
+            if caller:
+                res[caller] = v
     return res
 
 
@@ -86,11 +275,7 @@ def caller_order_from_survivor_header(vcf_header):
     order = []
     for idx in sorted(sample_entries):
         fpath = sample_entries[idx]
-        name = f"TOOL_{idx}"
-        for caller, pat in _CALLER_FILENAME_PATTERNS:
-            if pat.search(fpath):
-                name = caller
-                break
+        name = _infer_caller(os.path.basename(fpath)) or _infer_caller(fpath) or f"TOOL_{idx}"
         order.append(name)
     return order
 
@@ -115,306 +300,620 @@ def safe_info_get(info, key, default=None):
         return default
 
 
-def build_matchid_caller_map(collapsed_vcf_path):
-    if not collapsed_vcf_path or not os.path.exists(collapsed_vcf_path):
-        return {}
-    matchid_map = defaultdict(set)
-    vcf = pysam.VariantFile(collapsed_vcf_path)
-    if 'MatchId' not in vcf.header.info:
-        vcf.close()
-        return {}
-    for rec in vcf:
-        m_id = safe_info_get(rec.info, 'MatchId')
-        if m_id is None:
-            continue
-        tool_val = safe_info_get(rec.info, 'TOOL', safe_info_get(rec.info, 'TOOLS', ''))
-        matched_caller = None
-        for caller, pat in _CALLER_FILENAME_PATTERNS:
-            if pat.search(str(tool_val)):
-                matched_caller = caller
-                break
-        if matched_caller:
-            if isinstance(m_id, (tuple, list)):
-                for single_id in m_id:
-                    matchid_map[int(float(single_id))].add(matched_caller)
-            else:
-                matchid_map[int(float(m_id))].add(matched_caller)
-    vcf.close()
-    return matchid_map
+def _extract_id_keys(raw_id):
+    """Normalise Truvari CollapseId / MatchId values to canonical string keys without tuple-splitting collisions."""
+    if raw_id is None:
+        return []
+    if isinstance(raw_id, (tuple, list)):
+        parts = [str(item).strip() for item in raw_id if item is not None and str(item).strip() not in ("", ".")]
+        if not parts:
+            return []
+        # Truvari v4/v5 MatchId is a 2-element (chunk, idx) integer tuple -> join into single "chunk.idx" key
+        if len(parts) >= 2 and all(re.fullmatch(r"-?\d+", p) for p in parts):
+            return [".".join(parts)]
+        return parts
+    s = str(raw_id).strip()
+    return [s] if (s and s != ".") else []
+
+
+def _is_gzip_file(filepath):
+    try:
+        with open(filepath, "rb") as fh:
+            return fh.read(2) == b"\x1f\x8b"
+    except OSError:
+        return filepath.endswith(".gz")
 
 
 def sanitize_and_clean_vcf(filepath):
-    """Remove empty lines and sanitize malformed FORMAT/sample columns (e.g. SURVIVOR haploid genotype bugs)."""
+    """
+    Remove empty lines and sanitize malformed FORMAT/sample columns (e.g., SURVIVOR
+    haploid genotype offset bug) into a fresh local temporary VCF file WITHOUT ever
+    mutating the input file or Nextflow staged symlink in-place.
+
+    Returns:
+        Tuple[str, bool]: (path_to_clean_vcf, is_temporary_file)
+    """
     if not filepath or not os.path.exists(filepath):
-        return
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-        lines = []
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith("#"):
-                lines.append(raw_line)
-                continue
-            fields = raw_line.rstrip("\r\n").split("\t")
-            if len(fields) >= 10:
-                fmt_keys = fields[8].split(":")
-                n_keys = len(fmt_keys)
-                for s_idx in range(9, len(fields)):
-                    s_vals = fields[s_idx].split(":")
-                    if len(s_vals) != n_keys:
-                        # Handle SURVIVOR bug where haploid GT ('1:99') is copied as 3 chars ('1:9') splitting GT into two fields
-                        if len(s_vals) == n_keys + 1 and s_vals[0] in ("0", "1", ".") and s_vals[1].isdigit():
-                            gt = "./." if s_vals[0] == "." else f"{s_vals[0]}/{s_vals[0]}"
-                            s_vals = [gt] + s_vals[2:]
-                        elif len(s_vals) > n_keys:
-                            s_vals = s_vals[:n_keys]
-                        elif len(s_vals) < n_keys:
-                            s_vals = s_vals + ["."] * (n_keys - len(s_vals))
-                        fields[s_idx] = ":".join(s_vals)
-                lines.append("\t".join(fields) + "\n")
-            else:
-                lines.append(raw_line)
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.writelines(lines)
+        return filepath, False
+
+    opener = gzip.open if _is_gzip_file(filepath) else open
+    fd, tmp_path = tempfile.mkstemp(prefix="sanitized_", suffix=".vcf")
+    try:
+        with opener(filepath, "rt", encoding="utf-8", errors="replace") as fin, \
+             os.fdopen(fd, "w", encoding="utf-8") as fout:
+            for raw_line in fin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("#"):
+                    fout.write(raw_line if raw_line.endswith("\n") else raw_line + "\n")
+                    continue
+                fields = raw_line.rstrip("\r\n").split("\t")
+                if len(fields) >= 10:
+                    fmt_keys = fields[8].split(":")
+                    n_keys = len(fmt_keys)
+                    for s_idx in range(9, len(fields)):
+                        s_vals = fields[s_idx].split(":")
+                        if len(s_vals) != n_keys:
+                            # Handle SURVIVOR bug where haploid GT ('1:99' or '2:99') is sliced to 3 chars
+                            if len(s_vals) == n_keys + 1 and s_vals[0] in ("0", "1", "2", ".") and s_vals[1].isdigit():
+                                if s_vals[0] == ".":
+                                    gt = "./."
+                                elif s_vals[0] == "0":
+                                    gt = "0/0"
+                                else:
+                                    gt = "0/1"
+                                s_vals = [gt] + s_vals[2:]
+                            elif len(s_vals) > n_keys:
+                                s_vals = s_vals[:n_keys]
+                            elif len(s_vals) < n_keys:
+                                s_vals = s_vals + ["."] * (n_keys - len(s_vals))
+                            fields[s_idx] = ":".join(s_vals)
+                    fout.write("\t".join(fields) + "\n")
+                else:
+                    fout.write(raw_line if raw_line.endswith("\n") else raw_line + "\n")
+        return tmp_path, True
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def build_matchid_caller_map(collapsed_vcf_path):
+    """Map Truvari MatchId/CollapseId string keys in *_truvari_collapsed.vcf to supporting callers, scores & metadata."""
+    if not collapsed_vcf_path or not os.path.exists(collapsed_vcf_path):
+        return {}, {}, {}
+    matchid_map = defaultdict(set)
+    matchid_scores = defaultdict(dict)
+    matchid_meta = defaultdict(lambda: {"gts": [], "cns": [], "filters": set(), "omega": None, "qc_tier": None})
+    vcf = pysam.VariantFile(collapsed_vcf_path)
+    has_match = 'MatchId' in vcf.header.info
+    has_collapse = 'CollapseId' in vcf.header.info
+    if not has_match and not has_collapse:
+        vcf.close()
+        return {}, {}, {}
+    for rec in vcf:
+        # Prioritize CollapseId first (shared cluster ID in Truvari v5 --debug), matching main() lookup order;
+        # fall back to MatchId only when CollapseId is absent (D2-01).
+        raw_id = safe_info_get(rec.info, 'CollapseId') if has_collapse else None
+        if raw_id is None and has_match:
+            raw_id = safe_info_get(rec.info, 'MatchId')
+        keys = _extract_id_keys(raw_id)
+        if not keys:
+            continue
+        tool_val = safe_info_get(rec.info, 'TOOL', safe_info_get(rec.info, 'TOOLS', ''))
+        matched_callers = _infer_callers(tool_val)
+        rec_qual = float(rec.qual) if rec.qual is not None else None
+        rec_oq, rec_oas = None, None
+        rec_omega, rec_qc_tier = None, None
+        rec_gts, rec_cns = [], []
+        rec_filters = {f for f in rec.filter.keys() if f not in ("PASS", ".")}
+
+        for s_sample in rec.samples.values():
+            gt = s_sample.get("GT")
+            if _has_alt_gt(gt):
+                rec_gts.append(gt)
+            cn_val = _extract_cn(rec, s_sample)
+            if cn_val is not None:
+                rec_cns.append(cn_val)
+            if "OQ" in s_sample and s_sample["OQ"] is not None:
+                try:
+                    rec_oq = float(s_sample["OQ"])
+                except Exception:
+                    pass
+            if "OAS" in s_sample and s_sample["OAS"] is not None:
+                rec_oas = str(s_sample["OAS"])
+            if "OMEGA" in s_sample and s_sample["OMEGA"] is not None:
+                try:
+                    rec_omega = float(s_sample["OMEGA"])
+                except Exception:
+                    pass
+            if "QC_TIER" in s_sample and s_sample["QC_TIER"] is not None:
+                try:
+                    rec_qc_tier = int(s_sample["QC_TIER"])
+                except Exception:
+                    pass
+
+        for key in keys:
+            meta = matchid_meta[key]
+            meta["gts"].extend(rec_gts)
+            meta["cns"].extend(rec_cns)
+            meta["filters"].update(rec_filters)
+            if rec_omega is not None and meta["omega"] is None:
+                meta["omega"] = rec_omega
+            if rec_qc_tier is not None and meta["qc_tier"] is None:
+                meta["qc_tier"] = rec_qc_tier
+            for matched_caller in matched_callers:
+                matchid_map[key].add(matched_caller)
+                prev = matchid_scores[key].get(matched_caller)
+                if prev is None or (rec_qual is not None and (prev[0] is None or rec_qual > prev[0])):
+                    matchid_scores[key][matched_caller] = (rec_qual, rec_oq, rec_oas)
+    vcf.close()
+    return matchid_map, matchid_scores, matchid_meta
+
+
+def load_tool_vcf_index(tool_vcfs):
+    """
+    Sequentially pre-load per-caller VCF records into an in-memory per-(chrom, svtype)
+    index so partner quality/metadata lookup works with ZERO .tbi index dependency.
+    """
+    tool_index = {}
+    extra_filters = {}
+    for c_name, c_path in tool_vcfs.items():
+        if not os.path.exists(c_path):
+            continue
+        by_key = defaultdict(list)
+        try:
+            with pysam.VariantFile(c_path) as t_vcf:
+                for f_name, f_rec in t_vcf.header.filters.items():
+                    if f_name not in ("PASS", ".") and f_name not in extra_filters:
+                        f_desc = getattr(f_rec, "description", None)
+                        if not f_desc and hasattr(f_rec, "get"):
+                            f_desc = f_rec.get("Description")
+                        extra_filters[f_name] = str(f_desc).strip('"') if f_desc else f_name
+                for m_rec in t_vcf:
+                    chrom_norm = _normalize_chrom(m_rec.chrom)
+                    pos = m_rec.pos
+                    end = _resolve_rec_end(m_rec)
+                    svtype = _normalize_svtype(m_rec)
+                    qual = float(m_rec.qual) if m_rec.qual is not None else None
+                    oq, oas, omega, qc_tier, cn_val, gt_val = None, None, None, None, None, None
+                    for s_sample in m_rec.samples.values():
+                        gt = s_sample.get("GT")
+                        if _has_alt_gt(gt):
+                            gt_val = gt
+                        if cn_val is None:
+                            cn_val = _extract_cn(m_rec, s_sample)
+                        if "OQ" in s_sample and s_sample["OQ"] is not None:
+                            try:
+                                oq = float(s_sample["OQ"])
+                            except Exception:
+                                pass
+                        if "OAS" in s_sample and s_sample["OAS"] is not None:
+                            oas = str(s_sample["OAS"])
+                        if "OMEGA" in s_sample and s_sample["OMEGA"] is not None:
+                            try:
+                                omega = float(s_sample["OMEGA"])
+                            except Exception:
+                                pass
+                        if "QC_TIER" in s_sample and s_sample["QC_TIER"] is not None:
+                            try:
+                                qc_tier = int(s_sample["QC_TIER"])
+                            except Exception:
+                                pass
+                    if cn_val is None:
+                        cn_val = _extract_cn(m_rec, None)
+                    rec_filters = [f for f in m_rec.filter.keys() if f not in ("PASS", ".")]
+                    entry = {
+                        "pos": pos,
+                        "end": end,
+                        "svtype": svtype,
+                        "qual": qual,
+                        "oq": oq,
+                        "oas": oas,
+                        "omega": omega,
+                        "qc_tier": qc_tier,
+                        "cn": cn_val,
+                        "gt": gt_val,
+                        "filters": rec_filters,
+                    }
+                    by_key[(chrom_norm, svtype)].append(entry)
+                    by_key[(chrom_norm, "*")].append(entry)
+            tool_index[c_name] = by_key
+        except Exception as e:
+            logging.warning(f"Could not read tool VCF {c_path}: {e}")
+    return tool_index, extra_filters
+
+
+def find_best_tool_match(tool_index, c_name, chrom_norm, pos, end, svtype, max_dist=1000):
+    """
+    Match a merged CNV against a caller's in-memory interval index strictly by SVTYPE
+    (when known), selecting the partner with highest bilateral reciprocal overlap and
+    closest breakpoint proximity within max(max_dist, 1000) bp.
+    """
+    by_key = tool_index.get(c_name)
+    if not by_key:
+        return None
+    if svtype in ("DEL", "DUP"):
+        candidates = by_key.get((chrom_norm, svtype), [])
+    else:
+        candidates = by_key.get((chrom_norm, "*"), [])
+    if not candidates:
+        return None
+
+    tol = max(1000, int(max_dist))
+    q_len = max(1, end - pos)
+    best = None
+    best_rank = None
+    for cand in candidates:
+        c_pos = cand["pos"]
+        c_end = cand["end"]
+        c_len = max(1, c_end - c_pos)
+        ovl = max(0, min(end, c_end) - max(pos, c_pos))
+        dist_start = abs(c_pos - pos)
+        dist_end = abs(c_end - end)
+        if ovl <= 0 and (dist_start > tol or dist_end > tol):
+            continue
+        ro = min(ovl / q_len, ovl / c_len) if ovl > 0 else 0.0
+        # Require either meaningful overlap or breakpoint proximity within tolerance
+        if ro <= 0.0 and (dist_start > tol or dist_end > tol):
+            continue
+        rank = (1 if ovl > 0 else 0, round(ro, 6), -(dist_start + dist_end))
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best = cand
+    return best
 
 
 def main():
     args = parse_args()
     tool_vcfs = parse_tool_vcfs(args.tool_vcfs)
 
-    # Sanitize input VCFs against empty lines and malformed FORMAT/sample fields
-    sanitize_and_clean_vcf(args.input_vcf)
-    if args.collapsed_vcf:
-        sanitize_and_clean_vcf(args.collapsed_vcf)
+    temp_files = []
+    try:
+        clean_input_vcf, is_tmp_in = sanitize_and_clean_vcf(args.input_vcf)
+        if is_tmp_in:
+            temp_files.append(clean_input_vcf)
 
-    in_vcf = pysam.VariantFile(args.input_vcf)
+        clean_collapsed_vcf = args.collapsed_vcf
+        if args.collapsed_vcf:
+            clean_collapsed_vcf, is_tmp_col = sanitize_and_clean_vcf(args.collapsed_vcf)
+            if is_tmp_col:
+                temp_files.append(clean_collapsed_vcf)
 
-    # Determine merger mode
-    merger_mode = args.merger_mode
-    if merger_mode == "auto":
-        if "SUPP_VEC" in in_vcf.header.info:
-            merger_mode = "survivor"
-        elif "MatchId" in in_vcf.header.info:
-            merger_mode = "truvari"
+        in_vcf = pysam.VariantFile(clean_input_vcf)
+
+        # Determine merger mode
+        merger_mode = args.merger_mode
+        if merger_mode == "auto":
+            if "SUPP_VEC" in in_vcf.header.info:
+                merger_mode = "survivor"
+            elif "MatchId" in in_vcf.header.info or "CollapseId" in in_vcf.header.info:
+                merger_mode = "truvari"
+            else:
+                merger_mode = "survivor"
+
+        caller_order = caller_order_from_survivor_header(in_vcf.header)
+        if not caller_order:
+            caller_order = list(tool_vcfs.keys())
+
+        if merger_mode == "truvari":
+            matchid_caller_map, matchid_score_map, matchid_meta_map = build_matchid_caller_map(clean_collapsed_vcf)
         else:
-            merger_mode = "survivor"
+            matchid_caller_map, matchid_score_map, matchid_meta_map = {}, {}, {}
 
-    caller_order = caller_order_from_survivor_header(in_vcf.header)
-    if not caller_order:
-        caller_order = list(tool_vcfs.keys())
+        # Sequentially pre-load per-caller VCFs into memory (zero .tbi dependency)
+        tool_index, tool_filters = load_tool_vcf_index(tool_vcfs)
 
-    matchid_caller_map = build_matchid_caller_map(args.collapsed_vcf) if merger_mode == "truvari" else {}
+        # Build new header
+        new_header = pysam.VariantHeader()
+        for c in in_vcf.header.contigs.values():
+            if c.length is not None:
+                new_header.contigs.add(c.name, c.length)
+            else:
+                new_header.contigs.add(c.name)
 
-    # Open tool VCFs for quality score lookup
-    open_tools = {}
-    for c_name, c_path in tool_vcfs.items():
-        if os.path.exists(c_path):
-            try:
-                open_tools[c_name] = pysam.VariantFile(c_path)
-            except Exception as e:
-                logging.warning(f"Could not open tool VCF {c_path}: {e}")
+        # Copy ALT headers if present (pysam header.alts holds VariantHeaderRecord objects)
+        added_alts = set()
+        for alt_id, alt_rec in in_vcf.header.alts.items():
+            if alt_id not in added_alts and alt_id not in new_header.alts:
+                alt_desc = alt_rec.get("Description") if hasattr(alt_rec, "get") else getattr(alt_rec, "description", None)
+                desc_clean = str(alt_desc).strip('"').replace('"', "'") if alt_desc else str(alt_id)
+                new_header.add_meta("ALT", items=[("ID", str(alt_id)), ("Description", desc_clean)])
+                added_alts.add(alt_id)
 
-    # Build new header
-    new_header = pysam.VariantHeader()
-    # Copy contigs
-    for c in in_vcf.header.contigs.values():
-        new_header.contigs.add(c.name, c.length)
+        # Preserve existing FILTER headers + tool QC FILTER headers
+        for f_name, f_rec in in_vcf.header.filters.items():
+            if f_name not in new_header.filters:
+                f_desc = getattr(f_rec, "description", None)
+                if not f_desc and hasattr(f_rec, "get"):
+                    f_desc = f_rec.get("Description")
+                new_header.filters.add(f_name, None, None, str(f_desc).strip('"') if f_desc else f_name)
+        for f_name, f_desc in tool_filters.items():
+            if f_name not in new_header.filters:
+                new_header.filters.add(f_name, None, None, f_desc)
+        for f_name, f_desc in _STANDARD_QC_FILTERS:
+            if f_name not in new_header.filters:
+                new_header.filters.add(f_name, None, None, f_desc)
 
-    # Copy existing INFO headers except tools if already present
-    for info in in_vcf.header.info.values():
-        if info.name not in ["TOOLS", "NUM_TOOLS"]:
-            new_header.info.add(info.name, info.number, info.type, info.description)
+        # Copy existing INFO headers except TOOLS/NUM_TOOLS
+        for info in in_vcf.header.info.values():
+            if info.name not in ["TOOLS", "NUM_TOOLS"]:
+                new_header.info.add(info.name, info.number, info.type, info.description)
 
-    # Add INFO headers
-    new_header.info.add("TOOLS", ".", "String", "Names of callers supporting this CNV event in this sample")
-    new_header.info.add("NUM_TOOLS", 1, "Integer", "Number of callers agreeing on this event in this sample")
+        if "END" not in new_header.info:
+            new_header.info.add("END", 1, "Integer", "End position of the variant")
+        if "SVTYPE" not in new_header.info:
+            new_header.info.add("SVTYPE", 1, "String", "Type of structural variant")
+        if "SVLEN" not in new_header.info:
+            new_header.info.add("SVLEN", 1, "Integer", "Difference in length between REF and ALT alleles")
 
-    # Add FORMAT headers
-    new_header.formats.add("GT", 1, "String", "Genotype")
-    new_header.formats.add("TOOLS", ".", "String", "Names of callers supporting this CNV event in this sample")
-    new_header.formats.add("CONCORDANCE", 1, "Integer", "Number of callers agreeing on this event in this sample")
-    new_header.formats.add("QUAL_NORM", 1, "Float", "Maximum normalized quality score among supporting callers (0-1000 scale)")
-    new_header.formats.add("MEAN_QUAL_NORM", 1, "Float", "Mean normalized quality score across supporting callers (0-1000 scale)")
-    new_header.formats.add("BEST_TOOL", 1, "String", "Name of the strongest caller by normalized quality score")
-    new_header.formats.add("BEST_TOOL_RAW_SCORE", 1, "Float", "Raw pre-normalized quality score of the strongest caller")
-    new_header.formats.add("BEST_TOOL_METRIC", 1, "String", "Metric name of the strongest caller's raw score")
-    new_header.formats.add("OMEGA", 1, "Float", "Sample Library Integrity Attenuation Factor")
-    new_header.formats.add("QC_TIER", 1, "Integer", "Sample Library Diagnostic Quality Tier")
+        new_header.info.add("TOOLS", ".", "String", "Names of callers supporting this CNV event in this sample")
+        new_header.info.add("NUM_TOOLS", 1, "Integer", "Number of callers agreeing on this event in this sample")
 
-    for c_name in SUPPORTED_CALLERS:
-        new_header.formats.add(f"QS_{c_name}", 1, "Float", f"{c_name} normalized quality score (0-1000)")
-        new_header.formats.add(f"OQ_{c_name}", 1, "Float", f"{c_name} original raw quality score")
-        new_header.formats.add(f"OAS_{c_name}", 1, "String", f"{c_name} original algorithm metric name")
-
-    # Single unified sample column
-    new_header.samples.add(args.sample_id)
-
-    # Output VCF
-    out_mode = "wz" if args.output_vcf.endswith(".gz") else "w"
-    tmp_out = args.output_vcf if not args.output_vcf.endswith(".gz") else args.output_vcf.replace(".gz", ".tmp.vcf")
-    out_vcf = pysam.VariantFile(tmp_out, "w", header=new_header)
-
-    records_to_write = []
-    for rec in in_vcf:
-        chrom = rec.chrom
-        pos = rec.pos
-        end = rec.stop
-        info = rec.info
-
-        # 1. Resolve callers
-        supporting = []
-        if merger_mode == "survivor":
-            supp_vec = str(safe_info_get(info, "SUPP_VEC", "1"))
-            supporting = callers_from_supp_vec(supp_vec, caller_order)
-        elif merger_mode == "truvari":
-            # Check representative TOOL
-            tool_val = safe_info_get(info, "TOOL", safe_info_get(info, "TOOLS", ""))
-            for caller, pat in _CALLER_FILENAME_PATTERNS:
-                if pat.search(str(tool_val)):
-                    supporting.append(caller)
-                    break
-            # Check collapsed MatchId
-            m_id = safe_info_get(info, "MatchId")
-            if m_id is not None:
-                if isinstance(m_id, (tuple, list)):
-                    for single_id in m_id:
-                        supporting.extend(matchid_caller_map.get(int(float(single_id)), []))
-                else:
-                    supporting.extend(matchid_caller_map.get(int(float(m_id)), []))
-
-        # Deduplicate while preserving order
-        seen = set()
-        dedup_callers = []
-        for c in supporting:
-            if c not in seen:
-                seen.add(c)
-                dedup_callers.append(c)
-
-        if not dedup_callers:
-            dedup_callers = ["UNKNOWN"]
-
-        # 2. Extract per-caller quality scores
-        qual_norm_vals = {}
-        oq_vals = {}
-        oas_vals = {}
-        sample_omega = None
-        sample_qc_tier = None
-
-        for c_name in dedup_callers:
-            if c_name in open_tools:
-                t_vcf = open_tools[c_name]
-                if chrom in t_vcf.header.contigs:
-                    try:
-                        matches = list(t_vcf.fetch(chrom, max(0, pos - 20), pos + 20))
-                        if matches:
-                            m_rec = matches[0]
-                            if m_rec.qual is not None:
-                                qual_norm_vals[c_name] = float(m_rec.qual)
-                            # Check FORMAT in matched record
-                            for s_sample in m_rec.samples.values():
-                                if "OQ" in s_sample and s_sample["OQ"] is not None:
-                                    oq_vals[c_name] = float(s_sample["OQ"])
-                                if "OAS" in s_sample and s_sample["OAS"] is not None:
-                                    oas_vals[c_name] = str(s_sample["OAS"])
-                                if "OMEGA" in s_sample and s_sample["OMEGA"] is not None:
-                                    sample_omega = float(s_sample["OMEGA"])
-                                if "QC_TIER" in s_sample and s_sample["QC_TIER"] is not None:
-                                    sample_qc_tier = int(s_sample["QC_TIER"])
-                    except Exception:
-                        pass
-
-        if qual_norm_vals:
-            best_tool = max(qual_norm_vals.keys(), key=lambda k: qual_norm_vals[k])
-            max_qual_norm = qual_norm_vals[best_tool]
-            mean_qual_norm = sum(qual_norm_vals.values()) / len(qual_norm_vals)
-            best_tool_raw = oq_vals.get(best_tool)
-            best_tool_metric = oas_vals.get(best_tool, "")
-        else:
-            best_tool = dedup_callers[0] if dedup_callers else "UNKNOWN"
-            max_qual_norm = float(rec.qual) if rec.qual is not None else 100.0
-            mean_qual_norm = max_qual_norm
-            best_tool_raw = None
-            best_tool_metric = ""
-
-        # 3. Create new record
-        new_rec = new_header.new_record()
-        new_rec.chrom = chrom
-        new_rec.pos = pos
-        # Explicitly set stop to prevent pysam from defaulting stop=pos (which collapses END to POS)
-        rec_end = int(info.get("END", end)) if "END" in info else end
-        if rec_end == pos and "SVLEN" in info:
-            svlen_val = info.get("SVLEN")
-            if isinstance(svlen_val, (list, tuple)):
-                svlen_val = svlen_val[0]
-            rec_end = pos + abs(int(svlen_val))
-        new_rec.stop = max(pos + 1, rec_end)
-        new_rec.id = rec.id
-        new_rec.ref = rec.ref
-        new_rec.alts = rec.alts
-        new_rec.qual = max_qual_norm
-        new_rec.filter.add("PASS")
-
-        # Copy existing info fields
-        for k, v in info.items():
-            if k in new_header.info and k not in ["TOOLS", "NUM_TOOLS"]:
-                try:
-                    new_rec.info[k] = v
-                except Exception:
-                    pass
-
-        # Set INFO fields
-        new_rec.info["TOOLS"] = ",".join(dedup_callers)
-        new_rec.info["NUM_TOOLS"] = len(dedup_callers)
-
-        # Set single SAMPLE FORMAT fields
-        sample = new_rec.samples[args.sample_id]
-        sample["GT"] = (0, 1)
-        sample["TOOLS"] = ",".join(dedup_callers)
-        sample["CONCORDANCE"] = len(dedup_callers)
-        sample["QUAL_NORM"] = round(max_qual_norm, 2)
-        sample["MEAN_QUAL_NORM"] = round(mean_qual_norm, 2)
-        sample["BEST_TOOL"] = best_tool
-        if best_tool_raw is not None:
-            sample["BEST_TOOL_RAW_SCORE"] = round(float(best_tool_raw), 2)
-        if best_tool_metric:
-            sample["BEST_TOOL_METRIC"] = best_tool_metric
-        if sample_omega is not None:
-            sample["OMEGA"] = round(float(sample_omega), 3)
-        if sample_qc_tier is not None:
-            sample["QC_TIER"] = int(sample_qc_tier)
+        # Add FORMAT headers
+        new_header.formats.add("GT", 1, "String", "Genotype")
+        new_header.formats.add("CN", 1, "Integer", "Copy number state inferred from supporting callers")
+        new_header.formats.add("TOOLS", ".", "String", "Names of callers supporting this CNV event in this sample")
+        new_header.formats.add("CONCORDANCE", 1, "Integer", "Number of callers agreeing on this event in this sample")
+        new_header.formats.add("QUAL_NORM", 1, "Float", "Maximum normalized quality score among supporting callers (0-1000 scale)")
+        new_header.formats.add("MEAN_QUAL_NORM", 1, "Float", "Mean normalized quality score across supporting callers (0-1000 scale)")
+        new_header.formats.add("BEST_TOOL", 1, "String", "Name of the strongest caller by normalized quality score")
+        new_header.formats.add("BEST_TOOL_RAW_SCORE", 1, "Float", "Raw pre-normalized quality score of the strongest caller")
+        new_header.formats.add("BEST_TOOL_METRIC", 1, "String", "Metric name of the strongest caller's raw score")
+        new_header.formats.add("OMEGA", 1, "Float", "Sample Library Integrity Attenuation Factor")
+        new_header.formats.add("QC_TIER", 1, "Integer", "Sample Library Diagnostic Quality Tier")
 
         for c_name in SUPPORTED_CALLERS:
-            if c_name in qual_norm_vals:
-                sample[f"QS_{c_name}"] = round(qual_norm_vals[c_name], 2)
-            if c_name in oq_vals:
-                sample[f"OQ_{c_name}"] = round(oq_vals[c_name], 2)
-            if c_name in oas_vals:
-                sample[f"OAS_{c_name}"] = oas_vals[c_name]
+            new_header.formats.add(f"QS_{c_name}", 1, "Float", f"{c_name} normalized quality score (0-1000)")
+            new_header.formats.add(f"OQ_{c_name}", 1, "Float", f"{c_name} original raw quality score")
+            new_header.formats.add(f"OAS_{c_name}", 1, "String", f"{c_name} original algorithm metric name")
 
-        records_to_write.append(new_rec)
+        # Single unified sample column
+        new_header.samples.add(args.sample_id)
 
-    in_vcf.close()
-    for t_vcf in open_tools.values():
-        t_vcf.close()
+        records_to_write = []
+        for rec in in_vcf:
+            chrom = rec.chrom
+            if chrom not in new_header.contigs:
+                new_header.contigs.add(chrom)
+            chrom_norm = _normalize_chrom(chrom)
+            pos = rec.pos
+            rec_end = _resolve_rec_end(rec)
+            info = rec.info
+            svtype = _normalize_svtype(rec)
 
-    # Sort records by contig order defined in header, then start position
-    contig_order = {name: i for i, name in enumerate(new_header.contigs)}
-    records_to_write.sort(key=lambda r: (contig_order.get(r.chrom, 999999), r.pos, r.stop))
+            # Guard against uncalled ref-only (GT=0 / 0/0 / ./.) records in Truvari single-sample mode
+            if merger_mode == "truvari" and len(rec.samples) > 0:
+                if not any(_has_alt_gt(s.get("GT")) for s in rec.samples.values()):
+                    continue
 
-    for r in records_to_write:
-        out_vcf.write(r)
-    out_vcf.close()
+            # 1. Resolve supporting callers
+            supporting = []
+            rep_caller = None
+            link_keys = []
+            if merger_mode == "survivor":
+                supp_vec = str(safe_info_get(info, "SUPP_VEC", "1"))
+                supporting = callers_from_supp_vec(supp_vec, caller_order)
+            elif merger_mode == "truvari":
+                tool_val = safe_info_get(info, "TOOL", safe_info_get(info, "TOOLS", ""))
+                rep_callers = _infer_callers(tool_val)
+                rep_caller = rep_callers[0] if rep_callers else None
+                supporting.extend(rep_callers)
+                c_id = safe_info_get(info, "CollapseId", safe_info_get(info, "MatchId"))
+                link_keys = _extract_id_keys(c_id)
+                for lk in link_keys:
+                    supporting.extend(sorted(matchid_caller_map.get(lk, ())))
 
-    # Compress and index if target is .gz
-    if args.output_vcf.endswith(".gz"):
-        pysam.tabix_compress(tmp_out, args.output_vcf, force=True)
-        pysam.tabix_index(args.output_vcf, preset="vcf", force=True)
-        if os.path.exists(tmp_out):
-            os.remove(tmp_out)
+            # Deduplicate while preserving order
+            seen = set()
+            dedup_callers = []
+            for c in supporting:
+                if c not in seen:
+                    seen.add(c)
+                    dedup_callers.append(c)
+            if not dedup_callers:
+                dedup_callers = ["UNKNOWN"]
 
-    logging.info(f"Wrote decorated intra-merged VCF with FORMAT/TOOLS to {args.output_vcf}")
+            # 2. Extract per-caller quality scores, genotypes, copy number & QC filters
+            qual_norm_vals = {}
+            oq_vals = {}
+            oas_vals = {}
+            sample_omega = None
+            sample_qc_tier = None
+            gt_candidates = []
+            cn_candidates = []
+            preserved_filters = {f for f in rec.filter.keys() if f not in ("PASS", ".")}
+
+            if merger_mode == "truvari":
+                if rep_caller and rec.qual is not None:
+                    qual_norm_vals[rep_caller] = float(rec.qual)
+                for s_sample in rec.samples.values():
+                    gt = s_sample.get("GT")
+                    if _has_alt_gt(gt):
+                        gt_candidates.append(gt)
+                    cn_val = _extract_cn(rec, s_sample)
+                    if cn_val is not None:
+                        cn_candidates.append(cn_val)
+                    if rep_caller and "OQ" in s_sample and s_sample["OQ"] is not None:
+                        try:
+                            oq_vals[rep_caller] = float(s_sample["OQ"])
+                        except Exception:
+                            pass
+                    if rep_caller and "OAS" in s_sample and s_sample["OAS"] is not None:
+                        oas_vals[rep_caller] = str(s_sample["OAS"])
+                    if "OMEGA" in s_sample and s_sample["OMEGA"] is not None:
+                        try:
+                            sample_omega = float(s_sample["OMEGA"])
+                        except Exception:
+                            pass
+                    if "QC_TIER" in s_sample and s_sample["QC_TIER"] is not None:
+                        try:
+                            sample_qc_tier = int(s_sample["QC_TIER"])
+                        except Exception:
+                            pass
+                for lk in link_keys:
+                    for c_partner, (p_qual, p_oq, p_oas) in matchid_score_map.get(lk, {}).items():
+                        if p_qual is not None and c_partner not in qual_norm_vals:
+                            qual_norm_vals[c_partner] = p_qual
+                        if p_oq is not None and c_partner not in oq_vals:
+                            oq_vals[c_partner] = p_oq
+                        if p_oas and c_partner not in oas_vals:
+                            oas_vals[c_partner] = p_oas
+                    meta = matchid_meta_map.get(lk)
+                    if meta:
+                        gt_candidates.extend(meta["gts"])
+                        cn_candidates.extend(meta["cns"])
+                        preserved_filters.update(meta["filters"])
+                        if sample_omega is None and meta["omega"] is not None:
+                            sample_omega = meta["omega"]
+                        if sample_qc_tier is None and meta["qc_tier"] is not None:
+                            sample_qc_tier = meta["qc_tier"]
+            else:
+                # SURVIVOR input record sample columns may still hold GT/CN
+                for s_sample in rec.samples.values():
+                    gt = s_sample.get("GT")
+                    if _has_alt_gt(gt):
+                        gt_candidates.append(gt)
+                    cn_val = _extract_cn(rec, s_sample)
+                    if cn_val is not None:
+                        cn_candidates.append(cn_val)
+
+            # In-memory index-free partner lookup across --tool-vcfs (SVTYPE + RO + proximity)
+            for c_name in dedup_callers:
+                if c_name in tool_index:
+                    match = find_best_tool_match(
+                        tool_index, c_name, chrom_norm, pos, rec_end, svtype, max_dist=args.max_dist
+                    )
+                    if match is not None:
+                        if match["qual"] is not None and c_name not in qual_norm_vals:
+                            qual_norm_vals[c_name] = match["qual"]
+                        if match["oq"] is not None and c_name not in oq_vals:
+                            oq_vals[c_name] = match["oq"]
+                        if match["oas"] and c_name not in oas_vals:
+                            oas_vals[c_name] = match["oas"]
+                        if match["omega"] is not None and sample_omega is None:
+                            sample_omega = match["omega"]
+                        if match["qc_tier"] is not None and sample_qc_tier is None:
+                            sample_qc_tier = match["qc_tier"]
+                        if match["cn"] is not None:
+                            cn_candidates.append(match["cn"])
+                        if match["gt"] is not None:
+                            gt_candidates.append(match["gt"])
+                        preserved_filters.update(match["filters"])
+
+            if qual_norm_vals:
+                best_tool = max(qual_norm_vals.keys(), key=lambda k: qual_norm_vals[k])
+                max_qual_norm = qual_norm_vals[best_tool]
+                mean_qual_norm = sum(qual_norm_vals.values()) / len(qual_norm_vals)
+                best_tool_raw = oq_vals.get(best_tool)
+                best_tool_metric = oas_vals.get(best_tool, "")
+            else:
+                best_tool = dedup_callers[0] if dedup_callers else "UNKNOWN"
+                # Never fabricate 100.0 when no quality score is available
+                max_qual_norm = float(rec.qual) if rec.qual is not None else None
+                mean_qual_norm = max_qual_norm
+                best_tool_raw = None
+                best_tool_metric = ""
+
+            resolved_gt, resolved_cn = _derive_diploid_gt(svtype, cn_candidates, gt_candidates)
+
+            # 3. Create unified output record (set stop AFTER pos/ref/alts so htslib never resets END)
+            new_rec = new_header.new_record()
+            new_rec.chrom = chrom
+            new_rec.pos = pos
+            new_rec.id = rec.id
+            new_rec.ref = rec.ref
+            new_rec.alts = rec.alts
+            new_rec.stop = rec_end
+            new_rec.qual = round(max_qual_norm, 2) if max_qual_norm is not None else None
+
+            # Preserve non-PASS QC_* and declared filters rather than unconditionally stamping PASS
+            added_filter = False
+            for f_name in sorted(preserved_filters):
+                if f_name in new_header.filters:
+                    new_rec.filter.add(f_name)
+                    added_filter = True
+            if not added_filter:
+                new_rec.filter.add("PASS")
+
+            # Copy existing INFO fields EXCLUDING END (so recovered new_rec.stop is never overwritten!)
+            for k, v in info.items():
+                if k in new_header.info and k not in ["END", "TOOLS", "NUM_TOOLS"]:
+                    try:
+                        new_rec.info[k] = v
+                    except Exception as _exc:
+                        _cnv_log_suppressed("annotate_intra_merged_vcf.py:info_copy", _exc)
+
+            # Ensure SVTYPE and signed SVLEN are consistent with recovered END (safe for Number=1 or Number=.)
+            if svtype in ("DEL", "DUP"):
+                svt_num = new_header.info["SVTYPE"].number
+                new_rec.info["SVTYPE"] = svtype if svt_num == 1 else (svtype,)
+                span = max(1, rec_end - pos)
+                svlen_val = -span if svtype == "DEL" else span
+                svlen_num = new_header.info["SVLEN"].number
+                new_rec.info["SVLEN"] = svlen_val if svlen_num == 1 else (svlen_val,)
+
+            new_rec.info["TOOLS"] = ",".join(dedup_callers)
+            new_rec.info["NUM_TOOLS"] = len(dedup_callers)
+
+            # Set single SAMPLE FORMAT fields
+            sample = new_rec.samples[args.sample_id]
+            sample["GT"] = resolved_gt
+            if resolved_cn is not None:
+                sample["CN"] = int(resolved_cn)
+            sample["TOOLS"] = ",".join(dedup_callers)
+            sample["CONCORDANCE"] = len(dedup_callers)
+            if max_qual_norm is not None:
+                sample["QUAL_NORM"] = round(max_qual_norm, 2)
+            if mean_qual_norm is not None:
+                sample["MEAN_QUAL_NORM"] = round(mean_qual_norm, 2)
+            sample["BEST_TOOL"] = best_tool
+            if best_tool_raw is not None:
+                sample["BEST_TOOL_RAW_SCORE"] = round(float(best_tool_raw), 2)
+            if best_tool_metric:
+                sample["BEST_TOOL_METRIC"] = best_tool_metric
+            if sample_omega is not None:
+                sample["OMEGA"] = round(float(sample_omega), 3)
+            if sample_qc_tier is not None:
+                sample["QC_TIER"] = int(sample_qc_tier)
+
+            for c_name in SUPPORTED_CALLERS:
+                if c_name in qual_norm_vals:
+                    sample[f"QS_{c_name}"] = round(qual_norm_vals[c_name], 2)
+                if c_name in oq_vals:
+                    sample[f"OQ_{c_name}"] = round(oq_vals[c_name], 2)
+                if c_name in oas_vals:
+                    sample[f"OAS_{c_name}"] = oas_vals[c_name]
+
+            records_to_write.append(new_rec)
+
+        in_vcf.close()
+
+        # Sort records by contig order defined in header, then start position
+        contig_order = {name: i for i, name in enumerate(new_header.contigs)}
+        records_to_write.sort(key=lambda r: (contig_order.get(r.chrom, 999999), r.pos, r.stop))
+
+        tmp_out = args.output_vcf if not args.output_vcf.endswith(".gz") else args.output_vcf.replace(".gz", ".tmp.vcf")
+        with pysam.VariantFile(tmp_out, "w", header=new_header) as out_vcf:
+            for r in records_to_write:
+                out_vcf.write(r)
+
+        if args.output_vcf.endswith(".gz"):
+            pysam.tabix_compress(tmp_out, args.output_vcf, force=True)
+            pysam.tabix_index(args.output_vcf, preset="vcf", force=True)
+            if os.path.exists(tmp_out):
+                os.remove(tmp_out)
+
+        logging.info(f"Wrote decorated intra-merged VCF with FORMAT/TOOLS to {args.output_vcf}")
+    finally:
+        for tf in temp_files:
+            if tf and os.path.exists(tf):
+                try:
+                    os.remove(tf)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":
-    main()
+    __import__("sys").exit(_cnv_run_diag(main, "annotate_intra_merged_vcf.py"))

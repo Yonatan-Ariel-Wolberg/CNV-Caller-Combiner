@@ -1,44 +1,55 @@
-# CLAMMS (Coverage Loss Automation for Microarray and Mass Sequencing)
+# CLAMMS (Copy Number Estimation using Lattice-Aligned Mixture Models)
 
-## 1. Methodology & Algorithm
-**CLAMMS** is an exome-optimized germline CNV calling algorithm designed to deliver high sensitivity and low false-discovery rates by leveraging pre-computed regional genomic features:
-* **Mappability Modeling**: Integrates 75 bp, 100 bp, or 150 bp read-length k-mer mappability tracks to account for repetitive genomic architecture, pseudogenes, and segmental duplications.
-* **Specialized Reference Models**: Constructs specialized baseline models for custom assay designs, adjusting target interval depths using Picard insert size metrics and regional GC composition.
-* **Window-Level Depth Normalization**: Normalizes coverage per interval against global coverage distributions, fitting mixture models to detect fractional copy number states.
-* **Multi-Allelic Resolution**: Resolves diploid and non-diploid copy numbers (including zero-copy deletions, single-copy deletions, normal diploid states, duplications, and high-copy amplifications).
+## Methodology
+**CLAMMS** (Packer et al., *Bioinformatics* 2016) is a scalable germline exome CNV caller designed to model both common and rare copy number variants across heterogeneous capture batches:
+* **Mappability & GC-Aware Windows**: Partitions captured targets into annotated windows incorporating reference GC fraction and k-mer mappability tracks.
+* **7D Picard Reference-Panel Matching**: Computes per-sample alignment QC and insert-size metrics via Picard, then builds sex-stratified, sample-specific reference panels in R (`FNN` $k$-d tree nearest-neighbour matching) so each proband is compared against technically matched controls.
+* **Lattice-Aligned Finite Mixture Models**: Fits per-window expected depth distributions across each sample's matched reference panel.
+* **HMM Segmentation & Genotyping**: Decodes homozygous deletions, heterozygous deletions, diploid states, and duplications with `Q_SOME` and `Q_EXACT` confidence scores.
 
 ---
 
-## 2. Nextflow Implementation & Processes
-The CLAMMS pipeline module is encapsulated in `modules/callers/modules-clamms.nf` and contains the following atomic processes:
+## Processes in this module
+Implemented in `modules/callers/modules-clamms.nf` (subworkflow `CLAMMS`):
 
-| Process | Container / Label | Function |
+| Process | Label | Function |
 | :--- | :--- | :--- |
-| `PREPARE_CLAMMS_BED` | `bedtools` | Generates standardized interval BED coordinates with annotated GC percentage and mappability scores. |
-| `CLAMMS_COVERAGE` | `clamms` | Computes target coverage per sample using BAM/CRAM alignments and specialized interval definitions. |
-| `CLAMMS_FIT_MODELS` | `clamms` | Fits statistical baseline coverage models across cohort samples, calculating expected per-window distributions. |
-| `CLAMMS_CALL_CNV` | `clamms` | Evaluates coverage deviations against fitted reference models, calling segment-level deletions and duplications. |
-| `FORMAT_CLAMMS_VCF` | `python` | Translates raw tabular CLAMMS CNV calls into standard VCF 4.2 format with `SVLEN`, `END`, and log-odds confidence metrics. |
-| `NORM_CLAMMS_FULL` | `python` | Standardizes raw CLAMMS quality scores to Phred-scale (0–99). |
+| `GENERATE_WINDOWS` | `clamms_bedtools` | Builds CLAMMS target windows annotated with GC content and mappability scores. |
+| `SAMTOOLS_DOC` | `clamms_bedtools` | Computes per-window read depth per sample from indexed BAMs. |
+| `NORMALIZE_DOC` | `clamms_bedtools` | Normalises per-sample window depth profiles against global coverage. |
+| `CREATE_PCA_DATA` | `clamms_bedtools` | Aggregates normalised coverage profiles for reference-panel selection. |
+| `GET_PICARD_QC_METRICS` | `picard` | Extracts Picard `CollectHsMetrics` / alignment summary metrics (1 CPU right-sized). |
+| `GET_PICARD_MEAN_INSERT_SIZE` | `picard` | Extracts Picard `CollectInsertSizeMetrics` insert-size statistics. |
+| `COMBINE_PICARD_QC_METRICS` | `picard` | Compiles cohort-wide `qcs_metrics` table across all samples. |
+| `CREATE_CUSTOM_REF_PANEL` | `R` | Builds sex-aware per-sample reference panel lists (`*.ref.panel.files.txt`) via `bin/custom_ref_panel.R`. |
+| `TRAIN_MODELS` | `clamms_bedtools` | Runs `$CLAMMS_DIR/fit_models` per sample reference panel (stripping `chr` prefixes internally). |
+| `CALL_CNVS` | `clamms_bedtools` | Runs `$CLAMMS_DIR/call_cnv` against the fitted models to detect sample CNVs. |
+| `COMBINE_CLAMMS_CNVS` | `clamms_bedtools` | Consolidates per-sample raw CLAMMS calls. |
+| `CONVERT_CLAMMS_TO_VCF` | `clamms_bedtools` | Converts raw CLAMMS tabular calls into standardised VCF 4.2 records (`Q_SOME`, `Q_EXACT`). |
 
 ---
 
-## 3. Inputs and Reference Requirements
-* **Alignments**: Coordinate-sorted, indexed BAM files (`.bam` + `.bai`).
-* **Target Intervals**: Target BED file defining captured exons.
-* **Reference Genome**: GRCh38/hg38 FASTA file with `.fai` index.
-* **Mappability Tracks**: Pre-computed BigWig/BED mappability files matching sequencing read length (e.g. 100 bp mappability).
-* **Insert Size Metrics**: Picard `CollectInsertSizeMetrics` tables per sample.
+## Required parameters
+* `workflow`: `clamms` (or invoked automatically within `local` / `full`)
+* `--samplesheet`: Tab-delimited cohort samplesheet (`sample_id`, `bam`, `bai`).
+* `--ref`: Reference genome FASTA and `.fai` index.
+* `--probes`: Capture target BED file.
+* `--mappability` (or CLAMMS mappability BED track): Pre-computed k-mer mappability track matching read length.
+* `--sexinfo`: Tab-delimited sample sex metadata file.
+* `--outdir`: Output directory.
+
+### Sexinfo file requirements
+The sexinfo file must be a tab-delimited file containing at least the `sample_id` column and the sex column.
+Valid values for sex are `M` (male) and `F` (female).
+The sexinfo file does not need to contain exactly the same set of IDs as samplesheet.tsv; extra IDs are ignored, but the sexinfo file must include all sample IDs present in the input samplesheet.
+
+### Quality filter parameters
+* `--clamms_q_some_min`: Minimum `Q_SOME` threshold (`balanced=50`, `high_precision=100`, `max_sensitivity=30`).
+* `--clamms_q_exact_del_min`: Minimum deletion `Q_EXACT` (`balanced=0.0`, `high_precision=0.5`, `max_sensitivity=-1.0`).
+* `--clamms_q_exact_dup_min`: Minimum duplication `Q_EXACT` (`balanced=-0.5`, `high_precision=-0.2`, `max_sensitivity=-1.0`).
 
 ---
 
-## 4. Key Parameters & Quality Thresholds
-* `params.filter_clamms_qscore`: Quality score threshold (default: `>= 30` in balanced mode).
-* `params.filter_clamms_probes`: Minimum number of supporting intervals (default: `>= 3`).
-* `params.filter_clamms_min_size`: Minimum CNV event length in base pairs (default: `1000 bp`).
-
----
-
-## 5. Output Files
-* `out_CLAMMS/raw/<SAMPLE_ID>.clamms.raw.vcf.gz`: Raw output VCF containing candidate calls.
-* `out_CLAMMS/filtered/<SAMPLE_ID>.clamms.filtered.vcf.gz`: Quality-filtered and normalized callset.
+## Output Files
+* `out_CLAMMS/<SAMPLE_ID>.clamms.vcf.gz` (+ `.tbi`): Standardised CLAMMS CNV VCFs.
+* `out_CLAMMS/qcs_metrics`: Combined Picard QC matrix used for $k$-d tree reference matching.

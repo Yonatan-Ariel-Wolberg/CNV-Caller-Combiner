@@ -1,0 +1,39 @@
+cff-version: 1.2.0
+message: "If you use CNV-Caller-Combiner in your research, please cite it using the metadata below."
+type: software
+title: "CNV-Caller-Combiner: A Portable Nextflow DSL2 Workflow for Multi-Caller Exome Copy Number Variation Discovery, CatBoost Prioritisation, and Clinical ACMG Interpretation"
+version: "1.0.0"
+date-released: "2026-12-03"
+license: MIT
+repository-code: "https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner"
+url: "https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner"
+authors:
+  - family-names: Wolberg
+    given-names: Yonatan Ariel
+    affiliation: "Division of Human Genetics, School of Pathology, Faculty of Health Sciences, University of the Witwatersrand, Johannesburg, South Africa"
+  - family-names: Lombard
+    given-names: Zané
+    affiliation: "Division of Human Genetics, School of Pathology, Faculty of Health Sciences, University of the Witwatersrand, Johannesburg, South Africa"
+  - family-names: Hazelhurst
+    given-names: Scott
+    affiliation: "Sydney Brenner Institute for Molecular Bioscience & School of Electrical and Information Engineering, University of the Witwatersrand, Johannesburg, South Africa"
+keywords:
+  - bioinformatics
+  - copy number variation
+  - CNV
+  - whole-exome sequencing
+  - Nextflow
+  - DSL2
+  - CatBoost
+  - machine learning
+  - clinical genomics
+  - ACMG
+  - pangenome
+abstract: >-
+  CNV-Caller-Combiner is a fully containerised, portable 2-Part, 8-Phase, 20-Stage Nextflow DSL2
+  pipeline that harmonises six local whole-exome CNV callers (CANOES, CLAMMS, CNVkit, ExomeDepth,
+  GATK-gCNV, XHMM), optional cloud Illumina DRAGEN, split-read breakpoint assembly (SvABA),
+  adjusted Lander-Waterman quality normalisation, geometric consensus merging (Truvari/SURVIVOR),
+  chromosome-agnostic CatBoost prioritisation, adaptive internal allele frequency filtering, dual
+  AnnotSV/ClassifyCNV ACMG/ClinGen scoring, and offline SeeNV/IGV clinical decision-support
+  visualisation.

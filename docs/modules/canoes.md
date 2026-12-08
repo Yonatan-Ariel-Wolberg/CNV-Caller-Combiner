@@ -1,46 +1,47 @@
-# CANOES (Calculated Armature for Novel Variant Occurrence in Exome Sequencing)
+# CANOES (Copy Number Estimation with a Negative Binomial Model from Exome Sequencing)
 
-## 1. Methodology & Algorithm
-**CANOES** is a read-depth based germline Copy Number Variation (CNV) caller specifically engineered for whole-exome sequencing (WES) data. Because WES targets discrete captured regions (exons) rather than uniform whole genomes, read counts exhibit severe target-to-target variance driven by GC content fluctuations, probe hybridization affinities, and regional mappability.
+## Methodology
+**CANOES** (Backenroth et al., *Nucleic Acids Research* 2014) is a read-depth-based germline Copy Number Variation (CNV) caller engineered for whole-exome sequencing (WES) data. Because WES captures discrete exons rather than uniform whole genomes, per-interval read counts exhibit substantial over-dispersion driven by GC content, probe length, and hybrid-capture kinetics.
 
-CANOES addresses this by modeling the read counts of each targeted interval across a cohort of samples using a **Negative Binomial distribution** coupled with a **Hidden Markov Model (HMM)**:
-* **Negative Binomial Modeling**: Accounts for the substantial over-dispersion inherent to next-generation sequencing count data (where variance exceeds the mean), which standard Poisson models underestimate.
-* **GC-Content & Depth Covariates**: Explicitly normalizes per-interval read counts against reference GC percentages and whole-sample global sequencing depth.
-* **Viterbi Decoding**: Leverages dynamic programming across genomic coordinates to identify contiguous runs of exons exhibiting copy loss (deletion: CN = 0 or 1) or copy gain (duplication: CN >= 3).
-* **Likelihood Calculations**: Assigns quality scores (MLCNV score) proportional to the log-likelihood difference between the CNV state and the normal diploid state.
+CANOES models discrete target read counts across a cohort using a **Negative Binomial distribution** coupled with a **Hidden Markov Model (HMM)**:
+* **Negative Binomial Dispersion**: Accounts for count over-dispersion ($\mathrm{Var}(Y) > \mathbb{E}[Y]$) via target-specific dispersion parameters $\phi_i$.
+* **GC-Content & Depth Covariates**: Fits expected read depth against target GC content, target length, and sample-level sequencing depth.
+* **Viterbi HMM Decoding**: Segments consecutive exons into copy-loss (CN0/CN1), diploid (CN2), and duplication (CN3+) states per chromosome.
+* **Likelihood Scoring**: Emits Phred-scaled likelihood confidence metrics (`Q_SOME`, `Q_EXACT`) comparing variant states against the diploid baseline.
 
 ---
 
-## 2. Nextflow Implementation & Processes
-The CANOES pipeline module is encapsulated in `modules/callers/modules-canoes.nf` and includes the following atomic processes:
+## Processes in this module
+Implemented in `modules/callers/modules-canoes.nf` (subworkflow `CANOES`):
 
-| Process | Container / Label | Function |
+| Process | Label | Function |
 | :--- | :--- | :--- |
-| `CALC_GC_CANOES` | `gatk` | Computes interval GC percentages per autosome (`chr1`-`chr22`) using `gatk AnnotateIntervals` on the reference FASTA. |
-| `BATCH_BAMS` | `canoes_R` | Splits cohort BAM lists into fixed-size batches (default: 100 BAMs) to optimize memory usage and prevent file descriptor limits. |
-| `CANOES_READS` | `bedtools` | Quantifies interval read depths in parallel batches across target BED intervals using `bedtools multicov`. |
-| `COMBINE_READS` | `samtools` | Concatenates batch-wise read depth tables into unified per-chromosome count matrices. |
-| `RUN_CANOES` | `canoes_R` | Executes the core CANOES R statistical package across samples and autosomes, fitting the negative binomial models and outputting raw CNV segments. |
-| `FORMAT_CANOES_VCF` | `python` | Converts tabular CANOES calls into standardized VCF 4.2 format, computing `SVLEN`, `END`, and Phred-scaled confidence scores. |
-| `BGZIP_SORT_INDEX_VCF` | `bcftools` | Sorts, bgzips, and indexes the resulting per-sample VCFs with `tabix`. |
+| `CALC_GC_CANOES` | `gatk` | Computes per-target GC content per chromosome via `gatk AnnotateIntervals`. |
+| `BATCH_BAMS` | `canoes_R` | Splits cohort BAM lists into fixed-size batches (`params.canoes_batch_size`, default `100`) to stay within OS file-descriptor limits. |
+| `GEN_READ_COUNTS` | `bedtools` | Quantifies target read counts in parallel per chromosome and BAM batch via `bedtools multicov`. |
+| `MERGE_READ_COUNTS` | `bedtools` | Combines batched read-count tables into unified per-chromosome cohort count matrices. |
+| `RUN_CANOES` | `canoes` | Executes `bin/run_canoes.R` per chromosome (with optional `params.reference_samples` gating) to call raw CNVs. |
+| `COMBINE_CANOES_CNVS` | `canoes` | Merges per-chromosome raw CANOES CSV tables into per-sample call files. |
+| `CONVERT_CANOES_TO_VCF` | `pysam` | Converts CANOES CSV records into standardised VCF 4.2 files with `SVTYPE`, `END`, `SVLEN`, `Q_SOME`, and `Q_EXACT`. |
+| `BGZIP_SORT_INDEX_VCF` | `bcftools` | Sorts, bgzips, and tabix-indexes per-sample VCFs for downstream filtering and merging. |
 
 ---
 
-## 3. Inputs and Reference Requirements
-* **Alignments**: Coordinate-sorted, indexed BAM files (`.bam` + `.bai`).
-* **Target Intervals**: Target BED file defining captured exons (3-column or 4-column BED format).
-* **Reference Genome**: GRCh38/hg38 FASTA file and companion `.fai` index.
-* **Cohort Size**: Recommended minimum cohort size of $\ge 15$ samples to provide sufficient statistical power for the negative binomial dispersion parameter estimation.
+## Required parameters
+* `workflow`: `canoes` (or invoked automatically within `local` / `full`)
+* `--samplesheet`: Tab-delimited cohort samplesheet (`sample_id`, `bam`, `bai`).
+* `--ref`: Reference genome FASTA (with companion `.fai` index).
+* `--probes` (or `--probes_bed` / `--targets`): Exome capture target BED file.
+* `--outdir`: Output directory.
+
+### Optional tuning & quality filter parameters
+* `--canoes_batch_size`: BAMs per `bedtools multicov` task (default: `100`; `small=50`, `medium=100`, `large=200`, `biobank=250`).
+* `--canoes_q_some_min`: Minimum `Q_SOME` threshold (`balanced=65`, `high_precision=80`, `max_sensitivity=50`).
+* `--canoes_min_size`: Minimum CNV length in bp (`balanced=500`, `high_precision=1000`, `max_sensitivity=0`).
+* `--reference_samples`: Optional file of QC-certified baseline sample IDs for asymmetric calling.
 
 ---
 
-## 4. Key Parameters & Quality Thresholds
-* `params.canoes_batch_size`: Batch size for parallel `bedtools multicov` execution (default: `100`).
-* `params.filter_canoes_qscore`: Phred-scaled quality score cutoff (default: `>= 30` in balanced mode).
-* `params.filter_canoes_probes`: Minimum number of targeted exons required to support a CNV event (default: `>= 3` probes).
-
----
-
-## 5. Output Files
-* `out_CANOES/raw/<SAMPLE_ID>.canoes.raw.vcf.gz`: Unfiltered VCF containing all candidate deletions and duplications.
-* `out_CANOES/filtered/<SAMPLE_ID>.canoes.filtered.vcf.gz`: Quality-gated VCF filtered by caller score and probe count.
+## Output Files
+* `out_CANOES/<SAMPLE_ID>.canoes.vcf.gz` (+ `.tbi`): Sorted, indexed CANOES CNV VCFs.
+* `out_CANOES/<CHR>/`: Per-chromosome GC tables and read-count matrices.

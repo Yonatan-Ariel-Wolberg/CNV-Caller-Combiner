@@ -3,9 +3,18 @@
 # SCRIPT: convert_sam_to_fastq_verified.sh
 # DESCRIPTION: Extracts paired-end FASTQ reads from text SAM with 10 forensic gates.
 # ==============================================================================
-set -euo pipefail
+# --- Shared CNV-Caller-Combiner Bash error trap & CNV_DEBUG=1 trace ---
+_CNV_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${_CNV_BIN_DIR}/lib/common_debug.sh" ]]; then
+    # shellcheck source=lib/common_debug.sh
+    source "${_CNV_BIN_DIR}/lib/common_debug.sh"
+    cnv_strict_mode
+else
+    set -Eeuo pipefail
+fi
+# ----------------------------------------------------------------------
 
-if [ "$#" -lt 4 ]; then
+if [ "$#" -lt 3 ]; then
     echo "Usage: $0 <in_sam> <out_r1_fastq> <out_r2_fastq> [threads]"
     exit 1
 fi

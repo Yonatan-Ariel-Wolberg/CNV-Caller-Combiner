@@ -36,32 +36,62 @@ KNOWN_ADAPTERS = {
 }
 
 def normalize_header(header_line: str) -> str:
-    """Normalizes FASTQ headers for mate comparison across Casava/NCBI formats."""
+    """Normalizes FASTQ headers for mate comparison across Casava/SRA/NCBI formats."""
     h = header_line.strip()
     if h.startswith('@'):
         h = h[1:]
-    # If format is "@SRR.../1" or "@SRR.../2"
-    if h.endswith('/1') or h.endswith('/2'):
-        return h[:-2].split()[0]
-    # If format is Illumina Casava 1.8+ "@INSTRUMENT:RUN:FLOWCELL:LANE:TILE:X:Y 1:N:0:INDEX"
-    parts = h.split()
-    return parts[0]
+    # Split whitespace FIRST so SRA headers like "@SRR12345.1/1 length=100" strip "/1" cleanly
+    read_id = h.split()[0] if h else ""
+    if read_id.endswith('/1') or read_id.endswith('/2'):
+        return read_id[:-2]
+    return read_id
 
 def detect_phred_scale(min_ascii: int, max_ascii: int) -> int:
     """
     Deduce Phred quality scale from min/max ASCII character values.
-    Sanger / Illumina 1.9+ (Phred+33): range typically 33 to 75 ('!' to 'K')
-    Solexa / Illumina 1.3-1.5 (Phred+64): range typically 64 to 105 ('@' to 'i')
+    Sanger / Illumina 1.9+ / NovaSeq / PacBio (Phred+33): ASCII 33..93 (Q0..Q60; modern Q42+ hits ASCII 75-83)
+    Solexa / Illumina 1.3-1.5 (Phred+64): ASCII 64..105 (typically max >= 95 and min >= 64)
     """
     if min_ascii < 59:
         return 33
-    if min_ascii >= 64 and max_ascii > 75:
+    # Modern Phred+33 NovaSeq/binned Q42-Q50 spans ASCII 75-83; only classify Phred+64 when max > 93
+    # (or min >= 66 and max > 85) so high-Q Phred+33 reads are never misclassified as Phred+64.
+    if min_ascii >= 64 and max_ascii > 93:
         return 64
-    # Default to 33 if ambiguous
     return 33
 
-def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000, 
-                      full_count: bool = False, min_q30: float = 70.0, 
+def is_gzip_file(path: str) -> bool:
+    """Detect gzip compression via RFC 1952 magic bytes (0x1f 0x8b)."""
+    with open(path, "rb") as fh:
+        return fh.read(2) == b"\x1f\x8b"
+
+
+def open_fastq_text(path: str):
+    """Open either gzip-compressed (.fastq.gz) or plain-text (.fastq) stream safely."""
+    if is_gzip_file(path):
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace"), True
+    return open(path, "rt", encoding="utf-8", errors="replace"), False
+
+
+def count_fastq_lines_safe(path: str) -> int:
+    """Count total lines in a plain or gzipped FASTQ file in pure Python (no shell invocation)."""
+    opener = gzip.open if is_gzip_file(path) else open
+    lines = 0
+    last_byte = b""
+    with opener(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            lines += chunk.count(b"\n")
+            last_byte = chunk[-1:]
+    if last_byte and last_byte != b"\n":
+        lines += 1
+    return lines
+
+
+def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
+                      full_count: bool = False, min_q30: float = 70.0,
                       max_adapter: float = 10.0, max_n_pct: float = 5.0):
     report = {
         "r1_path": r1_path,
@@ -86,15 +116,16 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
             return report
     report["gates_passed"].append("Gate 1: Physical input files exist and are non-empty")
 
-    # Gate 2: Gzip Stream Open & Magic Byte Verification
+    # Gate 2: Stream Open & Compression Magic Byte Detection (supports gzipped & plain FASTQ)
     try:
-        f1 = gzip.open(r1_path, 'rt', encoding='utf-8', errors='replace')
-        f2 = gzip.open(r2_path, 'rt', encoding='utf-8', errors='replace')
+        f1, r1_gz = open_fastq_text(r1_path)
+        f2, r2_gz = open_fastq_text(r2_path)
     except Exception as e:
-        report["gates_failed"].append(f"Gate 2: Gzip stream decompression failed: {e}")
+        report["gates_failed"].append(f"Gate 2: FASTQ stream open failed: {e}")
         report["status"] = "FAIL"
         return report
-    report["gates_passed"].append("Gate 2: Gzip stream container open verified")
+    fmt_desc = f"R1={'gzip' if r1_gz else 'plain'}, R2={'gzip' if r2_gz else 'plain'}"
+    report["gates_passed"].append(f"Gate 2: FASTQ stream container open verified ({fmt_desc})")
 
     # Stream Sampling & Forensic Inspection
     sampled_pairs = 0
@@ -102,7 +133,7 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
     r1_lengths = []
     r2_lengths = []
     base_counts = Counter()
-    qual_chars = []
+    qual_counts = Counter()
     adapter_hits = 0
 
     min_ascii = 127
@@ -113,6 +144,13 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
             # Read 4 lines per mate
             h1 = f1.readline()
             if not h1:
+                # Verify R2 also reached EOF (detect R2 trailing records when R1 ends early)
+                trailing_h2 = f2.readline()
+                if trailing_h2:
+                    report["gates_failed"].append(
+                        f"Gate 3: R1 reached EOF at pair index {sampled_pairs} while R2 still has trailing records"
+                    )
+                    report["status"] = "FAIL"
                 break
             s1 = f1.readline()
             p1 = f1.readline()
@@ -135,10 +173,14 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
                 break
 
             # Sequence & Quality length parity per record
-            s1_len = len(s1.strip())
-            q1_len = len(q1.strip())
-            s2_len = len(s2.strip())
-            q2_len = len(q2.strip())
+            s1_clean = s1.strip()
+            q1_clean = q1.strip()
+            s2_clean = s2.strip()
+            q2_clean = q2.strip()
+            s1_len = len(s1_clean)
+            q1_len = len(q1_clean)
+            s2_len = len(s2_clean)
+            q2_len = len(q2_clean)
 
             if s1_len != q1_len or s2_len != q2_len:
                 report["gates_failed"].append(f"Gate 3: Read length != Quality length at pair {sampled_pairs}")
@@ -156,20 +198,19 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
                 if mismatched_headers <= 5:
                     report["warnings"].append(f"Header desync: R1='{h1.strip()}' vs R2='{h2.strip()}' (normalized: '{id1}' vs '{id2}')")
 
-            # Nucleotide & GC composition
-            s_combined = (s1.strip() + s2.strip()).upper()
-            base_counts.update(s_combined)
+            # Nucleotide & GC composition (uppercase normalized)
+            s1_upper = s1_clean.upper()
+            s2_upper = s2_clean.upper()
+            base_counts.update(s1_upper + s2_upper)
 
-            # Phred ASCII min/max & Quality scores
-            q_combined = q1.strip() + q2.strip()
-            for ch in q_combined:
-                code = ord(ch)
-                if code < min_ascii: min_ascii = code
-                if code > max_ascii: max_ascii = code
+            # Phred ASCII histogram (O(1) memory across <=128 ASCII symbols)
+            q_combined = q1_clean + q2_clean
+            qual_counts.update(q_combined)
 
-            # Adapter read-through scan
+            # Case-insensitive adapter read-through scan
             for ad_seq in KNOWN_ADAPTERS.values():
-                if ad_seq[:12] in s1 or ad_seq[:12] in s2:
+                ad_kmer = ad_seq[:12]
+                if ad_kmer in s1_upper or ad_kmer in s2_upper:
                     adapter_hits += 1
                     break
 
@@ -196,17 +237,32 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
     else:
         report["gates_passed"].append("Gate 4: Mate-pair header synchronization 100% concordant")
 
-    # Phred Quality Scale
+    # Phred Quality Scale & Q20/Q30 Base Quality Yield
+    if qual_counts:
+        ascii_codes = [ord(ch) for ch in qual_counts]
+        min_ascii = min(ascii_codes)
+        max_ascii = max(ascii_codes)
     phred_scale = detect_phred_scale(min_ascii, max_ascii)
     report["metrics"]["phred_scale"] = phred_scale
     report["metrics"]["min_ascii"] = min_ascii
     report["metrics"]["max_ascii"] = max_ascii
     report["gates_passed"].append(f"Gate 5: Phred quality score encoding detected as Phred+{phred_scale} (ASCII range [{min_ascii}..{max_ascii}])")
 
-    # Quality Scores Q20 / Q30
     total_bases = sum(base_counts.values())
+    total_qual_bases = sum(qual_counts.values())
     q20_threshold = phred_scale + 20
     q30_threshold = phred_scale + 30
+    q20_bases = sum(cnt for ch, cnt in qual_counts.items() if ord(ch) >= q20_threshold)
+    q30_bases = sum(cnt for ch, cnt in qual_counts.items() if ord(ch) >= q30_threshold)
+    q20_pct = (q20_bases / total_qual_bases * 100.0) if total_qual_bases > 0 else 0.0
+    q30_pct = (q30_bases / total_qual_bases * 100.0) if total_qual_bases > 0 else 0.0
+    report["metrics"]["q20_percentage"] = round(q20_pct, 2)
+    report["metrics"]["q30_percentage"] = round(q30_pct, 2)
+    if q30_pct < min_q30:
+        report["gates_failed"].append(f"Gate 5b: Base quality Q30% below threshold: {q30_pct:.2f}% < {min_q30:.1f}% (Q20={q20_pct:.2f}%)")
+        report["status"] = "FAIL"
+    else:
+        report["gates_passed"].append(f"Gate 5b: Base quality yield verified: Q20={q20_pct:.2f}%, Q30={q30_pct:.2f}% (>= {min_q30:.1f}%)")
 
     # Read lengths
     avg_r1_len = sum(r1_lengths) / len(r1_lengths)
@@ -246,13 +302,10 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
         report["warnings"].append(f"High adapter contamination detected: {ad_pct:.2f}% reads contain adapter sequences (recommend pre-alignment trimming)")
     report["gates_passed"].append(f"Gate 9: Adapter read-through scan complete: {ad_pct:.2f}% adapter sequence prevalence")
 
-    # Optional Full Line Count Audit
+    # Optional Full Line Count Audit (pure Python, immune to shell injection & works on plain/gzip FASTQ)
     if full_count:
-        import subprocess
-        cmd1 = f"gzip -dc '{r1_path}' | wc -l"
-        cmd2 = f"gzip -dc '{r2_path}' | wc -l"
-        c1 = int(subprocess.check_output(cmd1, shell=True).decode().strip())
-        c2 = int(subprocess.check_output(cmd2, shell=True).decode().strip())
+        c1 = count_fastq_lines_safe(r1_path)
+        c2 = count_fastq_lines_safe(r2_path)
         report["metrics"]["total_r1_lines"] = c1
         report["metrics"]["total_r2_lines"] = c2
         report["metrics"]["total_reads"] = (c1 // 4) * 2
@@ -273,16 +326,18 @@ def main():
     parser.add_argument("r1", help="Path to R1 FASTQ (.fastq or .fastq.gz)")
     parser.add_argument("r2", help="Path to R2 FASTQ (.fastq or .fastq.gz)")
     parser.add_argument("--sample-size", type=int, default=50000, help="Number of read pairs to sample (default: 50,000)")
-    parser.add_argument("--full-count", action="store_true", help="Perform full line count across the complete gzip file")
+    parser.add_argument("--full-count", action="store_true", help="Perform full line count across the complete FASTQ file")
+    parser.add_argument("--min-q30", type=float, default=70.0, help="Minimum required Q30 base percentage (default: 70.0)")
     parser.add_argument("--json-out", help="Write forensic audit report to JSON file")
     parser.add_argument("--export-env", action="store_true", help="Print shell environment variable assignments for bash integration")
 
     args = parser.parse_args()
 
     report = audit_fastq_pairs(
-        args.r1, args.r2, 
-        sample_size=args.sample_size, 
-        full_count=args.full_count
+        args.r1, args.r2,
+        sample_size=args.sample_size,
+        full_count=args.full_count,
+        min_q30=args.min_q30
     )
 
     if args.json_out:
@@ -293,6 +348,8 @@ def main():
         m = report["metrics"]
         print(f'export FASTQ_QC_STATUS="{report["status"]}"')
         print(f'export FASTQ_PHRED_SCALE="{m.get("phred_scale", 33)}"')
+        print(f'export FASTQ_Q20_PCT="{m.get("q20_percentage", 0)}"')
+        print(f'export FASTQ_Q30_PCT="{m.get("q30_percentage", 0)}"')
         print(f'export FASTQ_READ_LEN_R1="{m.get("mean_read_length_r1", 0)}"')
         print(f'export FASTQ_READ_LEN_R2="{m.get("mean_read_length_r2", 0)}"')
         print(f'export FASTQ_GC_PCT="{m.get("gc_percentage", 0)}"')
