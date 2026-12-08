@@ -14,6 +14,8 @@
 #   - args[2]: Path to read counts matrix (e.g. `canoes_reads_new.txt`)
 #   - args[3]: Path to sample names file (one sample per line)
 #   - args[4]: (Optional) Number of CPU cores for parallelization. Default is 1.
+#   - args[5]: (Optional) Certified reference sample list (`NO_REF_SAMPLES_FILE` or path).
+#   - args[6]: (Optional) Max calls per chromosome before shunting to CNVs_fail.csv (default: 50; <=0 disables).
 #
 # Outputs:
 #   - <CHR>_CNVs_pass.csv: High-confidence CNV calls (few overall sample calls).
@@ -25,6 +27,19 @@
 
 ## LOAD THE REQUIRED PACKAGES - INSTALL IF MISSING!
 # Packages are checked and automatically installed from CRAN if missing.
+# --- Shared CNV-Caller-Combiner R diagnostics & stack-traceback handler ---
+local({
+    cmd_args <- commandArgs(trailingOnly = FALSE)
+    file_arg <- grep("^--file=", cmd_args, value = TRUE)
+    script_dir <- if (length(file_arg) > 0) dirname(sub("^--file=", "", file_arg[1])) else "."
+    lib_path <- file.path(script_dir, "lib", "r_error_handling.R")
+    if (file.exists(lib_path)) {
+        source(lib_path, local = FALSE)
+        cnv_init_r_diagnostics("run_canoes.R")
+    }
+})
+# --------------------------------------------------------------------------
+
 if(!require(nnls)){
     install.packages("nnls", dependencies=TRUE)
     library("nnls")
@@ -56,24 +71,43 @@ in.gc <- args[1]        # Path to target interval GC content file (e.g., chr1_gc
 in.reads <- args[2]     # Path to multicov read depth matrix (e.g., chr1_canoes_reads_new.txt)
 in.samples <- args[3]   # Path to newline-delimited sample names list
 num_cores <- if (length(args) >= 4) as.integer(args[4]) else 1  # CPU threads allocated by SLURM
+if (length(args) >= 5 && nchar(args[5]) > 0 && args[5] != "NO_REF_SAMPLES_FILE" && file.exists(args[5])) {
+    Sys.setenv(CANOES_REFERENCE_SAMPLES = normalizePath(args[5]))
+    cat(paste0("[CANOES Two-Tier] Enforcing certified reference pool from CLI argument: ", args[5], "\n"))
+}
+max_calls_per_chr <- if (length(args) >= 6 && nchar(args[6]) > 0) suppressWarnings(as.integer(args[6])) else 50L
+if (is.na(max_calls_per_chr)) {
+    stop(paste0("[CANOES ERROR] Invalid max_calls_per_chr argument '", args[6], "'; expected integer."))
+}
 
 ## STEP 2: LOAD GENOMIC COVERAGE AND TARGET COVARIATE DATA
 # Extract chromosome identifier from the reads filename by stripping the suffix
-chr <- gsub("_canoes_reads_new.txt", "", in.reads)
+chr <- gsub("_canoes_reads_new.txt", "", basename(in.reads))
 
 # Read the per-target GC percentage covariate (used to normalize hybridization bias)
-gc <- read.table(in.gc)$V2
+gc_df <- read.table(in.gc, sep="\t", header=FALSE, comment.char="", stringsAsFactors=FALSE)
+gc <- gc_df$V2
 
 # Read raw target depth counts (rows = target intervals, columns = chromosome, start, end, samples)
-canoes.reads <- read.table(in.reads)
+canoes.reads <- read.table(in.reads, sep="\t", header=FALSE, comment.char="", stringsAsFactors=FALSE)
 
 ## STEP 3: FORMAT SAMPLE HEADERS AND SEQUENTIAL TARGET INDICES
 # Scan sample names and assign explicit column headers to ensure correct matrix alignment
-sample.names <- scan(in.samples, what="", sep="\n")
+sample.names <- trimws(scan(in.samples, what="", sep="\n", quiet=TRUE))
+sample.names <- sample.names[nchar(sample.names) > 0]
+
+if (nrow(canoes.reads) != length(gc)) {
+    stop(sprintf("[CANOES] Target row count mismatch for %s: reads has %d rows, GC has %d rows",
+                 chr, nrow(canoes.reads), length(gc)))
+}
+if (ncol(canoes.reads) != 3 + length(sample.names)) {
+    stop(sprintf("[CANOES] Column count mismatch for %s: reads has %d columns, expected 3 + %d samples (%d)",
+                 chr, ncol(canoes.reads), length(sample.names), 3 + length(sample.names)))
+}
 names(canoes.reads) <- c("chromosome", "start", "end", sample.names)
 
 # Generate a continuous 1-based target index vector for HMM state tracking across the chromosome
-target <- seq(1, nrow(canoes.reads))
+target <- seq_len(nrow(canoes.reads))
 
 # Bind target indices and GC covariates to the front of the read counts matrix
 canoes.reads <- cbind(target, gc, canoes.reads)
@@ -107,8 +141,10 @@ results <- mclapply(1:length(sample.names), function(i) {
         # Execute the core HMM Viterbi decoding for the target sample
         pass_calls <- CallCNVs(sname, canoes.reads)
         
-        # Apply sample-level noise threshold gating (>= 50 calls on one chromosome = noisy library)
-        if (!is.null(pass_calls) && nrow(pass_calls) >= 50) {
+        # Apply sample-level noise threshold gating (>= max_calls_per_chr calls on one chromosome = noisy library; <=0 disables)
+        if (!is.null(pass_calls) && max_calls_per_chr > 0L && nrow(pass_calls) >= max_calls_per_chr) {
+            message(sprintf("[CANOES GATE] Shunting %d calls on %s for sample %s to CNVs_fail.csv (threshold >= %d; inspect for fragmented aneuploidy).",
+                            nrow(pass_calls), chr, sname, max_calls_per_chr))
             res$fail <- pass_calls
         } else {
             res$pass <- pass_calls
@@ -134,9 +170,18 @@ for (i in 1:length(sample.names)){
 cat("[CANOES] Completed CNV calling phase.\n")
 
 ## STEP 6: AGGREGATE RESULTS, EMIT CSV CANDIDATES, AND SERIALIZE SESSION
-# Combine individual sample results into unified cohort-level data frames
-xcnvs.pass <- do.call('rbind', xcnv.pass)
-xcnvs.fail <- do.call('rbind', xcnv.fail)
+# Combine individual sample results into unified cohort-level data frames with guaranteed canonical column order
+empty_cnvs <- data.frame(
+    SAMPLE=character(0), CNV=character(0), INTERVAL=character(0),
+    KB=numeric(0), CHR=character(0), MID_BP=numeric(0),
+    TARGETS=character(0), NUM_TARG=numeric(0),
+    MLCN=numeric(0), Q_SOME=numeric(0), stringsAsFactors=FALSE
+)
+canonical_cols <- names(empty_cnvs)
+xcnv.pass.nonnull <- Filter(function(x) !is.null(x) && is.data.frame(x) && nrow(x) > 0, xcnv.pass)
+xcnv.fail.nonnull <- Filter(function(x) !is.null(x) && is.data.frame(x) && nrow(x) > 0, xcnv.fail)
+xcnvs.pass <- if (length(xcnv.pass.nonnull) > 0) do.call('rbind', xcnv.pass.nonnull)[, canonical_cols, drop=FALSE] else empty_cnvs
+xcnvs.fail <- if (length(xcnv.fail.nonnull) > 0) do.call('rbind', xcnv.fail.nonnull)[, canonical_cols, drop=FALSE] else empty_cnvs
 
 # Write tab-delimited candidate CNV tables for downstream VCF conversion
 write.table(xcnvs.pass, file=paste0(chr, "_CNVs_pass.csv"), sep = "\t", row.names=FALSE, col.names = TRUE, quote=FALSE)
@@ -148,8 +193,8 @@ save.image(file=paste0(chr, "_xcnvs.RData"))
 ## CREATE DIRECTORIES TO PUT GENOTYPE INFO AND PLOTS
 dir_plots <- paste0(chr, "_CNV_plots")
 dir_geno <- paste0(chr, "_CNV_genotype")
-dir.create(dir_plots)
-dir.create(dir_geno)
+dir.create(dir_plots, showWarnings = FALSE)
+dir.create(dir_geno, showWarnings = FALSE)
 
 unique_samples <- unique(xcnvs.pass$SAMPLE)
 if (length(unique_samples) > 0) {

@@ -3,7 +3,7 @@
 =================================================================================================
 MODULE: build_cohort_feature_database.py
 REPOSITORY: CNV-Caller-Combiner
-PURPOSE: Compilation of Multidimensional SQL, Parquet, and DuckDB Cohort Feature Databases
+PURPOSE: Compilation of Multidimensional SQLite, Parquet, and TSV Cohort Feature Databases
 =================================================================================================
 
 SCIENTIFIC RATIONALE & HIGH-PERFORMANCE DATA WAREHOUSING:
@@ -17,8 +17,7 @@ This module synthesizes all pipeline evidence into structured, performant analyt
   1. Cohort-Level Genomic Attributes:
      AF, AC, AN, carrier spectrum, breakpoint refinement status (PRECISE vs IMPRECISE), and SV match ID.
   2. Biophysical & Capture Context:
-     Target interval and flanking GC percentage, probe density, GEM sequence mappability, and segmental
-     duplication overlap.
+     Target interval and flanking GC percentage, probe density, and segmental duplication overlap.
   3. Per-Sample Carrier Event Details:
      Genotypes, multi-caller concordance, caller-specific normalized quality scores (QUAL_norm),
      raw caller scores (FORMAT/OQ), read-depth ratios, and probe-level log2 ratios (L2R).
@@ -28,12 +27,12 @@ OUTPUT ARCHITECTURES GENERATED:
   - SQLite Database (.db): Fully relational schema with indexes on chrom, start, end, and sample_id,
     plus a denormalized carrier matrix view for zero-overhead SQL queries.
   - Apache Parquet (.parquet): Columnar storage optimized for zero-copy vectorized analytics via Polars/Pandas.
-  - DuckDB Database (.duckdb): In-process OLAP database enabling analytical SQL queries directly on cluster nodes.
-  - Compressed Tabix TSVs (.tsv.gz): Standard genomic files for command-line tabix range queries.
+  - Compressed TSVs (.tsv.gz): Standard genomic files for downstream inspection and indexing.
 =================================================================================================
 """
 
 import argparse
+from collections import defaultdict
 import gzip
 import logging
 import math
@@ -47,7 +46,67 @@ import pysam
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 SUPPORTED_CALLERS = ["CANOES", "CLAMMS", "XHMM", "CNVKIT", "GATK_GCNV", "DRAGEN", "EXOMEDEPTH"]
+_CALLER_ALIASES = {
+    "GCNV": "GATK_GCNV",
+    "GATK": "GATK_GCNV",
+    "GATK-GCNV": "GATK_GCNV",
+    "GATK_GCNV": "GATK_GCNV",
+}
 
+
+# --- Shared CNV-Caller-Combiner error-handling & CNV_DEBUG=1 diagnostics ---
+try:
+    _bin_dir = str(__import__('pathlib').Path(__file__).resolve().parent)
+    if _bin_dir not in __import__('sys').path:
+        __import__('sys').path.insert(0, _bin_dir)
+    from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
+    from lib.interval_utils import IntervalIndex, reciprocal_overlap as _reciprocal_overlap
+except Exception:
+    def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
+            __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
+    def _cnv_run_diag(fn, *_a, **_kw):
+        return fn() or 0
+    IntervalIndex = None
+    def _reciprocal_overlap(s1, e1, s2, e2):
+        if e1 <= s1 or e2 <= s2:
+            return 0.0
+        ov = min(e1, e2) - max(s1, s2)
+        return min(ov / float(e1 - s1), ov / float(e2 - s2)) if ov > 0 else 0.0
+# ---------------------------------------------------------------------------
+
+VARIANT_COLUMNS = [
+    "variant_id", "chrom", "start", "end", "svtype", "svlen",
+    "cohort_af", "cohort_ac", "cohort_an", "n_carriers", "carrier_sample_ids",
+    "is_precise", "slack_dist", "sv_refined_caller", "orig_start", "orig_end",
+    "homlen", "homseq", "inslen", "insertion", "mutational_mechanism",
+    "size_aware_delta", "refined_recip_overlap", "refined_size_sim",
+]
+GENOMIC_COLUMNS = [
+    "variant_id", "gc_content", "gc_flank_upstream_500bp", "gc_flank_downstream_500bp",
+    "n_target_probes", "probe_density_per_kb", "segdup_overlap_pct",
+    "pg_refgap_overlap_pct",
+]
+PANGENOME_CARRIER_COLUMNS = [
+    "pg_alt_hap_frac", "pg_score_rescue_norm", "pg_alt_hap_flank_diff",
+    "pg_graph_as_norm", "pg_unrescued_clip_frac", "pg_cigar_rescue_frac",
+    "pg_mapq_mean", "pg_low_mapq_frac", "pg_mapq_flank_diff",
+    "pg_discordant_pair_frac", "pg_dup_rate",
+]
+CARRIER_BASE_COLUMNS = [
+    "variant_id", "sample_id", "genotype", "concordance", "number_of_callers",
+    "supporting_callers", "qual_norm", "mean_qual_norm", "best_tool",
+    "best_tool_raw_score", "best_tool_metric", "rd_ratio", "l2r_mean",
+    "log2_ratio", "depth_ratio", "polarity_consistent_l2r", "bin_weight", "l2r_dev", "l2r_flank_diff",
+    "n_probes_flank", "gc_dev", "is_extreme_gc", "is_low_mappability",
+    "probe_density", "overhang_ratio", "n_probes_consensus", "poor_target_fraction",
+    "is_all_poor_targets", "is_consensus_anchored", "strvctvre_score",
+] + PANGENOME_CARRIER_COLUMNS
+CARRIER_COLUMNS = list(CARRIER_BASE_COLUMNS)
+for _cn in SUPPORTED_CALLERS:
+    _cl = _cn.lower()
+    CARRIER_COLUMNS.extend([f"is_{_cl}", f"qs_{_cl}", f"oq_{_cl}", f"oas_{_cl}"])
+CARRIER_COLUMNS.append("is_gcnv")
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -90,6 +149,13 @@ def parse_args():
         help="Optional segmental duplications BED file (e.g. UCSC genomicSuperDups).",
     )
     parser.add_argument(
+        "--pangenome-refgaps-bed",
+        "--pangenome_refgaps_bed",
+        dest="pangenome_refgaps_bed",
+        default=None,
+        help="Optional HPRC pangenome reference-gaps BED file (supports PanSN GRCh38#0#chr* prefixes).",
+    )
+    parser.add_argument(
         "--output-prefix",
         default="cohort_cnv_features",
         help="Output file prefix (default: 'cohort_cnv_features').",
@@ -107,8 +173,29 @@ def open_vcf_read(filepath):
 
 
 def standardize_chrom(chrom_str):
-    c = str(chrom_str).strip()
+    c = str(chrom_str).lstrip("\ufeff").strip()
+    if "#" in c:
+        parts = c.split("#")
+        if len(parts) >= 3 and parts[2]:
+            c = parts[2]
     return c[3:] if c.lower().startswith("chr") else c
+
+
+def _safe_finite_int(val, default):
+    """Safely coerce a VCF scalar/tuple INFO field to int, guarding None, NaN, and Inf (CRIT-08)."""
+    if val is None:
+        return default
+    if isinstance(val, (tuple, list)):
+        val = next((x for x in val if x is not None), None)
+        if val is None:
+            return default
+    try:
+        fv = float(val)
+        if not math.isfinite(fv):
+            return default
+        return int(round(fv))
+    except (ValueError, TypeError, OverflowError):
+        return default
 
 
 def calc_gc_content(fasta_obj, chrom, start, end):
@@ -136,15 +223,29 @@ def calc_gc_content(fasta_obj, chrom, start, end):
         return np.nan
 
 
-def load_bed_intervals(bed_path):
-    """Load BED file into interval dictionary indexed by standardized chrom."""
-    intervals_by_chrom = {}
+def _merge_intervals(intervals):
+    if not intervals:
+        return []
+    ivs = sorted(intervals)
+    merged = [list(ivs[0])]
+    for s, e in ivs[1:]:
+        if s <= merged[-1][1]:
+            if e > merged[-1][1]:
+                merged[-1][1] = e
+        else:
+            merged.append([s, e])
+    return [(s, e) for s, e in merged]
+
+
+def load_bed_intervals(bed_path, merge_overlaps=False):
+    """Load BED file into IntervalIndex (or sorted tuple list) indexed by standardized chrom."""
+    raw_by_chrom = {}
     if not bed_path or not os.path.exists(bed_path):
-        return intervals_by_chrom
+        return raw_by_chrom
 
     open_fn = gzip.open if bed_path.endswith(".gz") else open
     mode = "rt" if bed_path.endswith(".gz") else "r"
-    with open_fn(bed_path, mode, encoding="utf-8", errors="replace") as fh:
+    with open_fn(bed_path, mode, encoding="utf-8-sig", errors="replace") as fh:
         for line in fh:
             line = line.strip()
             if not line or line.startswith("#") or line.startswith("track") or line.startswith("browser"):
@@ -158,24 +259,32 @@ def load_bed_intervals(bed_path):
                 e = int(parts[2])
             except ValueError:
                 continue
-            if chrom not in intervals_by_chrom:
-                intervals_by_chrom[chrom] = []
-            intervals_by_chrom[chrom].append((s, e))
+            if s < 0 or e <= s:
+                continue
+            raw_by_chrom.setdefault(chrom, []).append((s, e))
 
-    for c in intervals_by_chrom:
-        intervals_by_chrom[c].sort(key=lambda x: x[0])
+    intervals_by_chrom = {}
+    for c, ivs in raw_by_chrom.items():
+        if merge_overlaps:
+            ivs = _merge_intervals(ivs)
+        else:
+            ivs.sort(key=lambda x: (x[0], x[1]))
+        intervals_by_chrom[c] = IntervalIndex(ivs) if IntervalIndex is not None else ivs
     return intervals_by_chrom
 
 
 def count_bed_overlaps(intervals_by_chrom, chrom, start, end):
-    """Count overlapping intervals and compute total overlapped bases."""
-    c_intervals = intervals_by_chrom.get(chrom, [])
-    if not c_intervals:
+    """Count overlapping BED intervals and compute overlapped bases for 0-based [start, end)."""
+    entry = intervals_by_chrom.get(chrom)
+    if not entry or end <= start:
         return 0, 0
+
+    if IntervalIndex is not None and isinstance(entry, IntervalIndex):
+        return entry.count_overlaps(start, end), entry.total_overlap_bp(start, end)
 
     count = 0
     total_bp = 0
-    for s, e in c_intervals:
+    for s, e in entry:
         if s >= end:
             break
         if e <= start:
@@ -187,20 +296,42 @@ def count_bed_overlaps(intervals_by_chrom, chrom, start, end):
     return count, total_bp
 
 
+def _norm_feature_svtype(row):
+    """Normalise SVTYPE from a feature TSV row ('DEL', 'DUP', or 'CNV')."""
+    for col in ("cnv_type_norm", "svtype", "SVTYPE", "cnv_type"):
+        val = row.get(col)
+        if val is None or (isinstance(val, float) and math.isnan(val)):
+            continue
+        s = str(val).strip().upper()
+        if s in ("1", "1.0", "DUP", "<DUP>", "GAIN", "DUPLICATION"):
+            return "DUP"
+        if s in ("0", "0.0", "DEL", "<DEL>", "LOSS", "DELETION"):
+            return "DEL"
+        if "DUP" in s:
+            return "DUP"
+        if "DEL" in s:
+            return "DEL"
+    return "CNV"
+
+
 def load_sample_features(features_dir, features_list):
-    """Load and index all per-sample feature TSVs."""
+    """Load and index all per-sample feature TSVs deterministically by (sample, chrom, svtype)."""
     all_files = []
     if features_list:
         all_files.extend(features_list)
     if features_dir and os.path.isdir(features_dir):
-        for fname in os.listdir(features_dir):
+        for fname in sorted(os.listdir(features_dir)):
             if fname.endswith("_features.tsv") or fname.endswith(".features.tsv"):
                 all_files.append(os.path.join(features_dir, fname))
 
-    sample_dict = {}
+    # Deduplicate deterministically preserving sorted order
+    all_files = sorted(set(all_files))
+
+    exact_dict = {}
+    bucket_dict = defaultdict(list)
     if not all_files:
         logging.info("No per-sample feature TSVs found or supplied.")
-        return sample_dict
+        return exact_dict, bucket_dict
 
     logging.info(f"Loading {len(all_files)} per-sample feature TSVs...")
     for fpath in all_files:
@@ -210,23 +341,55 @@ def load_sample_features(features_dir, features_list):
                 continue
             for _, row in df.iterrows():
                 s_id = str(row.get("sample_id", "")).strip()
-                if not s_id:
+                if not s_id or s_id.lower() == "nan":
                     bname = os.path.basename(fpath)
-                    s_id = bname.split(".")[0].split("_")[0]
+                    s_id = bname.replace("_features.tsv", "").replace(".features.tsv", "")
                 chrom = standardize_chrom(row.get("chrom", ""))
                 try:
                     start = int(row.get("start", 0))
                     end = int(row.get("end", 0))
                 except (ValueError, TypeError):
                     continue
-
-                key = (s_id, chrom, start, end)
-                sample_dict[key] = row.to_dict()
+                rdict = row.to_dict()
+                svt = _norm_feature_svtype(rdict)
+                exact_dict[(s_id, chrom, svt, start, end)] = rdict
+                bucket_dict[(s_id, chrom, svt)].append((start, end, rdict))
         except Exception as e:
             logging.warning(f"Could not load {fpath}: {e}")
 
-    logging.info(f"Loaded {len(sample_dict)} per-sample event feature entries.")
-    return sample_dict
+    logging.info(f"Loaded {len(exact_dict)} per-sample event feature entries.")
+    return exact_dict, bucket_dict
+
+
+def _lookup_carrier_feature_row(exact_map, bucket_map, sname, chrom_std, svtype, pos, end, orig_pos, orig_end):
+    """Match a carrier VCF call to its sample-level feature row strictly requiring SVTYPE concordance."""
+    for st, en in ((pos, end), (orig_pos, orig_end)):
+        hit = exact_map.get((sname, chrom_std, svtype, st, en))
+        if hit is not None:
+            return hit
+
+    candidates = bucket_map.get((sname, chrom_std, svtype), [])
+    if not candidates and svtype != "CNV":
+        candidates = bucket_map.get((sname, chrom_std, "CNV"), [])
+    if not candidates:
+        return {}
+
+    q_s0, q_e0 = max(0, pos - 1), max(pos, end)
+    oq_s0, oq_e0 = max(0, orig_pos - 1), max(orig_pos, orig_end)
+    best_row = {}
+    best_score = (-1.0, -10**12)
+    for st, en, rdict in candidates:
+        c_s0, c_e0 = max(0, st - 1), max(st, en)
+        ro_curr = _reciprocal_overlap(q_s0, q_e0, c_s0, c_e0)
+        ro_orig = _reciprocal_overlap(oq_s0, oq_e0, c_s0, c_e0)
+        ro = max(ro_curr, ro_orig)
+        dist = min(abs(st - pos) + abs(en - end), abs(st - orig_pos) + abs(en - orig_end))
+        if ro >= 0.50 or (ro > 0.0 and dist <= 2000):
+            score = (ro, -dist)
+            if score > best_score:
+                best_score = score
+                best_row = rdict
+    return best_row
 
 
 def main():
@@ -242,11 +405,15 @@ def main():
         except Exception as e:
             logging.warning(f"Could not open FASTA {args.fasta}: {e}")
 
-    target_probes = load_bed_intervals(args.target_bed) if args.target_bed else {}
-    segdups = load_bed_intervals(args.segdup_bed) if args.segdup_bed else {}
+    if args.mappability_bw:
+        logging.warning("--mappability-bw was supplied but BigWig mappability extraction is handled upstream in feature_extraction.py; ignoring flag.")
+
+    target_probes = load_bed_intervals(args.target_bed, merge_overlaps=False) if args.target_bed else {}
+    segdups = load_bed_intervals(args.segdup_bed, merge_overlaps=True) if args.segdup_bed else {}
+    pg_refgaps = load_bed_intervals(args.pangenome_refgaps_bed, merge_overlaps=True) if args.pangenome_refgaps_bed else {}
 
     # 2. Ingest per-sample feature files
-    sample_feature_map = load_sample_features(args.sample_features_dir, args.sample_features_list)
+    sample_feature_exact, sample_feature_buckets = load_sample_features(args.sample_features_dir, args.sample_features_list)
 
     # 3. Parse Cohort VCF
     logging.info(f"Parsing cohort VCF: {args.cohort_vcf}")
@@ -257,6 +424,7 @@ def main():
     cohort_variant_records = []
     genomic_feature_records = []
     carrier_call_records = []
+    seen_variant_ids = defaultdict(int)
 
     def safe_info_get(info_obj, key, default=None):
         try:
@@ -267,22 +435,37 @@ def main():
         except Exception:
             return default
 
-    for record in vcf:
+    try:
+      for record in vcf:
         chrom_raw = record.chrom
         chrom_std = standardize_chrom(chrom_raw)
         pos = record.pos
         info = record.info
-        end = int(safe_info_get(info, "END", record.stop))
+        end = _safe_finite_int(safe_info_get(info, "END", record.stop), record.stop)
+        if end < pos:
+            end = max(pos, record.stop)
         svtype = str(safe_info_get(info, "SVTYPE", "CNV")).upper()
         if svtype == "CNV" and record.alts:
-            alt0 = str(record.alts[0]).upper()
-            if "DEL" in alt0:
+            # Multi-allelic guard: inspect all ALT alleles cleanly rather than assuming alts[0] alone
+            alt_tokens = [str(a).upper() for a in record.alts if a is not None]
+            has_del = any("DEL" in a for a in alt_tokens)
+            has_dup = any("DUP" in a for a in alt_tokens)
+            if has_del and not has_dup:
                 svtype = "DEL"
-            elif "DUP" in alt0:
+            elif has_dup and not has_del:
                 svtype = "DUP"
+            elif alt_tokens:
+                svtype = "CNV"
 
-        svlen = abs(int(safe_info_get(info, "SVLEN", end - pos + 1)))
-        variant_id = f"{chrom_std}:{pos}-{end}:{svtype}"
+        svlen_raw = safe_info_get(info, "SVLEN", end - pos + 1)
+        svlen = abs(_safe_finite_int(svlen_raw, end - pos + 1))
+        base_variant_id = f"{chrom_std}:{pos}-{end}:{svtype}"
+        seen_variant_ids[base_variant_id] += 1
+        variant_id = (
+            base_variant_id
+            if seen_variant_ids[base_variant_id] == 1
+            else f"{base_variant_id}#{seen_variant_ids[base_variant_id]}"
+        )
 
         # Cohort VCF attributes
         af_val = safe_info_get(info, "AF")
@@ -331,58 +514,51 @@ def main():
             an = 2 * total_cohort_samples
 
         is_precise = bool("PRECISE" in info)
-        slack_dist = int(info.get("SLACK_DIST", 0)) if "SLACK_DIST" in info else 0
-        sv_refined = str(info.get("SV_REFINED", "NONE")) if "SV_REFINED" in info else "NONE"
-        orig_pos = int(info.get("ORIG_POS", pos)) if "ORIG_POS" in info else pos
-        orig_end = int(info.get("ORIG_END", end)) if "ORIG_END" in info else end
+        slack_dist = _safe_finite_int(safe_info_get(info, "SLACK_DIST", 0), 0)
+        sv_refined = str(safe_info_get(info, "SV_REFINED", "NONE"))
+        orig_pos = _safe_finite_int(safe_info_get(info, "ORIG_POS", pos), pos)
+        orig_end = _safe_finite_int(safe_info_get(info, "ORIG_END", end), end)
 
-        # Harvest microhomology signatures, mutational mechanism, and overlap metrics
-        homlen_val = info.get("HOMLEN") if "HOMLEN" in info else None
+        homlen = _safe_finite_int(safe_info_get(info, "HOMLEN", 0), 0)
+        homseq = str(safe_info_get(info, "HOMSEQ", ""))
+
+        inslen = _safe_finite_int(safe_info_get(info, "INSLEN", 0), 0)
+        insertion = str(safe_info_get(info, "INSERTION", ""))
+
+        mutational_mechanism = str(safe_info_get(info, "MECH", "UNREFINED" if not is_precise else "UNKNOWN"))
+
+        recip_overlap_val = safe_info_get(info, "REFINED_RECIP_OVERLAP")
         try:
-            homlen = int(homlen_val) if homlen_val is not None else 0
-        except (ValueError, TypeError):
-            homlen = 0
-        homseq = str(info.get("HOMSEQ", "")) if "HOMSEQ" in info else ""
-
-        inslen_val = info.get("INSLEN") if "INSLEN" in info else None
-        try:
-            inslen = int(inslen_val) if inslen_val is not None else 0
-        except (ValueError, TypeError):
-            inslen = 0
-        insertion = str(info.get("INSERTION", "")) if "INSERTION" in info else ""
-
-        mutational_mechanism = str(info.get("MECH", "UNREFINED" if not is_precise else "UNKNOWN")) if "MECH" in info else ("UNREFINED" if not is_precise else "UNKNOWN")
-
-        recip_overlap_val = info.get("REFINED_RECIP_OVERLAP") if "REFINED_RECIP_OVERLAP" in info else None
-        try:
-            recip_overlap = round(float(recip_overlap_val), 4) if recip_overlap_val is not None else np.nan
+            _ro_f = float(recip_overlap_val) if recip_overlap_val is not None else np.nan
+            recip_overlap = round(_ro_f, 4) if math.isfinite(_ro_f) else np.nan
         except (ValueError, TypeError):
             recip_overlap = np.nan
 
-        size_sim_val = info.get("REFINED_SIZE_SIM") if "REFINED_SIZE_SIM" in info else None
+        size_sim_val = safe_info_get(info, "REFINED_SIZE_SIM")
         try:
-            size_sim = round(float(size_sim_val), 4) if size_sim_val is not None else np.nan
+            _ss_f = float(size_sim_val) if size_sim_val is not None else np.nan
+            size_sim = round(_ss_f, 4) if math.isfinite(_ss_f) else np.nan
         except (ValueError, TypeError):
             size_sim = np.nan
 
-        size_aware_delta_val = info.get("SIZE_AWARE_DELTA") if "SIZE_AWARE_DELTA" in info else None
-        try:
-            size_aware_delta = int(size_aware_delta_val) if size_aware_delta_val is not None else np.nan
-        except (ValueError, TypeError):
-            size_aware_delta = np.nan
+        size_aware_delta = _safe_finite_int(safe_info_get(info, "SIZE_AWARE_DELTA"), np.nan)
 
-        # Identify carrier samples and genotypes
+        # Identify carrier samples, genotypes, and exact alternate allele count (AUD-083)
         carrier_samples = []
+        alt_allele_count = 0
         for sname in sample_names:
             call = record.samples[sname]
             gt = call.get("GT", (None, None))
             if gt and any(a not in (0, None) for a in gt):
                 gt_str = "/".join(str(a) if a is not None else "." for a in gt)
                 carrier_samples.append((sname, gt_str, call))
+                alt_allele_count += sum(1 for a in gt if a not in (0, None))
 
         n_carriers = len(carrier_samples)
-        if math.isnan(af) and total_cohort_samples > 0:
-            af = n_carriers / float(total_cohort_samples)
+        cohort_ac = ac if ac > 0 else alt_allele_count
+        cohort_an = an if an > 0 else (2 * total_cohort_samples)
+        if math.isnan(af):
+            af = (cohort_ac / float(cohort_an)) if cohort_an > 0 else 0.0
 
         cohort_variant_records.append({
             "variant_id": variant_id,
@@ -392,8 +568,8 @@ def main():
             "svtype": svtype,
             "svlen": svlen,
             "cohort_af": round(af, 6) if not math.isnan(af) else 0.0,
-            "cohort_ac": ac if ac > 0 else n_carriers,
-            "cohort_an": an,
+            "cohort_ac": cohort_ac,
+            "cohort_an": cohort_an,
             "n_carriers": n_carriers,
             "carrier_sample_ids": ",".join(s[0] for s in carrier_samples) if carrier_samples else "",
             "is_precise": 1 if is_precise else 0,
@@ -411,51 +587,70 @@ def main():
             "refined_size_sim": size_sim,
         })
 
-        # Caller/Merger-Independent Genomic Context Features
+        # Caller/Merger-Independent Genomic Context Features (0-based BED query; AUD-083)
+        # Non-overlapping flanking windows: upstream [pos-500, pos-1], downstream [end+1, end+500]
         gc_interval = calc_gc_content(fasta_obj, chrom_raw, pos, end)
-        gc_flank_up = calc_gc_content(fasta_obj, chrom_raw, max(1, pos - 500), pos)
-        gc_flank_dn = calc_gc_content(fasta_obj, chrom_raw, end, end + 500)
+        gc_flank_up = calc_gc_content(fasta_obj, chrom_raw, max(1, pos - 500), max(1, pos - 1)) if pos > 1 else np.nan
+        gc_flank_dn = calc_gc_content(fasta_obj, chrom_raw, end + 1, end + 500)
 
-        n_probes, probe_overlap_bp = count_bed_overlaps(target_probes, chrom_std, pos, end)
-        probe_density = (n_probes / (svlen / 1000.0)) if svlen > 0 else 0.0
+        bed_start = max(0, pos - 1)
+        bed_end = max(bed_start + 1, end)
+        if target_probes:
+            n_probes, probe_overlap_bp = count_bed_overlaps(target_probes, chrom_std, bed_start, bed_end)
+            probe_density = round((n_probes / (svlen / 1000.0)), 3) if svlen > 0 else 0.0
+        else:
+            n_probes = np.nan
+            probe_density = np.nan
 
-        n_segdup, segdup_overlap_bp = count_bed_overlaps(segdups, chrom_std, pos, end)
-        segdup_pct = (segdup_overlap_bp / float(svlen)) if svlen > 0 else 0.0
+        if segdups:
+            n_segdup, segdup_overlap_bp = count_bed_overlaps(segdups, chrom_std, bed_start, bed_end)
+            segdup_pct = round(min(1.0, (segdup_overlap_bp / float(svlen))), 4) if svlen > 0 else 0.0
+        else:
+            segdup_pct = np.nan
 
-        genomic_feature_records.append({
+        if pg_refgaps:
+            _, refgap_overlap_bp = count_bed_overlaps(pg_refgaps, chrom_std, bed_start, bed_end)
+            refgap_pct = round(min(1.0, (refgap_overlap_bp / float(svlen))), 4) if svlen > 0 else 0.0
+        else:
+            refgap_pct = np.nan
+
+        genomic_rec = {
             "variant_id": variant_id,
             "gc_content": round(gc_interval, 4) if not math.isnan(gc_interval) else np.nan,
             "gc_flank_upstream_500bp": round(gc_flank_up, 4) if not math.isnan(gc_flank_up) else np.nan,
             "gc_flank_downstream_500bp": round(gc_flank_dn, 4) if not math.isnan(gc_flank_dn) else np.nan,
             "n_target_probes": n_probes,
-            "probe_density_per_kb": round(probe_density, 3),
-            "segdup_overlap_pct": round(segdup_pct, 4),
-        })
+            "probe_density_per_kb": probe_density,
+            "segdup_overlap_pct": segdup_pct,
+            "pg_refgap_overlap_pct": refgap_pct,
+        }
+        genomic_feature_records.append(genomic_rec)
 
         # Carrier Calls: connect each carrier sample to sample-level feature extraction metrics
         for sname, gt_str, sample_call in carrier_samples:
-            feat_key = (sname, chrom_std, pos, end)
-            feat_row = sample_feature_map.get(feat_key, {})
+            feat_row = _lookup_carrier_feature_row(
+                sample_feature_exact, sample_feature_buckets,
+                sname, chrom_std, svtype, pos, end, orig_pos, orig_end,
+            )
 
-            if not feat_row:
-                for (s, c, st, en), r in sample_feature_map.items():
-                    if s == sname and c == chrom_std and abs(st - pos) <= 1000 and abs(en - end) <= 1000:
-                        feat_row = r
-                        break
-
-            # 1. Resolve supporting callers from VCF FORMAT/TOOLS or feat_row
+            # 1. Resolve supporting callers from VCF FORMAT/TOOLS or feat_row (normalising GCNV -> GATK_GCNV)
             supporting_callers = []
             vcf_tools = sample_call.get("TOOLS")
             if vcf_tools:
-                if isinstance(vcf_tools, (tuple, list)):
-                    supporting_callers = [str(x).upper() for x in vcf_tools]
-                elif isinstance(vcf_tools, str):
-                    supporting_callers = [t.strip().upper() for t in vcf_tools.split(",") if t.strip()]
+                raw_list = list(vcf_tools) if isinstance(vcf_tools, (tuple, list)) else [t.strip() for t in str(vcf_tools).split(",") if t.strip()]
+                for tok in raw_list:
+                    cu = _CALLER_ALIASES.get(str(tok).strip().upper(), str(tok).strip().upper())
+                    if cu and cu not in supporting_callers:
+                        supporting_callers.append(cu)
 
             if not supporting_callers:
-                for caller in ["canoes", "clamms", "xhmm", "cnvkit", "gcnv", "dragen", "exomedepth"]:
-                    if feat_row.get(f"is_{caller}", 0) == 1:
-                        supporting_callers.append(caller.upper())
+                for c_name in SUPPORTED_CALLERS:
+                    c_low = c_name.lower()
+                    is_hit = feat_row.get(f"is_{c_low}", 0) == 1
+                    if not is_hit and c_name == "GATK_GCNV":
+                        is_hit = feat_row.get("is_gcnv", 0) == 1
+                    if is_hit:
+                        supporting_callers.append(c_name)
 
             # 2. Resolve concordance and max quality
             concordance = sample_call.get("CONCORDANCE", feat_row.get("concordance", len(supporting_callers)))
@@ -498,7 +693,6 @@ def main():
                 best_tool_raw = np.nan
             best_tool_metric = sample_call.get("BEST_TOOL_METRIC", "")
 
-            # Cross-derivation between log2_ratio and depth_ratio if one is missing
             try:
                 if (log2_ratio is None or math.isnan(float(log2_ratio))) and (depth_ratio is not None and not math.isnan(float(depth_ratio))):
                     dr_val = float(depth_ratio)
@@ -506,8 +700,26 @@ def main():
                 elif (depth_ratio is None or math.isnan(float(depth_ratio))) and (log2_ratio is not None and not math.isnan(float(log2_ratio))):
                     lr_val = float(log2_ratio)
                     depth_ratio = float(2.0 ** lr_val)
-            except (ValueError, TypeError):
-                pass
+            except (ValueError, TypeError) as _exc:
+                _cnv_log_suppressed("build_cohort_feature_database.py:523", _exc)
+
+            def _safe_float(v, ndigits=4):
+                if v is None:
+                    return np.nan
+                try:
+                    fv = float(v)
+                    return np.nan if math.isnan(fv) else round(fv, ndigits)
+                except (ValueError, TypeError):
+                    return np.nan
+
+            def _safe_int(v):
+                if v is None:
+                    return np.nan
+                try:
+                    fv = float(v)
+                    return np.nan if math.isnan(fv) else int(round(fv))
+                except (ValueError, TypeError):
+                    return np.nan
 
             carrier_dict = {
                 "variant_id": variant_id,
@@ -521,56 +733,74 @@ def main():
                 "best_tool": str(best_tool) if best_tool else "",
                 "best_tool_raw_score": best_tool_raw,
                 "best_tool_metric": str(best_tool_metric) if best_tool_metric else "",
-                "rd_ratio": round(float(rd_ratio), 4) if (rd_ratio is not None and not math.isnan(float(rd_ratio))) else np.nan,
-                "l2r_mean": round(float(l2r_mean), 4) if (l2r_mean is not None and not math.isnan(float(l2r_mean))) else np.nan,
-                "log2_ratio": round(float(log2_ratio), 4) if (log2_ratio is not None and not math.isnan(float(log2_ratio))) else np.nan,
-                "depth_ratio": round(float(depth_ratio), 4) if (depth_ratio is not None and not math.isnan(float(depth_ratio))) else np.nan,
-                "bin_weight": round(float(bin_weight), 4) if (bin_weight is not None and not math.isnan(float(bin_weight))) else np.nan,
-                "l2r_dev": round(float(l2r_dev), 4) if (l2r_dev is not None and not math.isnan(float(l2r_dev))) else np.nan,
-                "l2r_flank_diff": round(float(l2r_flank_diff), 4) if (l2r_flank_diff is not None and not math.isnan(float(l2r_flank_diff))) else np.nan,
-                "n_probes_flank": int(n_probes_flank) if (n_probes_flank is not None and not math.isnan(float(n_probes_flank))) else np.nan,
-                "gc_dev": round(float(gc_dev), 4) if (gc_dev is not None and not math.isnan(float(gc_dev))) else np.nan,
-                "is_extreme_gc": int(is_extreme_gc) if (is_extreme_gc is not None and not math.isnan(float(is_extreme_gc))) else np.nan,
-                "is_low_mappability": int(is_low_mappability) if (is_low_mappability is not None and not math.isnan(float(is_low_mappability))) else np.nan,
-                "probe_density": round(float(p_density), 4) if (p_density is not None and not math.isnan(float(p_density))) else np.nan,
-                "overhang_ratio": round(float(overhang_ratio), 4) if (overhang_ratio is not None and not math.isnan(float(overhang_ratio))) else np.nan,
-                "n_probes_consensus": int(feat_row.get("n_probes_consensus", 0)) if not pd.isna(feat_row.get("n_probes_consensus")) else 0,
-                "poor_target_fraction": round(float(feat_row.get("poor_target_fraction", 0.0)), 4) if not pd.isna(feat_row.get("poor_target_fraction")) else 0.0,
-                "is_all_poor_targets": int(feat_row.get("is_all_poor_targets", 0)) if not pd.isna(feat_row.get("is_all_poor_targets")) else 0,
-                "is_consensus_anchored": int(feat_row.get("is_consensus_anchored", 0)) if not pd.isna(feat_row.get("is_consensus_anchored")) else 0,
-                "strvctvre_score": round(float(feat_row.get("strvctvre_score")), 4) if (feat_row.get("strvctvre_score") is not None and not math.isnan(float(feat_row.get("strvctvre_score", np.nan)))) else np.nan,
+                "rd_ratio": _safe_float(rd_ratio, 4),
+                "l2r_mean": _safe_float(l2r_mean, 4),
+                "log2_ratio": _safe_float(log2_ratio, 4),
+                "depth_ratio": _safe_float(depth_ratio, 4),
+                "polarity_consistent_l2r": _safe_float(
+                    feat_row.get("polarity_consistent_l2r"),
+                    4,
+                ),
+                "bin_weight": _safe_float(bin_weight, 4),
+                "l2r_dev": _safe_float(l2r_dev, 4),
+                "l2r_flank_diff": _safe_float(l2r_flank_diff, 4),
+                "n_probes_flank": _safe_int(n_probes_flank),
+                "gc_dev": _safe_float(gc_dev, 4),
+                "is_extreme_gc": _safe_int(is_extreme_gc),
+                "is_low_mappability": _safe_int(is_low_mappability),
+                "probe_density": _safe_float(p_density, 4),
+                "overhang_ratio": _safe_float(overhang_ratio, 4),
+                "n_probes_consensus": _safe_int(feat_row.get("n_probes_consensus")),
+                "poor_target_fraction": _safe_float(feat_row.get("poor_target_fraction"), 4),
+                "is_all_poor_targets": _safe_int(feat_row.get("is_all_poor_targets")),
+                "is_consensus_anchored": _safe_int(feat_row.get("is_consensus_anchored")),
+                "strvctvre_score": _safe_float(feat_row.get("strvctvre_score"), 4),
             }
+            for _pg_col in PANGENOME_CARRIER_COLUMNS:
+                carrier_dict[_pg_col] = _safe_float(feat_row.get(_pg_col), 4)
 
-            # 3. Add tool-specific normalized quality scores and raw metrics
+            # Backfill variant-level pg_refgap_overlap_pct from carrier TSV if --pangenome-refgaps-bed was not passed
+            if math.isnan(genomic_rec["pg_refgap_overlap_pct"]):
+                _rg_val = _safe_float(feat_row.get("pg_refgap_overlap_pct"), 4)
+                if not math.isnan(_rg_val):
+                    genomic_rec["pg_refgap_overlap_pct"] = _rg_val
+
+            # 3. Add tool-specific normalized quality scores and raw metrics (handling GCNV/GATK_GCNV aliases)
             for c_name in SUPPORTED_CALLERS:
                 c_lower = c_name.lower()
-                # Binary caller indicator
-                is_caller = 1 if (c_name in supporting_callers or feat_row.get(f"is_{c_lower}", 0) == 1) else 0
+                is_feat_hit = feat_row.get(f"is_{c_lower}", 0) == 1
+                if not is_feat_hit and c_name == "GATK_GCNV":
+                    is_feat_hit = feat_row.get("is_gcnv", 0) == 1
+                is_caller = 1 if (c_name in supporting_callers or is_feat_hit) else 0
                 carrier_dict[f"is_{c_lower}"] = is_caller
 
-                # Normalized quality score
                 val_qs = sample_call.get(f"QS_{c_name}")
+                if val_qs is None and c_name == "GATK_GCNV":
+                    val_qs = sample_call.get("QS_GCNV")
                 if val_qs is None:
                     val_qs = feat_row.get(f"qual_norm_{c_lower}")
+                    if val_qs is None and c_name == "GATK_GCNV":
+                        val_qs = feat_row.get("qual_norm_gcnv")
                 try:
                     carrier_dict[f"qs_{c_lower}"] = round(float(val_qs), 2) if val_qs is not None else np.nan
                 except (ValueError, TypeError):
                     carrier_dict[f"qs_{c_lower}"] = np.nan
 
-                # Raw score
                 val_oq = sample_call.get(f"OQ_{c_name}")
+                if val_oq is None and c_name == "GATK_GCNV":
+                    val_oq = sample_call.get("OQ_GCNV")
                 try:
                     carrier_dict[f"oq_{c_lower}"] = round(float(val_oq), 2) if val_oq is not None else np.nan
                 except (ValueError, TypeError):
                     carrier_dict[f"oq_{c_lower}"] = np.nan
 
-                # Metric name
-                val_oas = sample_call.get(f"OAS_{c_name}", "")
+                val_oas = sample_call.get(f"OAS_{c_name}")
+                if val_oas is None and c_name == "GATK_GCNV":
+                    val_oas = sample_call.get("OAS_GCNV", "")
                 carrier_dict[f"oas_{c_lower}"] = str(val_oas) if val_oas is not None else ""
 
             carrier_dict["is_gcnv"] = carrier_dict.get("is_gatk_gcnv", 0)
 
-            # Fallback computation if cross-caller summary metrics were not directly in VCF
             if math.isnan(carrier_dict["mean_qual_norm"]):
                 available_qs = [carrier_dict[f"qs_{c.lower()}"] for c in SUPPORTED_CALLERS if not math.isnan(carrier_dict.get(f"qs_{c.lower()}", np.nan))]
                 if available_qs:
@@ -585,42 +815,44 @@ def main():
                     carrier_dict["best_tool_metric"] = carrier_dict.get(f"oas_{best_c.lower()}", "")
 
             carrier_call_records.append(carrier_dict)
+    finally:
+        vcf.close()
+        if fasta_obj:
+            fasta_obj.close()
 
-    vcf.close()
-    if fasta_obj:
-        fasta_obj.close()
-
-    df_variants = pd.DataFrame(cohort_variant_records)
-    df_genomic = pd.DataFrame(genomic_feature_records)
-    df_carriers = pd.DataFrame(carrier_call_records)
+    df_variants = pd.DataFrame(cohort_variant_records, columns=VARIANT_COLUMNS)
+    df_genomic = pd.DataFrame(genomic_feature_records, columns=GENOMIC_COLUMNS)
+    df_carriers = pd.DataFrame(carrier_call_records, columns=CARRIER_COLUMNS)
 
     logging.info(f"Synthesized {len(df_variants)} cohort variants and {len(df_carriers)} carrier calls.")
 
     df_merged_features = pd.merge(df_variants, df_genomic, on="variant_id", how="left")
-    df_carrier_matrix = pd.merge(df_carriers, df_merged_features, on="variant_id", how="left") if not df_carriers.empty else pd.DataFrame()
+    merged_carrier_cols = CARRIER_COLUMNS + [c for c in df_merged_features.columns if c != "variant_id"]
+    if not df_carriers.empty:
+        df_carrier_matrix = pd.merge(df_carriers, df_merged_features, on="variant_id", how="left")
+    else:
+        df_carrier_matrix = pd.DataFrame(columns=merged_carrier_cols)
 
     prefix = os.path.join(args.outdir, args.output_prefix)
 
-    # 4. Export to SQLite Database
+    # 4. Export to SQLite Database (always creates tables & indexes cleanly even for 0 variants/carriers)
     sqlite_path = f"{prefix}.db"
     logging.info(f"Writing SQLite database to {sqlite_path}...")
     conn = sqlite3.connect(sqlite_path)
     df_variants.to_sql("cohort_variants", conn, if_exists="replace", index=False)
     df_genomic.to_sql("genomic_features", conn, if_exists="replace", index=False)
-    if not df_carriers.empty:
-        df_carriers.to_sql("carrier_calls", conn, if_exists="replace", index=False)
-        df_carrier_matrix.to_sql("cohort_carrier_matrix", conn, if_exists="replace", index=False)
+    df_carriers.to_sql("carrier_calls", conn, if_exists="replace", index=False)
+    df_carrier_matrix.to_sql("cohort_carrier_matrix", conn, if_exists="replace", index=False)
 
     cursor = conn.cursor()
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_var_id ON cohort_variants (variant_id);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_var_coords ON cohort_variants (chrom, start, end);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_var_mech ON cohort_variants (mutational_mechanism);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_gen_var_id ON genomic_features (variant_id);")
-    if not df_carriers.empty:
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_car_var_id ON carrier_calls (variant_id);")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_car_sample_id ON carrier_calls (sample_id);")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_matrix_sample ON cohort_carrier_matrix (sample_id);")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_matrix_var ON cohort_carrier_matrix (variant_id);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_car_var_id ON carrier_calls (variant_id);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_car_sample_id ON carrier_calls (sample_id);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_matrix_sample ON cohort_carrier_matrix (sample_id);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_matrix_var ON cohort_carrier_matrix (variant_id);")
 
     cursor.execute("""
         CREATE VIEW IF NOT EXISTS v_cohort_features AS
@@ -631,31 +863,31 @@ def main():
             g.gc_flank_downstream_500bp,
             g.n_target_probes,
             g.probe_density_per_kb,
-            g.segdup_overlap_pct
+            g.segdup_overlap_pct,
+            g.pg_refgap_overlap_pct
         FROM cohort_variants v
         LEFT JOIN genomic_features g ON v.variant_id = g.variant_id;
     """)
     conn.commit()
     conn.close()
 
-    # 5. Export to Compressed TSVs
+    # 5. Export to Compressed TSVs (always writes headered carriers.tsv.gz even for 0 carriers; AUD-083)
     tsv_variants = f"{prefix}.variants.tsv.gz"
     tsv_carriers = f"{prefix}.carriers.tsv.gz"
     logging.info(f"Writing compressed TSVs: {tsv_variants} and {tsv_carriers}...")
     df_merged_features.to_csv(tsv_variants, sep="\t", index=False, compression="gzip")
-    if not df_carrier_matrix.empty:
-        df_carrier_matrix.to_csv(tsv_carriers, sep="\t", index=False, compression="gzip")
+    df_carrier_matrix.to_csv(tsv_carriers, sep="\t", index=False, compression="gzip")
 
     # 6. Optional Parquet export
     try:
         parquet_path = f"{prefix}.parquet"
         df_carrier_matrix.to_parquet(parquet_path, index=False)
         logging.info(f"Writing Parquet database to {parquet_path}...")
-    except Exception:
-        pass
+    except Exception as _exc:
+        _cnv_log_suppressed("build_cohort_feature_database.py:668", _exc)
 
     logging.info("Cohort Feature Database creation complete.")
 
 
 if __name__ == "__main__":
-    main()
+    __import__("sys").exit(_cnv_run_diag(main, "build_cohort_feature_database.py"))

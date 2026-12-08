@@ -49,7 +49,8 @@ params.ref                        = ''
 params.probes                     = ''
 params.fai                        = ''
 params.exomedepth_batch_size      = 50    // BAMs per bedtools multicov batch
-params.exomedepth_min_bf          = 10.0  // Minimum Bayes Factor for PASS filter
+params.exomedepth_bf_min          = null  // Null defers to quality-filters.nf active --filter_profile (5.0/10.0/30.0)
+params.exomedepth_min_bf          = null  // Legacy alias; superseded by exomedepth_bf_min
 params.exomedepth_min_correlation = 0.97  // Minimum correlation for reference set selection
 params.exomedepth_transition_prob = 1e-4  // HMM transition probability
 params.outdir                     = './results'
@@ -62,7 +63,7 @@ outdir = file(params.outdir, type: 'dir')
 process PREPARE_EXOMEDEPTH_TARGETS {
     tag { "prep_targets" }
     label 'bedtools'
-    publishDir "${outdir}/out_EXOMEDEPTH", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_EXOMEDEPTH", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path probes_bed
@@ -72,14 +73,14 @@ process PREPARE_EXOMEDEPTH_TARGETS {
 
     script:
     """
-    # Ensure BED has 4 columns: chrom, start, end, name (fallback name to chrom:start-end)
-    awk 'BEGIN{OFS="\\t"} {
-        if (NF >= 4) {
-            print \$1, \$2, \$3, \$4
-        } else {
-            print \$1, \$2, \$3, \$1":"\$2"-"\$3
-        }
-    }' ${probes_bed} | LC_ALL=C sort -k1,1 -k2,2n > exomedepth_targets.bed
+    # Strip BED headers/comments/invalid rows and ensure 4 columns: chrom, start, end, name
+    awk 'BEGIN{FS=OFS="\\t"} {
+        gsub(/\\r\$/, "");
+        if (/^#/ || /^track([[:space:]]|\$)/ || /^browser([[:space:]]|\$)/ || NF < 3) next;
+        if (\$2 !~ /^[0-9]+\$/ || \$3 !~ /^[0-9]+\$/ || (\$3 + 0) <= (\$2 + 0)) next;
+        name = (NF >= 4 && \$4 != "") ? \$4 : \$1":"\$2"-"\$3;
+        print \$1, \$2 + 0, \$3 + 0, name;
+    }' ${probes_bed} | LC_ALL=C sort -k1,1 -k2,2n -k3,3n > exomedepth_targets.bed
     """
 }
 
@@ -97,8 +98,18 @@ process BATCH_BAMS_EXOMEDEPTH {
     script:
     def batch_size = params.exomedepth_batch_size as int
     """
-    sort ${bam_list} | split -l ${batch_size} \\
+    LC_ALL=C sort ${bam_list} | split -l ${batch_size} \\
         --numeric-suffixes=000 --suffix-length=3 --additional-suffix=.list - bam_batch_
+    # Guard N % batch_size == 1 singleton tail: fold a 1-sample remainder into the previous batch
+    batches=( bam_batch_*.list )
+    if [ "\${#batches[@]}" -ge 2 ]; then
+        last="\${batches[\${#batches[@]}-1]}"
+        prev="\${batches[\${#batches[@]}-2]}"
+        if [ "\$(wc -l < "\${last}")" -eq 1 ]; then
+            cat "\${last}" >> "\${prev}"
+            rm -f "\${last}"
+        fi
+    fi
     """
 }
 
@@ -116,13 +127,27 @@ process GEN_EXOMEDEPTH_COUNTS {
 
     script:
     """
-    ## Generate sample list for this batch
-    while read -r line; do
-        basename "\$line" | sed -E 's/\\.(bam|cram)\$//' | sed 's/\\.md\$//'
-    done < ${batch_list} > ${batch_id}_sample_list.txt
+    ## Generate sample list and BAM array (supports both 2-col SampleID<TAB>BAM and legacy 1-col BAM)
+    : > ${batch_id}_sample_list.txt
+    bams=()
+    TAB=\$(printf '\\t')
+    CR=\$(printf '\\r')
+    while IFS="\$TAB" read -r col1 col2 _rest || [ -n "\$col1" ]; do
+        col1="\${col1%\$CR}"
+        col2="\${col2%\$CR}"
+        [ -z "\$col1" ] && continue
+        if [ -n "\$col2" ]; then
+            sid="\$col1"
+            bam_path="\$col2"
+        else
+            bam_path="\$col1"
+            sid=\$(basename "\$bam_path" | sed -E 's/\\.(bam|cram)\$//' | sed 's/\\.md\$//')
+        fi
+        printf '%s\\n' "\$sid" >> ${batch_id}_sample_list.txt
+        bams+=("\$bam_path")
+    done < ${batch_list}
 
     ## Count reads across target intervals using bedtools multicov
-    mapfile -t bams < ${batch_list}
     bedtools multicov -bams "\${bams[@]}" -bed ${targets_bed} -q 20 > ${batch_id}_exomedepth_reads.txt
     """
 }
@@ -130,8 +155,9 @@ process GEN_EXOMEDEPTH_COUNTS {
 // Process to assemble per-batch counts into a unified cohort count matrix
 process MERGE_EXOMEDEPTH_COUNTS {
     tag { "merge_counts" }
+    label 'exomedepth'
     executor 'local'
-    publishDir "${outdir}/out_EXOMEDEPTH", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_EXOMEDEPTH", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path reads_files
@@ -143,34 +169,37 @@ process MERGE_EXOMEDEPTH_COUNTS {
 
     script:
     """
-    ls *_exomedepth_reads.txt | sort > reads_order.txt
-    ls *_sample_list.txt      | sort > slist_order.txt
+    LC_ALL=C ls -1 *_exomedepth_reads.txt | LC_ALL=C sort > reads_order.txt
+    LC_ALL=C ls -1 *_sample_list.txt      | LC_ALL=C sort > slist_order.txt
 
     ## Concatenate sample lists in deterministic order
-    while read -r f; do
+    while IFS= read -r f; do
         cat "\$f"
     done < slist_order.txt > cohort_sample_list.txt
 
     ## Build count matrix header
     header="chromosome\\tstart\\tend\\tname"
-    while read -r s; do
+    while IFS= read -r s; do
         header="\${header}\\t\${s}"
     done < cohort_sample_list.txt
 
-    echo -e "\$header" > exomedepth_cohort_counts.txt
+    printf '%b\\n' "\$header" > exomedepth_cohort_counts.txt
 
     ## Extract coordinates (cols 1-4) from first batch
-    first_reads=\$(head -1 reads_order.txt)
+    first_reads=\$(head -n 1 reads_order.txt)
     cut -f1-4 "\$first_reads" > coords.txt
 
-    ## Extract count columns (col 5+) from each batch and paste horizontally
+    ## Extract count columns (col 5+) with zero-padded filenames and explicit array (prevents lexicographic glob reordering)
     i=0
-    while read -r f; do
-        cut -f5- "\$f" > "counts_\${i}.tmp"
+    count_files=()
+    while IFS= read -r f; do
+        tmp_file=\$(printf "counts_%05d.tmp" "\$i")
+        cut -f5- "\$f" > "\$tmp_file"
+        count_files+=("\$tmp_file")
         i=\$((i + 1))
     done < reads_order.txt
 
-    paste coords.txt counts_*.tmp >> exomedepth_cohort_counts.txt
+    paste coords.txt "\${count_files[@]}" >> exomedepth_cohort_counts.txt
     rm -f coords.txt counts_*.tmp reads_order.txt slist_order.txt
     """
 }
@@ -181,24 +210,36 @@ process RUN_EXOMEDEPTH {
     label 'exomedepth'
     memory '8 GB'
     cpus 2
-    publishDir "${outdir}/out_EXOMEDEPTH/raw_calls", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_EXOMEDEPTH/raw_calls", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(count_matrix)
+    path ref_samples_file
+    path sexinfo_file
 
     output:
     tuple val(sample_id), path("${sample_id}_exomedepth_cnvs.csv"), emit: sample_cnvs
 
     script:
-    def min_corr   = params.exomedepth_min_correlation ?: 0.97
-    def trans_prob = params.exomedepth_transition_prob ?: 1e-4
+    def min_corr    = (params.exomedepth_min_correlation != null) ? params.exomedepth_min_correlation : 0.97
+    def trans_prob  = (params.exomedepth_transition_prob != null) ? params.exomedepth_transition_prob : 1e-4
+    def ref_arg     = (ref_samples_file.name != 'NO_REF_SAMPLES_FILE') ? "${ref_samples_file}" : "NO_REF_SAMPLES_FILE"
+    def sexinfo_arg = (sexinfo_file.name != 'NO_SEXINFO_FILE') ? "${sexinfo_file}" : "NO_SEXINFO_FILE"
     """
+    if [ "${ref_arg}" != "NO_REF_SAMPLES_FILE" ] && [ -f "${ref_arg}" ]; then
+        export EXOMEDEPTH_REFERENCE_SAMPLES="${ref_arg}"
+    fi
+    if [ "${sexinfo_arg}" != "NO_SEXINFO_FILE" ] && [ -f "${sexinfo_arg}" ]; then
+        export EXOMEDEPTH_SEXINFO="${sexinfo_arg}"
+    fi
     run_exomedepth.R \\
         ${count_matrix} \\
         ${sample_id} \\
         ${sample_id}_exomedepth_cnvs.csv \\
         ${min_corr} \\
-        ${trans_prob}
+        ${trans_prob} \\
+        ${ref_arg} \\
+        ${sexinfo_arg}
     """
 }
 
@@ -206,24 +247,27 @@ process RUN_EXOMEDEPTH {
 process CONVERT_EXOMEDEPTH_TO_VCF {
     tag { "${sample_id}" }
     label 'pysam'
-    publishDir "${outdir}/out_EXOMEDEPTH/vcfs", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_EXOMEDEPTH/vcfs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(csv_file)
     path fai_file
+    path sexinfo_file
 
     output:
     path("${sample_id}_EXOMEDEPTH_output.vcf"), emit: vcf
 
     script:
-    def min_bf = params.exomedepth_min_bf ?: 10.0
+    def min_bf      = (params.get('exomedepth_bf_min', null) != null) ? params.exomedepth_bf_min : (params.get('exomedepth_min_bf', null) != null ? params.exomedepth_min_bf : 10.0)
+    def sexinfo_opt = (sexinfo_file.name != 'NO_SEXINFO_FILE') ? "--sexinfo ${sexinfo_file}" : ""
     """
     exomedepth_csv_to_vcf.py \\
         --input_file ${csv_file} \\
         --sample_id ${sample_id} \\
         --output_dir . \\
         --fai_file ${fai_file} \\
-        --min_bf ${min_bf}
+        --min_bf ${min_bf} \\
+        ${sexinfo_opt}
     """
 }
 
@@ -250,13 +294,11 @@ workflow EXOMEDEPTH {
     // Step 3: Compute read coverage per batch across targets
     GEN_EXOMEDEPTH_COUNTS(bam_batches_ch, PREPARE_EXOMEDEPTH_TARGETS.out.targets_bed)
 
-    // Step 4: Merge batch counts into unified cohort count matrix
-    reads_collected_ch = GEN_EXOMEDEPTH_COUNTS.out.batch_counts
-        .map { id, reads, slist -> reads }
-        .collect()
-    slist_collected_ch = GEN_EXOMEDEPTH_COUNTS.out.batch_counts
-        .map { id, reads, slist -> slist }
-        .collect()
+    // Step 4: Merge batch counts deterministically (single sorted collection avoids async race)
+    sorted_batches_ch = GEN_EXOMEDEPTH_COUNTS.out.batch_counts
+        .toSortedList { a, b -> a[0] <=> b[0] }
+    reads_collected_ch = sorted_batches_ch.map { list -> list.collect { it[1] } }
+    slist_collected_ch = sorted_batches_ch.map { list -> list.collect { it[2] } }
 
     MERGE_EXOMEDEPTH_COUNTS(reads_collected_ch, slist_collected_ch)
 
@@ -268,13 +310,20 @@ workflow EXOMEDEPTH {
 
     sample_matrix_ch = sample_ids_ch.combine(MERGE_EXOMEDEPTH_COUNTS.out.count_matrix)
 
-    // Step 6: Run ExomeDepth in parallel across all cohort samples
-    RUN_EXOMEDEPTH(sample_matrix_ch)
+    // Step 6: Run ExomeDepth in parallel across all cohort samples (wiring params.reference_samples & params.sexinfo)
+    def ref_samples_path = (params.get('reference_samples', null) && file(params.reference_samples).exists())
+        ? file(params.reference_samples)
+        : file('NO_REF_SAMPLES_FILE')
+    def sexinfo_path = (params.get('sexinfo', null) && file(params.sexinfo).exists())
+        ? file(params.sexinfo)
+        : file('NO_SEXINFO_FILE')
+    RUN_EXOMEDEPTH(sample_matrix_ch, ref_samples_path, sexinfo_path)
 
     // Step 7: Convert CSV calls to per-sample VCF
     CONVERT_EXOMEDEPTH_TO_VCF(
         RUN_EXOMEDEPTH.out.sample_cnvs,
-        fai_ch
+        fai_ch,
+        sexinfo_path
     )
 
     // Step 8: Compress, coordinate-sort, and index VCFs with TOOL=EXOMEDEPTH

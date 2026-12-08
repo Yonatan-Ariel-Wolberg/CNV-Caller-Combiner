@@ -22,20 +22,27 @@ nextflow.enable.dsl=2
  * =================================================================================================
  */
 
-process RUN_CATBOOST_PREDICT {
+process RUN_CATBOOST_PREDICT_PROC {
     label 'train'
-    publishDir "${params.outdir}/catboost_prediction", mode: 'copy'
+    publishDir "${params.outdir}/catboost_prediction", mode: params.get('publish_dir_mode', 'copy')
 
     input:
     path features
     path vcfs
     path truth_labels
     path probes_bed
+    path map_file
+    path pretrained_model
+    path calibrator_json
 
     output:
     path "predicted_vcfs/*.vcf.gz", emit: predicted_vcfs, optional: true
     path "predicted_vcfs/*.vcf.gz.tbi", emit: predicted_tbis, optional: true
     path "predicted_vcfs/catboost_prediction_summary.txt", emit: summary
+    path "predicted_vcfs/catboost_model.cbm", emit: model, optional: true
+    path "predicted_vcfs/catboost_model.calibration.json", emit: calibrator, optional: true
+    path "predicted_vcfs/catboost_scored_candidates.tsv", emit: scored_candidates, optional: true
+    path "predicted_vcfs/catboost_predicted_performance.txt", emit: predicted_performance, optional: true
     path "predicted_vcfs/selected_features.txt", emit: selected_features, optional: true
     path "predicted_vcfs/best_hyperparameters.json", emit: best_hyperparameters, optional: true
     path "predicted_vcfs/catboost_bootstrap_metrics_comparison.md", emit: bootstrap_comparison, optional: true
@@ -45,23 +52,88 @@ process RUN_CATBOOST_PREDICT {
     path "predicted_vcfs/catboost_pr_data.tsv", emit: pr_data, optional: true
 
     script:
-    def probes_arg = probes_bed ? "--probes-bed ${probes_bed}" : ""
-    def map_arg = (params.get('map_file', false) && file(params.map_file).exists()) ? "--map-file ${params.map_file}" : ""
+    def has_probes = probes_bed && !(probes_bed instanceof Collection && probes_bed.isEmpty()) && probes_bed.name != 'NO_BED' && probes_bed.name != 'NO_FILE'
+    def probes_arg = has_probes ? "--probes-bed '${probes_bed}'" : ""
+    def has_map = map_file && !(map_file instanceof Collection && map_file.isEmpty()) && map_file.name != 'NO_MAP' && map_file.name != 'NO_FILE'
+    def map_arg = has_map ? "--map-file '${map_file}'" : ""
+    def has_truth = truth_labels && !(truth_labels instanceof Collection && truth_labels.isEmpty()) && truth_labels.name != 'NO_TRUTH' && truth_labels.name != 'NO_FILE'
+    def truth_arg = has_truth ? "--truth-labels '${truth_labels}'" : ""
+    def has_pretrained = pretrained_model && !(pretrained_model instanceof Collection && pretrained_model.isEmpty()) && pretrained_model.name != 'NO_MODEL' && pretrained_model.name != 'NO_FILE'
+    def pretrained_arg = has_pretrained ? "--pretrained-model '${pretrained_model}'" : ""
+    def has_cal = calibrator_json && !(calibrator_json instanceof Collection && calibrator_json.isEmpty()) && calibrator_json.name != 'NO_CAL' && calibrator_json.name != 'NO_FILE'
+    def cal_arg = has_cal ? "--calibrator-json '${calibrator_json}'" : ""
     def metric_arg = "--eval-metric ${params.get('catboost_eval_metric', 'PRAUC')}"
     def tune_arg = params.get('catboost_tune_hyperparameters', false) ? "--tune-hyperparameters --n-trials ${params.get('catboost_n_trials', 30)}" : ""
     def sel_arg = params.get('catboost_select_features', false) ? "--select-features --n-features ${params.get('catboost_n_features', 12)}" : ""
+    def excl_pg_arg = params.get('catboost_exclude_pangenome_features', false) ? "--exclude-pangenome-features" : ""
     """
+    set -euo pipefail
     mkdir -p predicted_vcfs
-    python3 ${projectDir}/bin/train_predict_catboost.py \
+    python3 "${projectDir}/bin/train_predict_catboost.py" \\
         --features-dir . \\
         --vcf-dir . \\
-        --truth-labels ${truth_labels} \\
+        ${truth_arg} \\
+        ${pretrained_arg} \\
+        ${cal_arg} \\
         --output-dir predicted_vcfs \\
         --threshold ${params.get('catboost_threshold', 0.5)} \\
         ${metric_arg} \\
         ${tune_arg} \\
         ${sel_arg} \\
+        ${excl_pg_arg} \\
         ${probes_arg} \\
         ${map_arg}
     """
+}
+
+// Subworkflow wrapper preserving exact 5-arg call contract while staging pretrained_model + calibrator sidecar as Nextflow path inputs (D21)
+workflow RUN_CATBOOST_PREDICT {
+    take:
+        features
+        vcfs
+        truth_labels
+        probes_bed
+        map_file
+
+    main:
+        def model_param = params.get('catboost_pretrained_model', null)
+        def model_f = (model_param && model_param.toString().trim() && file(model_param).exists())
+            ? file(model_param)
+            : []
+        def cal_f = []
+        if (model_f) {
+            def mstr = model_f.toString()
+            def cal_cands = [
+                file(mstr.replaceFirst(/\.cbm$/, '.calibration.json')),
+                file("${mstr}.calibration.json"),
+                file("${model_f.parent}/catboost_model.calibration.json"),
+            ]
+            cal_f = cal_cands.find { it.exists() } ?: []
+        }
+
+        RUN_CATBOOST_PREDICT_PROC(
+            features,
+            vcfs,
+            truth_labels,
+            probes_bed,
+            map_file,
+            Channel.value(model_f),
+            Channel.value(cal_f)
+        )
+
+    emit:
+        predicted_vcfs        = RUN_CATBOOST_PREDICT_PROC.out.predicted_vcfs
+        predicted_tbis        = RUN_CATBOOST_PREDICT_PROC.out.predicted_tbis
+        summary               = RUN_CATBOOST_PREDICT_PROC.out.summary
+        model                 = RUN_CATBOOST_PREDICT_PROC.out.model
+        calibrator            = RUN_CATBOOST_PREDICT_PROC.out.calibrator
+        scored_candidates     = RUN_CATBOOST_PREDICT_PROC.out.scored_candidates
+        predicted_performance = RUN_CATBOOST_PREDICT_PROC.out.predicted_performance
+        selected_features     = RUN_CATBOOST_PREDICT_PROC.out.selected_features
+        best_hyperparameters  = RUN_CATBOOST_PREDICT_PROC.out.best_hyperparameters
+        bootstrap_comparison  = RUN_CATBOOST_PREDICT_PROC.out.bootstrap_comparison
+        bootstrap_metrics     = RUN_CATBOOST_PREDICT_PROC.out.bootstrap_metrics
+        shap_values           = RUN_CATBOOST_PREDICT_PROC.out.shap_values
+        roc_data              = RUN_CATBOOST_PREDICT_PROC.out.roc_data
+        pr_data               = RUN_CATBOOST_PREDICT_PROC.out.pr_data
 }

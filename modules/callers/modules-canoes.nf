@@ -35,8 +35,10 @@ nextflow.enable.dsl=2
  * 3. Read Counting (GEN_READ_COUNTS_CANOES):
  *    Performs bedtools multicov across capture intervals for each BAM batch per chromosome.
  * 4. Covariate Matrix Assembly & Joint HMM Genotyping (CALL_CANOES_R):
- *    Executes bin/run_canoes.R sharded by chromosome. Requires >= 30 correlated reference samples
- *    to estimate negative-binomial dispersion parameters stably. Emits per-sample call CSVs.
+ *    Executes bin/run_canoes.R sharded by chromosome. Selects up to numrefs = 30 correlated reference
+ *    samples (with 50 NNLS subsampling replicates inside bin/CANOES.R) to estimate negative-binomial
+ *    dispersion parameters stably. Emits per-sample call CSVs, shunting noisy sample-chromosomes
+ *    with >= params.canoes_max_calls_per_chr (default 50) calls to CNVs_fail.csv.
  * 5. VCF Standardization (CANOES_CSV_TO_VCF):
  *    Converts CANOES CSV output into standardized VCF 4.2 records with Phred-scaled likelihoods (Q_SOME, Q_EXACT).
  * =================================================================================================
@@ -51,22 +53,47 @@ include { BGZIP_SORT_INDEX_VCF } from '../common/bgzip-sort-index.nf'
 // Define parameters for the workflow
 params.ref               = ''
 params.probes            = ''
-params.canoes_batch_size = 100  // BAMs per bedtools multicov job; reduce if hitting memory limits
+params.canoes_batch_size        = 100  // BAMs per bedtools multicov job; reduce if hitting memory limits
+params.canoes_max_calls_per_chr = 50   // Per-sample, per-chromosome call ceiling before shunting to CNVs_fail.csv (<=0 disables)
 
 ref    = file(params.ref    ?: 'NO_FILE', type: 'file')
 probes = file(params.probes ?: 'NO_FILE', type: 'file')
 outdir = file(params.outdir, type: 'dir')
 
-// Define the list of chromosomes to process
-chromosomes = ["chr1", "chr2", "chr3", "chr4", "chr5", "chr6", "chr7", "chr8", "chr9", 
-               "chr10", "chr11", "chr12", "chr13", "chr14", "chr15", "chr16", 
-               "chr17", "chr18", "chr19", "chr20", "chr21", "chr22"]
+// Auto-detect autosomal contig naming style (UCSC 'chr1..chr22' vs Ensembl '1..22') from the target BED,
+// with optional explicit override via --chromosomes (e.g., --chromosomes chr20,chr21,chr22).
+def detectAutosomes(probePath) {
+    def defaultChr = (1..22).collect { "chr${it}" }
+    if (!probePath || probePath == 'NO_FILE') return defaultChr
+    def f = new File(probePath.toString())
+    if (!f.exists() || !f.canRead()) return defaultChr
+    def hasChrPrefix = false
+    def hasBareNum   = false
+    try {
+        f.withReader { reader ->
+            for (int i = 0; i < 200; i++) {
+                def line = reader.readLine()
+                if (line == null) break
+                line = line.trim()
+                if (!line || line.startsWith('#') || line.startsWith('track') || line.startsWith('browser')) continue
+                def c = line.split('\t')[0]
+                if (c ==~ /^chr([1-9]|1[0-9]|2[0-2])$/) { hasChrPrefix = true; break }
+                if (c ==~ /^([1-9]|1[0-9]|2[0-2])$/)    { hasBareNum   = true; break }
+            }
+        }
+    } catch (Exception ignored) {
+        return defaultChr
+    }
+    return (!hasChrPrefix && hasBareNum) ? (1..22).collect { "${it}" } : defaultChr
+}
+
+chromosomes = params.get('chromosomes', '') ? params.chromosomes.toString().tokenize(',').collect { it.trim() }.findAll { it } : detectAutosomes(params.probes)
 
 // Process to calculate GC content for each chromosome
 process CALC_GC_CANOES {
     tag { "${chr}" }
     label 'gatk'
-    publishDir "${outdir}/out_CANOES/${chr}", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_CANOES/${chr}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
     
     input:
     each chr
@@ -78,16 +105,33 @@ process CALC_GC_CANOES {
     mem = Math.max(2, (task.memory.toGiga() * 0.75).toInteger())
     
     """
-    grep ^"${chr}	" ${probes} > ${chr}_probes_sanger.bed
+    ## Normalize chromosome targets identically to GEN_READ_COUNTS (strip headers, sort, merge strictly overlapping BED intervals)
+    awk -v c="${chr}" 'BEGIN{FS=OFS="\\t"}
+        !/^#/ && !/^track/ && !/^browser/ && \$1 == c && \$2 ~ /^[0-9]+\$/ && \$3 ~ /^[0-9]+\$/ && (\$3 + 0) > (\$2 + 0) {
+            print \$1, \$2 + 0, \$3 + 0
+        }' "${probes}" \\
+        | LC_ALL=C sort -k1,1 -k2,2n -k3,3n \\
+        | awk 'BEGIN{FS=OFS="\\t"}
+            NR == 1 { chr=\$1; s=\$2; e=\$3; next }
+            \$1 == chr && \$2 < e { if (\$3 > e) e = \$3; next }
+            { print chr, s, e; chr=\$1; s=\$2; e=\$3 }
+            END { if (NR > 0) print chr, s, e }' > ${chr}_probes_sanger.bed
 
-    gatk --java-options "-XX:+UseSerialGC -Xss456k -Xms2g -Xmx${mem}g" \
-        AnnotateIntervals \
-        -R ${ref} \
-        -L ${chr}_probes_sanger.bed \
-        --interval-merging-rule OVERLAPPING_ONLY \
+    gatk --java-options "-XX:+UseSerialGC -Xss456k -Xms2g -Xmx${mem}g" \\
+        AnnotateIntervals \\
+        -R ${ref} \\
+        -L ${chr}_probes_sanger.bed \\
+        --interval-merging-rule OVERLAPPING_ONLY \\
         -O ${chr}_gc.tmp
 
-    grep ^"${chr}" ${chr}_gc.tmp | awk '{ print \$1":"\$2"-"\$3"\t"\$4 }' > ${chr}_gc.txt
+    awk -v c="${chr}" 'BEGIN{FS=OFS="\\t"} !/^@/ && \$1 == c { print \$1":"\$2"-"\$3, \$4 }' ${chr}_gc.tmp > ${chr}_gc.txt
+
+    n_bed=\$(wc -l < ${chr}_probes_sanger.bed)
+    n_gc=\$(wc -l < ${chr}_gc.txt)
+    if [ "\$n_bed" -ne "\$n_gc" ]; then
+        echo "[CALC_GC_CANOES ERROR] Row count mismatch for ${chr}: BED=\$n_bed vs GC=\$n_gc" >&2
+        exit 1
+    fi
     """
 }
 
@@ -105,8 +149,18 @@ process BATCH_BAMS {
     script:
     def batch_size = params.canoes_batch_size as int
     """
-    sort ${bam_list} | split -l ${batch_size} \\
+    LC_ALL=C sort ${bam_list} | split -l ${batch_size} \\
         --numeric-suffixes=000 --suffix-length=3 --additional-suffix=.list - bam_batch_
+    # Guard N % batch_size == 1 singleton tail: fold a 1-sample remainder into the previous batch
+    batches=( bam_batch_*.list )
+    if [ "\${#batches[@]}" -ge 2 ]; then
+        last="\${batches[\${#batches[@]}-1]}"
+        prev="\${batches[\${#batches[@]}-2]}"
+        if [ "\$(wc -l < "\${last}")" -eq 1 ]; then
+            cat "\${last}" >> "\${prev}"
+            rm -f "\${last}"
+        fi
+    fi
     """
 }
 
@@ -124,17 +178,39 @@ process GEN_READ_COUNTS {
 
     script:
     """
-    ## SUBSET THE PROBES FOR THIS CHROMOSOME
-    grep ^"${chr}	" ${probes} > ${chr}_probes_sanger.bed
+    ## SUBSET AND NORMALIZE PROBES IDENTICALLY TO CALC_GC_CANOES (strip headers, sort, merge strictly overlapping intervals)
+    awk -v c="${chr}" 'BEGIN{FS=OFS="\\t"}
+        !/^#/ && !/^track/ && !/^browser/ && \$1 == c && \$2 ~ /^[0-9]+\$/ && \$3 ~ /^[0-9]+\$/ && (\$3 + 0) > (\$2 + 0) {
+            print \$1, \$2 + 0, \$3 + 0
+        }' "${probes}" \\
+        | LC_ALL=C sort -k1,1 -k2,2n -k3,3n \\
+        | awk 'BEGIN{FS=OFS="\\t"}
+            NR == 1 { chr=\$1; s=\$2; e=\$3; next }
+            \$1 == chr && \$2 < e { if (\$3 > e) e = \$3; next }
+            { print chr, s, e; chr=\$1; s=\$2; e=\$3 }
+            END { if (NR > 0) print chr, s, e }' > ${chr}_probes_sanger.bed
 
-    ## CREATE SAMPLE LIST FOR THIS BATCH
-    while read line
-    do
-        echo \$(basename \$line) | sed -E 's/\\.(bam|cram)\$//' | sed 's/\\.md\$//'
-    done < ${batch_list} > ${chr}_${batch_id}_sample_list
+    ## CREATE SAMPLE LIST AND BAM ARRAY (supports both 2-col SampleID<TAB>BAM and legacy 1-col BAM)
+    : > ${chr}_${batch_id}_sample_list
+    bams=()
+    TAB=\$(printf '\\t')
+    CR=\$(printf '\\r')
+    while IFS="\$TAB" read -r col1 col2 _rest || [ -n "\$col1" ]; do
+        col1="\${col1%\$CR}"
+        col2="\${col2%\$CR}"
+        [ -z "\$col1" ] && continue
+        if [ -n "\$col2" ]; then
+            sid="\$col1"
+            bam_path="\$col2"
+        else
+            bam_path="\$col1"
+            sid=\$(basename "\$bam_path" | sed -E 's/\\.(bam|cram)\$//' | sed 's/\\.md\$//')
+        fi
+        printf '%s\\n' "\$sid" >> ${chr}_${batch_id}_sample_list
+        bams+=("\$bam_path")
+    done < ${batch_list}
 
     ## RUN BEDTOOLS FOR THIS BATCH
-    mapfile -t bams < ${batch_list}
     bedtools multicov -bams "\${bams[@]}" -bed ${chr}_probes_sanger.bed -q 20 > ${chr}_${batch_id}_canoes_reads.txt
     """
 }
@@ -143,7 +219,7 @@ process GEN_READ_COUNTS {
 process MERGE_READ_COUNTS {
     tag { "${chr}" }
     label 'bedtools'
-    publishDir "${outdir}/out_CANOES/${chr}", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_CANOES/${chr}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(chr), path(reads_files), path(sample_lists)
@@ -153,27 +229,30 @@ process MERGE_READ_COUNTS {
 
     script:
     """
-    ## Sort batch files to ensure consistent column ordering across batches
-    ls ${chr}_*_canoes_reads.txt | sort > reads_order.txt
-    ls ${chr}_*_sample_list      | sort > slist_order.txt
+    ## Sort batch files deterministically to ensure consistent column ordering across batches
+    LC_ALL=C ls -1 ${chr}_*_canoes_reads.txt | LC_ALL=C sort > reads_order.txt
+    LC_ALL=C ls -1 ${chr}_*_sample_list      | LC_ALL=C sort > slist_order.txt
 
     ## Concatenate sample lists in batch order
-    while read f; do
+    while IFS= read -r f; do
         cat "\$f"
     done < slist_order.txt > ${chr}_sample_list
 
     ## Extract genomic coordinate columns (1-3) from the first batch
-    first_reads=\$(head -1 reads_order.txt)
+    first_reads=\$(head -n 1 reads_order.txt)
     cut -f1-3 "\$first_reads" > coords.txt
 
-    ## Extract count columns (col 4+) from every batch, then paste side-by-side
+    ## Extract count columns (col 4+) with zero-padded filenames and explicit array (prevents lexicographic glob reordering)
     i=0
-    while read f; do
-        cut -f4- "\$f" > "counts_\${i}.tmp"
+    count_files=()
+    while IFS= read -r f; do
+        tmp_file=\$(printf "counts_%05d.tmp" "\$i")
+        cut -f4- "\$f" > "\$tmp_file"
+        count_files+=("\$tmp_file")
         i=\$((i + 1))
     done < reads_order.txt
 
-    paste coords.txt counts_*.tmp > ${chr}_canoes_reads.txt
+    paste coords.txt "\${count_files[@]}" > ${chr}_canoes_reads.txt
     rm -f coords.txt counts_*.tmp reads_order.txt slist_order.txt
     """
 }
@@ -183,10 +262,11 @@ process RUN_CANOES {
     tag { "${chr}" }
     label 'canoes'
     memory '5 GB'
-    publishDir "${outdir}/out_CANOES/${chr}", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_CANOES/${chr}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
     
     input:
     tuple val(chr), path(canoes_reads), path(sample_list), path(gc_content)
+    path ref_samples_file
 
     output:
     tuple val(chr), path("${chr}_CNVs_pass.csv"), emit: chr_cnvs_pass
@@ -196,11 +276,15 @@ process RUN_CANOES {
     tuple val(chr), path("${chr}_CNV_plots"), emit: chr_cnvs_plots
     
     script:
+    def ref_arg       = (ref_samples_file.name != 'NO_REF_SAMPLES_FILE') ? "${ref_samples_file}" : "NO_REF_SAMPLES_FILE"
+    def max_calls_chr = (params.get('canoes_max_calls_per_chr', null) != null) ? (params.canoes_max_calls_per_chr as int) : 50
     """
-    sed 's/chr//g; /^X/d; /^Y/d' ${canoes_reads} > ${chr}_canoes_reads_new.txt
-    sed 's/chr//g; /^X/d; /^Y/d' ${gc_content} > ${chr}_gc_new.txt 
-    
-    run_canoes.R ${chr}_gc_new.txt ${chr}_canoes_reads_new.txt ${sample_list} ${task.cpus}
+    sed -E 's/^chr//; /^[XY]([[:space:]:]|\$)/d' ${canoes_reads} > ${chr}_canoes_reads_new.txt
+    sed -E 's/^chr//; /^[XY]([[:space:]:]|\$)/d' ${gc_content} > ${chr}_gc_new.txt 
+    if [ "${ref_arg}" != "NO_REF_SAMPLES_FILE" ] && [ -f "${ref_arg}" ]; then
+        export CANOES_REFERENCE_SAMPLES="${ref_arg}"
+    fi
+    run_canoes.R ${chr}_gc_new.txt ${chr}_canoes_reads_new.txt ${sample_list} ${task.cpus} ${ref_arg} ${max_calls_chr}
     """
 }
 
@@ -208,7 +292,7 @@ process RUN_CANOES {
 process COMBINE_CANOES_CNVS {
     tag { "ALL_CNVs" }
     label 'canoes'
-    publishDir "${outdir}/out_CANOES", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_CANOES", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
     
     input:
     path(cnvs)
@@ -218,8 +302,29 @@ process COMBINE_CANOES_CNVS {
     
     script:
     """
-    grep --no-filename SAMPLE *_CNVs_pass.csv | uniq > Sample_CNVs.csv
-    grep -v --no-filename SAMPLE *_CNVs_pass.csv | sort -k1,1 -k3g,3 >> Sample_CNVs.csv
+    printf 'SAMPLE\\tCNV\\tINTERVAL\\tKB\\tCHR\\tMID_BP\\tTARGETS\\tNUM_TARG\\tMLCN\\tQ_SOME\\n' > Sample_CNVs.csv
+    awk 'BEGIN {
+        FS="\\t"; OFS="\\t";
+        n_canon = split("SAMPLE CNV INTERVAL KB CHR MID_BP TARGETS NUM_TARG MLCN Q_SOME", canon, " ");
+    }
+    FNR == 1 {
+        delete col;
+        for (i = 1; i <= NF; i++) {
+            gsub(/\\r\$/, "", \$i);
+            col[\$i] = i;
+        }
+        next;
+    }
+    NF > 0 {
+        gsub(/\\r\$/, "", \$NF);
+        out = "";
+        for (k = 1; k <= n_canon; k++) {
+            idx = col[canon[k]];
+            val = (idx > 0 && idx <= NF) ? \$idx : "NA";
+            out = (k == 1 ? val : out OFS val);
+        }
+        print out;
+    }' *_CNVs_pass.csv | LC_ALL=C sort -t "\$(printf '\\t')" -k1,1 -k5,5 -k6,6n >> Sample_CNVs.csv
     """
 }
 
@@ -227,7 +332,7 @@ process COMBINE_CANOES_CNVS {
 process CONVERT_CANOES_TO_VCF {
     tag { "CSV_TO_VCF" }
     label 'pysam'
-    publishDir "${outdir}/out_CANOES/vcfs", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_CANOES/vcfs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path(filtered_csv)
@@ -288,7 +393,10 @@ workflow CANOES {
     canoes_input_ch = forked_reads.reads_cov
         .join(CALC_GC_CANOES.out.chr_gc_content, by: 0)
 
-    RUN_CANOES(canoes_input_ch)
+    def ref_samples_path = (params.get('reference_samples', null) && file(params.reference_samples).exists())
+        ? file(params.reference_samples)
+        : file('NO_REF_SAMPLES_FILE')
+    RUN_CANOES(canoes_input_ch, ref_samples_path)
 
     // Step 6: Collect all per-chromosome pass-CNV files and filter
     all_cnvs_ch = RUN_CANOES.out.chr_cnvs_pass
@@ -313,4 +421,3 @@ workflow CANOES {
     sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
     sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
 }
-

@@ -54,7 +54,7 @@ outdir = file(params.outdir, type: 'dir')
 process COMPUTE_TARGET_COVERAGE {
     tag "$sample_id"
     label 'cnvkit'
-    publishDir "${outdir}/out_COVERAGE/${sample_id}", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_COVERAGE/${sample_id}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(bam), path(bai)
@@ -65,12 +65,12 @@ process COMPUTE_TARGET_COVERAGE {
 
     script:
     """
-    if [ -f "${bai}" ]; then
-        real_bai=\$(readlink -f ${bai})
-        rm -f ${bai}
-        cp "\$real_bai" ${bai}
-        touch ${bai}
+    if [ -L "${bai}" ]; then
+        real_bai=\$(readlink -f "${bai}")
+        rm -f "${bai}"
+        cp "\$real_bai" "${bai}"
     fi
+    [ -e "${bai}" ] && touch "${bai}"
 
     cnvkit.py coverage ${bam} ${target_bed} -o ${sample_id}.targetcoverage.cnn -p ${task.cpus}
     """
@@ -105,19 +105,24 @@ process COMPUTE_TARGET_COVERAGE {
 process EXTRACT_FEATURES {
     tag "${sample_id}"
     label 'feature_extraction'
-    publishDir "${outdir}/out_FEATURES/${sample_id}", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_FEATURES/${sample_id}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id),
           path(merged_vcf),
           path(collapsed_vcf),
           val(tool_vcfs_str),
+          path(tool_vcfs),
           val(merger_mode),
           path(bam_file),
+          path(bam_index),
           path(reference_fasta),
-          path(bed_file),
+          path(reference_fai),
+          path(bed_file, stageAs: 'target_bed/*'),
           path(mappability_file),
-          path(coverage_file)
+          path(coverage_file),
+          path(consensus_bed, stageAs: 'consensus_bed/*'),
+          path(pangenome_refgaps_bed, stageAs: 'refgaps_bed/*')
 
     output:
     tuple val(sample_id), path("${sample_id}_features.tsv"), emit: features_tsv
@@ -128,7 +133,8 @@ process EXTRACT_FEATURES {
     def bed_arg       = (bed_file && bed_file.name != 'NO_FILE' && bed_file.name != 'EMPTY_BED') ? "--bed_file '${bed_file}'" : ''
     def map_arg       = (mappability_file && mappability_file.name != 'NO_FILE' && mappability_file.name != 'EMPTY_MAP') ? "--mappability_file '${mappability_file}'" : ''
     def cov_arg       = (coverage_file && coverage_file.name != 'NO_FILE' && coverage_file.name != 'EMPTY_COV') ? "--coverage_file '${coverage_file}'" : ''
-    def consensus_arg = (params.consensus_bed && file(params.consensus_bed).exists()) ? "--consensus_bed '${params.consensus_bed}'" : ''
+    def consensus_arg = (consensus_bed && consensus_bed.name != 'NO_FILE' && consensus_bed.name != 'NO_BED') ? "--consensus_bed '${consensus_bed}'" : ''
+    def refgaps_arg   = (pangenome_refgaps_bed && pangenome_refgaps_bed.name != 'NO_FILE' && pangenome_refgaps_bed.name != 'NO_BED') ? "--pangenome_refgaps_bed '${pangenome_refgaps_bed}'" : ''
     def tool_vcfs_arg = tool_vcfs_str ? "--tool_vcfs '${tool_vcfs_str}'" : ''
     def collapsed_arg = (collapsed_vcf && collapsed_vcf.name != 'NO_FILE' && collapsed_vcf.name != 'EMPTY_COLLAPSED') ? "--collapsed_vcf '${collapsed_vcf}'" : ''
     """
@@ -144,7 +150,8 @@ process EXTRACT_FEATURES {
         ${bed_arg}       \\
         ${map_arg}       \\
         ${cov_arg}       \\
-        ${consensus_arg}
+        ${consensus_arg} \\
+        ${refgaps_arg}
     """
 }
 
@@ -152,19 +159,118 @@ process EXTRACT_FEATURES {
 // SUB-WORKFLOW
 // =====================================================================================
 
+def _infer_caller_token_fe(String fname) {
+    def u = fname.toUpperCase()
+    if (u.contains('CANOES'))     return 'canoes'
+    if (u.contains('CLAMMS'))     return 'clamms'
+    if (u.contains('XHMM'))       return 'xhmm'
+    if (u.contains('EXOMEDEPTH')) return 'exomedepth'
+    if (u.contains('CNVKIT'))     return 'cnvkit'
+    if (u.contains('GCNV') || u.contains('GATK')) return 'gatk_gcnv'
+    if (u.contains('DRAGEN'))     return 'dragen'
+    return null
+}
+
 workflow FEATURE_EXTRACTION {
     take:
         // Channel of tuples:
-        // [ sample_id, merged_vcf, collapsed_vcf, tool_vcfs_str, merger_mode,
+        // [ sample_id, merged_vcf, collapsed_vcf, tool_vcfs_str_or_list, merger_mode,
         //   bam_file, reference_fasta, bed_file, mappability_file (, coverage_file) ]
         feature_inputs
 
     main:
+        def consensus_bed_f = (params.get('consensus_bed', false) && file(params.consensus_bed).exists()) ? file(params.consensus_bed) : []
+        def pg_refgaps_f    = (params.get('pangenome_refgaps_bed', false) && file(params.pangenome_refgaps_bed).exists()) ? file(params.pangenome_refgaps_bed) : []
         ch_inputs = feature_inputs.map { item ->
-            if (item.size() == 9) {
-                return item + [[]]
+            def sample_id        = item[0]
+            def merged_vcf       = item[1]
+            def collapsed_vcf    = item[2] ?: []
+            def raw_tools        = item[3]
+            def merger_mode      = item[4]
+            def bam_file         = item[5] ?: []
+            def reference_fasta  = item[6] ?: []
+            def bed_file         = item[7] ?: []
+            def mappability_file = item[8] ?: []
+            def coverage_file    = (item.size() > 9 && item[9] != null) ? item[9] : []
+
+            // Stage per-caller VCFs (and optional .tbi/.csi indices) into task workdir (AUD-080)
+            def staged_tool_files = []
+            def staged_pairs = []
+            if (raw_tools instanceof CharSequence && raw_tools.toString().trim()) {
+                raw_tools.toString().split(',').each { pair ->
+                    def kv = pair.split('=', 2)
+                    if (kv.size() == 2) {
+                        def cname = kv[0].trim()
+                        def vpath = kv[1].trim()
+                        if (vpath) {
+                            def vf = file(vpath)
+                            if (vf.exists()) {
+                                staged_tool_files << vf
+                                staged_pairs << "${cname}=${vf.name}"
+                                def tbi = file("${vpath}.tbi")
+                                if (tbi.exists()) staged_tool_files << tbi
+                                def csi = file("${vpath}.csi")
+                                if (csi.exists()) staged_tool_files << csi
+                            }
+                        }
+                    }
+                }
+            } else if (raw_tools instanceof Collection) {
+                raw_tools.each { entry ->
+                    if (entry != null) {
+                        def vf = (entry instanceof java.nio.file.Path) ? entry : file(entry.toString())
+                        if (vf.exists() && !vf.name.endsWith('.tbi') && !vf.name.endsWith('.csi')) {
+                            def cname = _infer_caller_token_fe(vf.name)
+                            if (cname) {
+                                staged_tool_files << vf
+                                staged_pairs << "${cname}=${vf.name}"
+                                def tbi = file("${vf}.tbi")
+                                if (tbi.exists()) staged_tool_files << tbi
+                                def csi = file("${vf}.csi")
+                                if (csi.exists()) staged_tool_files << csi
+                            }
+                        }
+                    }
+                }
             }
-            return item
+
+            // Stage BAM/CRAM index sibling if present
+            def bam_idx = []
+            if (bam_file && !(bam_file instanceof Collection) && bam_file.name != 'NO_FILE' && bam_file.name != 'EMPTY_BAM') {
+                def bstr = bam_file.toString()
+                for (cand in ["${bstr}.bai", "${bstr}.crai", bstr.replaceAll(/\.bam$/, '.bai'), bstr.replaceAll(/\.cram$/, '.crai')]) {
+                    def idx_f = file(cand)
+                    if (idx_f.exists()) {
+                        bam_idx = idx_f
+                        break
+                    }
+                }
+            }
+
+            // Stage FASTA .fai sibling if present
+            def fasta_fai = []
+            if (reference_fasta && !(reference_fasta instanceof Collection) && reference_fasta.name != 'NO_FILE' && reference_fasta.name != 'EMPTY_FASTA') {
+                def fai_f = file("${reference_fasta}.fai")
+                if (fai_f.exists()) fasta_fai = fai_f
+            }
+
+            [
+                sample_id,
+                merged_vcf,
+                collapsed_vcf,
+                staged_pairs.join(','),
+                staged_tool_files,
+                merger_mode,
+                bam_file,
+                bam_idx,
+                reference_fasta,
+                fasta_fai,
+                bed_file,
+                mappability_file,
+                coverage_file,
+                consensus_bed_f,
+                pg_refgaps_f
+            ]
         }
         EXTRACT_FEATURES(ch_inputs)
 

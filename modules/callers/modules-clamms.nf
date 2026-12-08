@@ -72,12 +72,13 @@ process GENERATE_WINDOWS {
     path "windows.bed", emit: windows
     
     script:
+    def insert_size = (params.get('clamms_insert_size', null) != null) ? (params.clamms_insert_size as int) : 200
     """
     #!/bin/bash
     set -euo pipefail
-    export INSERT_SIZE=200
-    sort -k1,1 -k2,2n ${probes} > targets_sorted.bed
-    sort -k1,1 -k2,2n ${mappability} > mappability_sorted.bed
+    export INSERT_SIZE=${insert_size}
+    LC_ALL=C sort -k1,1 -k2,2n ${probes} > targets_sorted.bed
+    LC_ALL=C sort -k1,1 -k2,2n ${mappability} > mappability_sorted.bed
     \$CLAMMS_DIR/annotate_windows.sh targets_sorted.bed ${ref} mappability_sorted.bed \$INSERT_SIZE ${special_reg} > windows.bed
     """
 }
@@ -118,7 +119,7 @@ process NORMALIZE_DOC {
     """
     #!/bin/bash
     set -euo pipefail
-    \$CLAMMS_DIR/normalize_coverage ${coverage} ${windows} | sed 's/^chr//g' > ${sample_id}.norm.cov.bed
+    \$CLAMMS_DIR/normalize_coverage ${coverage} ${windows} | sed 's/^chr//' > ${sample_id}.norm.cov.bed
     """
 }
 
@@ -219,16 +220,19 @@ process CREATE_CUSTOM_REF_PANEL {
     path norm_covs
     path pca_data
     path combined_qc
+    path ref_samples_file
     
     output:
     path "*.pdf", emit: plots
     path "*.ref.panel.files.txt", emit: ref_panel
     
     script:
+    def ref_arg = (ref_samples_file.name != 'NO_REF_SAMPLES_FILE') ? "${ref_samples_file}" : "NO_REF_SAMPLES_FILE"
+    def knn_k   = (params.get('clamms_knn_k', null) != null) ? (params.clamms_knn_k as int) : 20
     """
     #!/bin/bash
     set -euo pipefail
-    custom_ref_panel.R ${pca_data} ${combined_qc} ${sexinfo}
+    custom_ref_panel.R ${pca_data} ${combined_qc} ${sexinfo} ${ref_arg} ${knn_k}
     """
 }
 
@@ -249,7 +253,7 @@ process TRAIN_MODELS {
     """
     #!/bin/bash
     set -euo pipefail
-    sed 's/chr//g' ${windows} > windows.new.bed
+    sed 's/^chr//' ${windows} > windows.new.bed
     \$CLAMMS_DIR/fit_models ${ref_panel_file} windows.new.bed > ${sample_id}.models.bed
     """
 }
@@ -258,7 +262,7 @@ process TRAIN_MODELS {
 process CALL_CNVS {
     tag "${sample_id}"
     label 'clamms_bedtools'
-    publishDir "${outdir}/out_CLAMMS/calls", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_CLAMMS/calls", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     tuple val(sample_id), path(sample_models), path(norm_cov)
@@ -270,12 +274,45 @@ process CALL_CNVS {
     """
     #!/bin/bash
     set -euo pipefail
-    sex=\$(grep "^${sample_id}\t" ${sexinfo} | cut -f 2)
-    if [ -z "\$sex" ]; then echo "Error: Sample ${sample_id} not found in ${sexinfo}" >&2; exit 1; fi
-    if ! \$CLAMMS_DIR/call_cnv ${norm_cov} ${sample_models} --sex \$sex > ${sample_id}.cnv.bed; then
-        echo "WARNING: CLAMMS call_cnv failed for sample ${sample_id}. Creating empty BED file." >&2
-        touch ${sample_id}.cnv.bed
+    raw_sex=\$(awk -v sid="${sample_id}" '
+        {
+            gsub(/\\r\$/, "");
+            if (\$0 ~ /^[[:space:]]*#/ || NF < 2) next;
+            if (\$1 == sid) { print toupper(\$2); exit }
+        }' "${sexinfo}")
+
+    case "\$raw_sex" in
+        M|MALE|1|XY)   sex="M" ;;
+        F|FEMALE|2|XX) sex="F" ;;
+        *)             sex="U" ;;
+    esac
+
+    set +e
+    if [ "\$sex" = "M" ] || [ "\$sex" = "F" ]; then
+        \$CLAMMS_DIR/call_cnv ${norm_cov} ${sample_models} --sex "\$sex" > raw.cnv.bed 2> clamms.stderr
+        rc=\$?
+    else
+        echo "[CLAMMS WARNING] Sample ${sample_id} has indeterminate/missing sex ('\$raw_sex'); calling autosomes with --sex F and excluding chrX/chrY." >&2
+        \$CLAMMS_DIR/call_cnv ${norm_cov} ${sample_models} --sex F 2> clamms.stderr \\
+            | awk 'BEGIN{FS=OFS="\\t"} \$1 != "X" && \$1 != "Y" && \$1 != "chrX" && \$1 != "chrY"' > raw.cnv.bed
+        rc=\${PIPESTATUS[0]}
     fi
+    set -e
+    cat clamms.stderr >&2
+    if [ "\$rc" -ne 0 ]; then
+        if grep -qi "more than 4096 CNVs detected" clamms.stderr; then
+            echo "[CLAMMS OUTLIER GUARD] Sample ${sample_id} hit CLAMMS hard-coded MAX_CNVS=4096 abort (reference-panel mismatch / catastrophic noise); emitting empty BED so downstream VCF generation and cohort execution proceed cleanly." >&2
+            : > raw.cnv.bed
+        else
+            rm -f clamms.stderr
+            exit "\$rc"
+        fi
+    fi
+    rm -f clamms.stderr
+
+    ## Enforce exact sample_id in column 5 (prevents CLAMMS dot-truncation mismatch for dotted sample IDs)
+    awk -v sid="${sample_id}" 'BEGIN{FS=OFS="\\t"} NF >= 5 { \$5 = sid; print }' raw.cnv.bed > ${sample_id}.cnv.bed
+    rm -f raw.cnv.bed
     """
 }
 
@@ -284,7 +321,7 @@ process CALL_CNVS {
 process COMBINE_CLAMMS_CNVS {
     tag "Combine_CLAMMS"
     label 'clamms_bedtools'
-    publishDir "${outdir}/out_CLAMMS", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_CLAMMS", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path cnvs
@@ -304,7 +341,7 @@ process COMBINE_CLAMMS_CNVS {
 process CONVERT_CLAMMS_TO_VCF {
     tag "BED_TO_VCF"
     label 'clamms_bedtools'
-    publishDir "${outdir}/out_CLAMMS/vcfs", mode: 'copy', overwrite: true
+    publishDir "${outdir}/out_CLAMMS/vcfs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
     path input_file
@@ -341,28 +378,34 @@ workflow CLAMMS {
     // Step 3: Normalize depth of coverage per sample
     NORMALIZE_DOC(SAMTOOLS_DOC.out.coverage, GENERATE_WINDOWS.out.windows)
 
-    // Step 4: Collect normalized coverages and create PCA data
-    norm_coverage_ch = NORMALIZE_DOC.out.norm_coverage.map { sample_id, norm_cov -> norm_cov }
+    // Step 4: Collect normalized coverages deterministically and create PCA data
+    norm_coverage_ch = NORMALIZE_DOC.out.norm_coverage
+        .map { sample_id, norm_cov -> norm_cov }
         .ifEmpty { error "CLAMMS: no normalized coverage files were produced. Check upstream BAM/sample inputs." }
-    CREATE_PCA_DATA(norm_coverage_ch.collect())
+        .toSortedList { a, b -> a.name <=> b.name }
+    CREATE_PCA_DATA(norm_coverage_ch)
 
     // Step 5: Get Picard QC metrics per sample
     GET_PICARD_QC_METRICS(bam_ch)
     GET_PICARD_MEAN_INSERT_SIZE(bam_ch)
 
-    // Step 6: Combine all Picard QC metrics
+    // Step 6: Combine all Picard QC metrics deterministically
     all_metrics_ch = GET_PICARD_QC_METRICS.out.qc_metrics
         .mix(GET_PICARD_MEAN_INSERT_SIZE.out.ins_size_metrics)
         .map { sample_id, metrics -> metrics }
-        .collect()
+        .toSortedList { a, b -> a.name <=> b.name }
 
     COMBINE_PICARD_QC_METRICS(all_metrics_ch)
 
-    // Step 7: Create custom reference panel using all normalized coverages
+    // Step 7: Create custom reference panel (restricting KNN candidates to params.reference_samples when provided)
+    def ref_samples_path = (params.get('reference_samples', null) && file(params.reference_samples).exists())
+        ? file(params.reference_samples)
+        : file('NO_REF_SAMPLES_FILE')
     CREATE_CUSTOM_REF_PANEL(
-        NORMALIZE_DOC.out.norm_coverage.map { sample_id, norm_cov -> norm_cov }.collect(),
+        norm_coverage_ch,
         CREATE_PCA_DATA.out.pca_data,
-        COMBINE_PICARD_QC_METRICS.out.qcs_metrics
+        COMBINE_PICARD_QC_METRICS.out.qcs_metrics,
+        ref_samples_path
     )
 
     // Step 8: Train models per sample using its reference panel file
@@ -373,20 +416,21 @@ workflow CLAMMS {
     TRAIN_MODELS(
         ref_panel_per_sample_ch,
         GENERATE_WINDOWS.out.windows,
-        NORMALIZE_DOC.out.norm_coverage.map { sample_id, norm_cov -> norm_cov }.collect()
+        norm_coverage_ch
     )
 
     // Step 9: Call CNVs per sample by joining models with normalized coverage
     call_cnv_input_ch = TRAIN_MODELS.out.sample_models
-        .join(NORMALIZE_DOC.out.norm_coverage, by: 0)
+        .join(NORMALIZE_DOC.out.norm_coverage, by: 0, failOnMismatch: true)
 
     CALL_CNVS(call_cnv_input_ch)
 
-    // Step 10: Collect all per-sample CNV BED calls into unified cohort BED
+    // Step 10: Collect all per-sample CNV BED calls deterministically into unified cohort BED
     // (Quality score filtering is handled centrally in quality-filters.nf)
     clamms_cnvs_ch = CALL_CNVS.out.cnvs.map { sample_id, cnv_file -> cnv_file }
         .ifEmpty { error "CLAMMS: no CNV calls were produced. Check workflow inputs and model training outputs." }
-    COMBINE_CLAMMS_CNVS(clamms_cnvs_ch.collect())
+        .toSortedList { a, b -> a.name <=> b.name }
+    COMBINE_CLAMMS_CNVS(clamms_cnvs_ch)
 
     // Step 11: Convert raw combined BED to VCF
     CONVERT_CLAMMS_TO_VCF(

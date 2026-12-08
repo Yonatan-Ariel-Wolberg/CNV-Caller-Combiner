@@ -63,11 +63,17 @@ import numpy as np
 import pandas as pd
 import pysam
 from catboost import CatBoostClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GroupKFold
+try:
+    from sklearn.model_selection import StratifiedGroupKFold
+except ImportError:
+    StratifiedGroupKFold = None
 from sklearn.metrics import (
     precision_recall_curve,
     roc_curve,
     auc,
+    average_precision_score,
     fbeta_score,
     matthews_corrcoef,
     confusion_matrix
@@ -78,6 +84,32 @@ warnings.filterwarnings('ignore')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - [%(levelname)s] - %(message)s')
 
 
+# --- Shared CNV-Caller-Combiner error-handling & CNV_DEBUG=1 diagnostics ---
+try:
+    _bin_dir = str(__import__('pathlib').Path(__file__).resolve().parent)
+    if _bin_dir not in __import__('sys').path:
+        __import__('sys').path.insert(0, _bin_dir)
+    from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
+    from lib.interval_utils import IntervalIndex, norm_chrom as _norm_chrom, reciprocal_overlap as _reciprocal_overlap
+except Exception:
+    def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
+            __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
+    def _cnv_run_diag(fn, *_a, **_kw):
+        return fn() or 0
+    IntervalIndex = None
+    def _norm_chrom(c):
+        s = str(c).strip()
+        if s.lower().startswith('chr'):
+            s = s[3:]
+        return f"chr{s}" if s else ""
+    def _reciprocal_overlap(s1, e1, s2, e2):
+        if e1 <= s1 or e2 <= s2:
+            return 0.0
+        ov = min(e1, e2) - max(s1, s2)
+        return min(ov / float(e1 - s1), ov / float(e2 - s2)) if ov > 0 else 0.0
+# ---------------------------------------------------------------------------
+
 def parse_args():
     """
     Parses and sanitizes command-line arguments governing model training and VCF filtering.
@@ -87,10 +119,14 @@ def parse_args():
     )
     parser.add_argument('--features-dir', required=True,
                         help="Directory housing per-sample feature matrix TSVs extracted across caller outputs.")
-    parser.add_argument('--vcf-dir', required=True,
-                        help="Directory housing consensus merged VCF files destined for analytical filtering.")
-    parser.add_argument('--truth-labels', required=True,
-                        help="Path to gold-standard benchmark truth labels (e.g., DDD-UK array/MLPA truthset).")
+    parser.add_argument('--vcf-dir', default=None,
+                        help="Directory housing consensus merged VCF files destined for analytical filtering (optional when --train-only is set).")
+    parser.add_argument('--train-only', action='store_true',
+                        help="Train and serialize catboost_model.cbm + calibrator/metrics without VCF annotation or filtering (used by --workflow train).")
+    parser.add_argument('--truth-labels', default=None,
+                        help="Path to gold-standard benchmark truth labels (required for OOF training; optional when --pretrained-model is provided for clinical inference).")
+    parser.add_argument('--pretrained-model', default=None,
+                        help="Optional path to a frozen pretrained CatBoost .cbm model for inference-only deployment on unlabelled clinical cohorts (e.g., DDD-Africa; D3-09).")
     parser.add_argument('--output-dir', required=True,
                         help="Destination directory for validated VCFs, SHAP matrices, and statistical reports.")
     parser.add_argument('--probes-bed', default=None,
@@ -109,38 +145,96 @@ def parse_args():
                         help="Optional sample ID mapping file.")
     parser.add_argument('--eval-metric', choices=['PRAUC', 'F2', 'MCC'], default='PRAUC',
                         help="Primary optimization metric for tuning and feature pruning (default: PRAUC).")
+    parser.add_argument('--exclude-pangenome-features', action='store_true',
+                        help="Exclude all pg_* pangenome features from training for paired ablation or linear-equivalent benchmarking.")
+    parser.add_argument('--allow-mixed-aligner-pg-features', action='store_true',
+                        help="Override automatic quarantine of pg_* features when a training cohort mixes linear and pangenome BAMs.")
+    parser.add_argument('--calibrator-json', default=None,
+                        help="Optional path to companion Platt calibrator JSON sidecar for --pretrained-model inference "
+                             "(auto-discovered alongside <model>.calibration.json when omitted).")
+    parser.add_argument('--allow-single-sample-cv', action='store_true',
+                        help="Explicitly allow non-grouped StratifiedKFold fallback when N=1 patient (clearly flagged in outputs).")
     return parser.parse_args()
 
 
 def load_truth_labels(truth_file):
     """
-    Ingests and harmonizes gold-standard truth annotations from tabular formats (CSV/TSV).
+    Ingests and harmonizes gold-standard truth annotations from headered TSV/CSV OR
+    headerless 5/6-column pipeline truth BED files (e.g. ``chr1 10000 20000 DEL S1``; CRIT-09).
 
-    Performs dynamic delimiter sniffing and semantic schema reconciliation, mapping heterogeneous
-    nomenclature (e.g., 'Egan ID', 'pos', 'stop', 'SVType') into a uniform genomic interval schema:
+    Returns a DataFrame with columns:
     ['sample_id', 'chrom', 'start', 'end', 'cnv_type', 'truth_label'].
-
-    Args:
-        truth_file (str): Filesystem path to the validated truthset.
-
-    Returns:
-        pd.DataFrame: Cleaned, coordinate-validated truth records.
     """
-    # Attempt parsing using regex whitespace, falling back to comma or tab separators
-    try:
-        df = pd.read_csv(truth_file, sep=r'\s+', engine='python')
-        if len(df.columns) < 4:
-            df = pd.read_csv(truth_file, sep=',', engine='python')
-    except Exception:
+    if not os.path.exists(truth_file) or os.path.getsize(truth_file) == 0:
+        raise ValueError(f"Truth labels file is missing or empty: {truth_file}")
+
+    # Peek first non-comment, non-blank line (stripping UTF-8 BOM) to auto-detect headerless BED
+    first_data_line = None
+    with open(truth_file, 'r', encoding='utf-8-sig', errors='replace') as fh:
+        for raw in fh:
+            s = raw.strip()
+            if not s or s.startswith(('#', 'track', 'browser')):
+                continue
+            first_data_line = s
+            break
+    if not first_data_line:
+        raise ValueError(f"Truth labels file contains no data records: {truth_file}")
+
+    sep_char = ',' if (',' in first_data_line and '\t' not in first_data_line and len(first_data_line.split(',')) >= 4) else None
+    first_tokens = [t.strip() for t in (first_data_line.split(',') if sep_char == ',' else first_data_line.split())]
+    header_keywords = {
+        'sample_id', 'egan_id', 'sample', 'egaf', 'egan',
+        'chrom', 'chr', 'chromosome', 'start', 'pos', 'start_pos', 'begin',
+        'end', 'stop', 'end_pos', 'cnv_type', 'svtype', 'type', 'event_type',
+        'truth_label', 'label', 'class', 'validation_status',
+    }
+    def _is_int_tok(tok):
         try:
-            df = pd.read_csv(truth_file, sep='\t')
+            int(tok)
+            return True
+        except ValueError:
+            return False
+
+    is_headerless_bed = (
+        len(first_tokens) >= 5
+        and _is_int_tok(first_tokens[1])
+        and _is_int_tok(first_tokens[2])
+        and not any(t.lower() in header_keywords for t in first_tokens[:5])
+    )
+
+    if is_headerless_bed:
+        read_kw = {'sep': ',', 'engine': 'python'} if sep_char == ',' else {'sep': r'\s+', 'engine': 'python'}
+        df = pd.read_csv(truth_file, header=None, comment='#', encoding='utf-8-sig', **read_kw)
+        # Disambiguate standard 5-col BED: (chr, start, end, DEL/DUP, sample_id) vs (chr, start, end, sample_id, DEL/DUP)
+        c3_vals = set(df[3].astype(str).str.strip().str.upper().head(20))
+        c4_vals = set(df[4].astype(str).str.strip().str.upper().head(20))
+        sv_tokens = {'DEL', 'DUP', 'CNV', 'LOSS', 'GAIN', '<DEL>', '<DUP>', 'DELETION', 'DUPLICATION'}
+        if c3_vals & sv_tokens:
+            col_names = ['chrom', 'start', 'end', 'cnv_type', 'sample_id']
+        elif c4_vals & sv_tokens:
+            col_names = ['chrom', 'start', 'end', 'sample_id', 'cnv_type']
+        else:
+            col_names = ['chrom', 'start', 'end', 'cnv_type', 'sample_id']
+        if df.shape[1] >= 6:
+            col_names.append('truth_label')
+            col_names.extend([f'extra_{i}' for i in range(6, df.shape[1])])
+        df.columns = col_names[:df.shape[1]]
+        logging.info(f"Auto-detected headerless truth BED ({df.shape[1]} columns, {len(df)} rows) in {truth_file}")
+    else:
+        try:
+            df = pd.read_csv(truth_file, sep=r'\s+', engine='python', encoding='utf-8-sig')
+            if len(df.columns) < 4:
+                df = pd.read_csv(truth_file, sep=',', engine='python', encoding='utf-8-sig')
         except Exception:
-            df = pd.read_csv(truth_file, sep=None, engine='python')
+            try:
+                df = pd.read_csv(truth_file, sep='\t', encoding='utf-8-sig')
+            except Exception:
+                df = pd.read_csv(truth_file, sep=None, engine='python', encoding='utf-8-sig')
 
     # Semantic column dictionary: harmonizing diverse laboratory nomenclature into standard schema
     col_mapping = {}
     for col in df.columns:
-        col_lower = col.lower().strip()
+        col_lower = str(col).lstrip('\ufeff').lower().strip()
         if col_lower in ('sample_id', 'egan_id', 'sample', 'egaf', 'egan'):
             col_mapping[col] = 'sample_id'
         elif col_lower in ('chrom', 'chr', 'chromosome'):
@@ -167,12 +261,24 @@ def load_truth_labels(truth_file):
 
     # Purge records lacking essential physical coordinate definitions
     df = df.dropna(subset=['sample_id', 'chrom', 'start', 'end', 'truth_label'])
+    if df.empty:
+        raise ValueError(
+            f"Parsed 0 valid truth records from non-empty --truth-labels file '{truth_file}'. "
+            "Verify column headers (sample_id, chrom, start, end, cnv_type[, truth_label]) or 5-column BED format."
+        )
 
     # Enforce integer coordinate typing and string sample identifiers
+    df['start'] = pd.to_numeric(df['start'], errors='coerce')
+    df['end'] = pd.to_numeric(df['end'], errors='coerce')
+    df['truth_label'] = pd.to_numeric(df['truth_label'], errors='coerce')
+    df = df.dropna(subset=['start', 'end', 'truth_label'])
+    if df.empty:
+        raise ValueError(f"All rows in --truth-labels file '{truth_file}' had non-numeric coordinates/labels.")
     df['start'] = df['start'].astype(int)
     df['end'] = df['end'].astype(int)
-    df['chrom'] = df['chrom'].astype(str).str.replace('chr', '', regex=False)
-    df['sample_id'] = df['sample_id'].astype(str)
+    df['truth_label'] = df['truth_label'].astype(int)
+    df['chrom'] = df['chrom'].astype(str).str.replace('^chr', '', regex=True, case=False)
+    df['sample_id'] = df['sample_id'].astype(str).str.strip()
     return df
 
 
@@ -193,63 +299,55 @@ def _normalise_cnv_type(t):
 
 def load_probes_lookup(probes_bed_path):
     """
-    Ingests and parses target capture probes into an in-memory dictionary sorted by start coordinate
-    for O(log N) binary search probe intersection queries.
+    Ingests and parses target capture probes into per-chromosome IntervalIndex structures
+    for exact O(log N + k) nested/overlapping half-open interval queries (AUD-082).
     """
     if not probes_bed_path or not os.path.exists(probes_bed_path) or os.path.getsize(probes_bed_path) == 0:
         return {}
     probes_lookup = {}
     try:
         df = pd.read_csv(probes_bed_path, sep='\t', header=None, usecols=[0, 1, 2], comment='#')
-        df[0] = df[0].astype(str).str.replace('chr', '', regex=False)
+        df[0] = df[0].astype(str).str.replace('^chr', '', regex=True, case=False)
         df[1] = df[1].astype(int)
         df[2] = df[2].astype(int)
         for chrom, grp in df.groupby(0):
-            grp_sorted = grp.sort_values(1)
-            probes_lookup[str(chrom)] = (grp_sorted[1].tolist(), grp_sorted[2].tolist())
+            ivs = list(zip(grp[1].tolist(), grp[2].tolist()))
+            if IntervalIndex is not None:
+                probes_lookup[str(chrom)] = IntervalIndex(ivs)
+            else:
+                grp_sorted = grp.sort_values(1)
+                probes_lookup[str(chrom)] = (grp_sorted[1].tolist(), grp_sorted[2].tolist())
         logging.info(f"Loaded target probe lookup across {len(probes_lookup)} chromosomes from {probes_bed_path}.")
     except Exception as e:
         logging.warning(f"Could not load probes lookup from {probes_bed_path}: {e}")
     return probes_lookup
 
 
+def _probes_overlap(probes_entry, start, end):
+    """Exact half-open [start, end) overlap check against an IntervalIndex or tuple fallback."""
+    if probes_entry is None or end <= start:
+        return False
+    if IntervalIndex is not None and isinstance(probes_entry, IntervalIndex):
+        return probes_entry.has_overlap(start, end)
+    p_starts, p_ends = probes_entry
+    for s, e in zip(p_starts, p_ends):
+        if s >= end:
+            break
+        if e > start:
+            return True
+    return False
+
+
 def map_calls_to_truth(features_df, labels_df, min_reciprocal_overlap=0.5, probes_lookup=None):
     """
     Projects candidate consensus calls onto gold-standard truth annotations using
     unilateral overlap and target probe intersection.
-
-    BIOPHYSICAL JUSTIFICATION OF UNILATERAL & PROBE-AWARE TRUTH ASSIGNMENT:
-    In targeted capture exome sequencing, orthogonal benchmark truthsets (e.g. array-CGH)
-    span multi-megabase cytogenetic alterations while short-read exome calls evaluate
-    only targeted coding exons (kilobases). Requiring bilateral reciprocal overlap
-    (ro_truth >= 0.50) artificially fails because an exome call cannot span 50% of a
-    10 Mb cytogenetic event.
-
-    A candidate exome call is declared a TRUE POSITIVE (truth_label = 1) if:
-    1. Sample ID matches exactly.
-    2. CNV copy state matches (DEL with DEL, DUP with DUP).
-    3. Either:
-       a) Bilateral reciprocal overlap: ro_feature >= min_reciprocal_overlap and ro_truth >= min_reciprocal_overlap
-       b) Unilateral exome overlap: ro_feature >= min_reciprocal_overlap (at least 50% of the
-          exome call's footprint resides within the benchmark truth interval).
-       c) Target probe intersection: If probes_lookup is provided, the call overlaps >= 1
-          capture-target probe within the truth interval and exhibits ro_feature >= 0.20.
-
-    Args:
-        features_df (pd.DataFrame): Candidate call feature matrix.
-        labels_df (pd.DataFrame): Harmonized truth annotations.
-        min_reciprocal_overlap (float): Fractional overlap threshold (default: 0.5).
-        probes_lookup (dict): Optional pre-indexed target probes dictionary for probe verification.
-
-    Returns:
-        pd.DataFrame: Candidate calls annotated with empirical binary truth labels (0 or 1).
     """
     features = features_df.copy()
     labels = labels_df.copy()
 
-    # Harmonize chromosome prefixes and variant state nomenclature
-    features['chrom'] = features['chrom'].astype(str).str.replace('chr', '', regex=False)
-    labels['chrom'] = labels['chrom'].astype(str).str.replace('chr', '', regex=False)
+    features['chrom'] = features['chrom'].astype(str).str.replace('^chr', '', regex=True, case=False)
+    labels['chrom'] = labels['chrom'].astype(str).str.replace('^chr', '', regex=True, case=False)
     features['cnv_type_norm'] = features['cnv_type'].apply(_normalise_cnv_type)
     labels['cnv_type_norm'] = labels['cnv_type'].apply(_normalise_cnv_type)
 
@@ -258,8 +356,6 @@ def map_calls_to_truth(features_df, labels_df, min_reciprocal_overlap=0.5, probe
     labels['start'] = labels['start'].astype(int)
     labels['end'] = labels['end'].astype(int)
 
-    # Construct an in-memory spatial interval dictionary indexed by (sample_id, chrom)
-    # for optimal O(N) lookup efficiency without cartesian join overhead
     truth_lookup = {}
     for _, row in labels.iterrows():
         key = (str(row['sample_id']), str(row['chrom']))
@@ -275,47 +371,40 @@ def map_calls_to_truth(features_df, labels_df, min_reciprocal_overlap=0.5, probe
         key = (str(row['sample_id']), str(row['chrom']))
         assigned_label = 0
         if key in truth_lookup:
-            f_start = row['start']
-            f_end = row['end']
+            # Convert 1-based VCF POS to 0-based start for half-open BED/probe overlap
+            f_start = max(0, int(row['start']) - 1)
+            f_end = max(f_start + 1, int(row['end']))
             f_len = max(1, f_end - f_start)
             f_type = row['cnv_type_norm']
 
             for t in truth_lookup[key]:
-                # Require state concordance: DEL must match DEL, DUP must match DUP
                 if t['type'] != 'CNV' and f_type != 'CNV' and t['type'] != f_type:
                     continue
 
-                t_start = t['start']
-                t_end = t['end']
+                t_start = int(t['start'])
+                t_end = max(t_start + 1, int(t['end']))
                 t_len = max(1, t_end - t_start)
 
-                # Compute intersection interval
                 ov_start = max(f_start, t_start)
                 ov_end = min(f_end, t_end)
                 overlap = max(0, ov_end - ov_start)
 
-                # Assess overlap: bilateral, unilateral, or probe-level supported
                 if overlap > 0:
                     ro_feature = overlap / f_len
                     ro_truth = overlap / t_len
 
-                    # 1. Standard bilateral reciprocal overlap
                     is_bilateral = (ro_feature >= min_reciprocal_overlap and ro_truth >= min_reciprocal_overlap)
-
-                    # 2. Unilateral exome overlap on broad cytogenetic events
                     is_unilateral = (ro_feature >= min_reciprocal_overlap and (t_len >= f_len or ro_truth >= 0.10))
 
-                    # 3. Target probe-level verification
                     is_probe_supported = False
                     if probes_lookup and key[1] in probes_lookup:
-                        p_starts, p_ends = probes_lookup[key[1]]
-                        idx = bisect_left(p_ends, ov_start)
-                        if idx < len(p_starts) and p_starts[idx] < ov_end:
-                            is_probe_supported = True
+                        is_probe_supported = _probes_overlap(probes_lookup[key[1]], ov_start, ov_end)
 
                     if is_bilateral or is_unilateral or (is_probe_supported and ro_feature >= 0.20):
+                        if t['label'] == 1:
+                            assigned_label = 1
+                            break
                         assigned_label = t['label']
-                        break  # Satisfied by gold standard; advance to next candidate
 
         truth_labels.append(assigned_label)
 
@@ -323,47 +412,211 @@ def map_calls_to_truth(features_df, labels_df, min_reciprocal_overlap=0.5, probe
     return features
 
 
+def _make_group_splitter(y, sample_ids, max_splits=5, random_seed=42, allow_single_sample_cv=False):
+    """Build a StratifiedGroupKFold (preferred) or GroupKFold splitter safely.
+
+    CRIT-09: Never silently downgrades an N=1 single-patient cohort to non-grouped
+    StratifiedKFold (which leaks the same patient across train/val folds). Returns []
+    unless ``allow_single_sample_cv=True`` is explicitly requested.
+    """
+    g_arr = np.asarray(sample_ids, dtype=str)
+    y_arr = np.asarray(y, dtype=int)
+    n_groups = len(np.unique(g_arr))
+    pos_groups = len(np.unique(g_arr[y_arr == 1]))
+    neg_groups = len(np.unique(g_arr[y_arr == 0]))
+    if n_groups >= 2:
+        k = min(max_splits, n_groups)
+        if StratifiedGroupKFold is not None and min(pos_groups, neg_groups) >= 2:
+            k_strat = min(k, pos_groups, neg_groups)
+            if k_strat >= 2:
+                return list(StratifiedGroupKFold(n_splits=k_strat, shuffle=True, random_state=random_seed).split(np.zeros(len(y_arr)), y_arr, groups=g_arr))
+        return list(GroupKFold(n_splits=k).split(np.zeros(len(y_arr)), y_arr, groups=g_arr))
+    if not allow_single_sample_cv:
+        return []
+    min_class = min(int((y_arr == 1).sum()), int((y_arr == 0).sum()))
+    if min_class < 2:
+        return []
+    from sklearn.model_selection import StratifiedKFold
+    k = min(max_splits, min_class)
+    return list(StratifiedKFold(n_splits=k, shuffle=True, random_state=random_seed).split(np.zeros(len(y_arr)), y_arr))
+
+
+def _drop_constant_columns(X_train_df):
+    """Return columns with >1 distinct finite value strictly inside a training fold (AUD-034)."""
+    keep = []
+    for col in X_train_df.columns:
+        vals = X_train_df[col].dropna()
+        if vals.nunique() > 1:
+            keep.append(col)
+    return keep if keep else list(X_train_df.columns)
+
+
+def _calibrate_fold_scores_platt(fold_hp, X_tr, y_tr, g_tr, raw_va_margins, random_seed=42):
+    """Fit inner-CV Platt sigmoid calibration strictly inside training fold (AUD-034).
+
+    Calibrates raw CatBoost log-odds margins on inner OOF predictions using
+    unregularized balanced logistic regression (C=1e6, class_weight='balanced') so
+    probabilities pooled across outer folds share an identical calibrated 50/50
+    balanced-prior decision scale (compatible with threshold=0.5), while also
+    returning prevalence-calibrated probabilities for diagnostics.
+    """
+    n_pos_tr = int((y_tr == 1).sum())
+    n_neg_tr = int((y_tr == 0).sum())
+    pos_groups = len(np.unique(np.asarray(g_tr, dtype=str)[np.asarray(y_tr) == 1]))
+    if n_pos_tr < 4 or n_neg_tr < 4 or pos_groups < 2:
+        raw_probs = 1.0 / (1.0 + np.exp(-np.clip(raw_va_margins, -30.0, 30.0)))
+        return raw_probs, raw_probs
+
+    inner_splits = _make_group_splitter(y_tr, g_tr, max_splits=min(3, pos_groups), random_seed=random_seed + 100)
+    inner_oof_margins = np.full(len(y_tr), np.nan, dtype=float)
+    for idx_i, (itr, iva) in enumerate(inner_splits):
+        y_itr = y_tr.iloc[itr]
+        if len(np.unique(y_itr)) < 2:
+            continue
+        hp_i = dict(fold_hp)
+        hp_i['scale_pos_weight'] = float((y_itr == 0).sum()) / float((y_itr == 1).sum())
+        hp_i['random_seed'] = random_seed + 100 + idx_i
+        m_i = CatBoostClassifier(**hp_i)
+        m_i.fit(X_tr.iloc[itr], y_itr)
+        inner_oof_margins[iva] = m_i.predict(X_tr.iloc[iva], prediction_type='RawFormulaVal')
+
+    valid = np.isfinite(inner_oof_margins)
+    if valid.sum() < 6 or len(np.unique(y_tr.iloc[valid])) < 2:
+        raw_probs = 1.0 / (1.0 + np.exp(-np.clip(raw_va_margins, -30.0, 30.0)))
+        return raw_probs, raw_probs
+
+    m_in = inner_oof_margins[valid].reshape(-1, 1)
+    y_in = np.asarray(y_tr.iloc[valid], dtype=int)
+    m_va = np.asarray(raw_va_margins, dtype=float).reshape(-1, 1)
+
+    # Balanced-prior Platt for uniform cross-fold pooling at threshold=0.5
+    platt_bal = LogisticRegression(C=1e6, class_weight='balanced', solver='lbfgs', max_iter=500)
+    platt_bal.fit(m_in, y_in)
+    cal_bal = platt_bal.predict_proba(m_va)[:, 1]
+
+    # Prevalence-calibrated Platt posterior P(y=1 | x)
+    platt_prev = LogisticRegression(C=1e6, solver='lbfgs', max_iter=500)
+    platt_prev.fit(m_in, y_in)
+    cal_prev = platt_prev.predict_proba(m_va)[:, 1]
+    return cal_bal, cal_prev
+
+
+def _sigmoid_margins(margins):
+    arr = np.asarray(margins, dtype=float)
+    return 1.0 / (1.0 + np.exp(-np.clip(arr, -30.0, 30.0)))
+
+
+def _resolve_calibrator_path(model_path, explicit_path=None):
+    """Locate companion Platt calibrator JSON sidecar next to a serialized .cbm model."""
+    if explicit_path and os.path.exists(explicit_path):
+        return explicit_path
+    if not model_path:
+        return None
+    stem, _ = os.path.splitext(model_path)
+    for cand in (f"{stem}.calibration.json", f"{model_path}.calibration.json"):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def _extract_model_scale_pos_weight(cb_model):
+    """Extract training class imbalance weight from a loaded CatBoost model."""
+    try:
+        all_p = cb_model.get_all_params() or {}
+        if 'scale_pos_weight' in all_p and all_p['scale_pos_weight'] is not None:
+            spw = float(all_p['scale_pos_weight'])
+            if np.isfinite(spw) and spw > 0:
+                return spw
+        cw = all_p.get('class_weights')
+        if isinstance(cw, (list, tuple)) and len(cw) >= 2 and float(cw[0]) > 0:
+            spw = float(cw[1]) / float(cw[0])
+            if np.isfinite(spw) and spw > 0:
+                return spw
+    except Exception:
+        pass
+    return 1.0
+
+
+def _fit_deploy_platt_calibrator(oof_margins, y, feature_names, scale_weight, pg_active):
+    """Fit prevalence- and balanced-prior Platt calibrators strictly on OOF raw margins (HIGH-05)."""
+    m_arr = np.asarray(oof_margins, dtype=float)
+    y_arr = np.asarray(y, dtype=int)
+    valid = np.isfinite(m_arr)
+    n_pos = int((y_arr[valid] == 1).sum())
+    n_neg = int((y_arr[valid] == 0).sum())
+    if valid.sum() < 4 or n_pos < 2 or n_neg < 2:
+        return None
+    m_col = m_arr[valid].reshape(-1, 1)
+    y_v = y_arr[valid]
+    platt_prev = LogisticRegression(C=1e6, solver='lbfgs', max_iter=500)
+    platt_prev.fit(m_col, y_v)
+    platt_bal = LogisticRegression(C=1e6, class_weight='balanced', solver='lbfgs', max_iter=500)
+    platt_bal.fit(m_col, y_v)
+    return {
+        'schema_version': 1,
+        'calibration_method': 'platt_oof_logistic',
+        'feature_names': list(feature_names),
+        'n_train': int(valid.sum()),
+        'n_pos': n_pos,
+        'n_neg': n_neg,
+        'pi_train': round(float(n_pos) / float(n_pos + n_neg), 6),
+        'scale_pos_weight': round(float(scale_weight), 6),
+        'platt_prevalence': {
+            'coef': float(platt_prev.coef_[0][0]),
+            'intercept': float(platt_prev.intercept_[0]),
+        },
+        'platt_balanced': {
+            'coef': float(platt_bal.coef_[0][0]),
+            'intercept': float(platt_bal.intercept_[0]),
+        },
+        'pangenome_features_active': list(pg_active),
+    }
+
+
+def _ensure_polarity_consistent_l2r(df):
+    """Derive signed polarity-consistent log2 ratio (+ve when copy signal matches SVTYPE; HIGH-05)."""
+    if 'polarity_consistent_l2r' in df.columns and df['polarity_consistent_l2r'].notna().any():
+        return
+    l2r_series = None
+    for col in ('l2r_mean', 'log2_ratio', 'cnvkit_log2'):
+        if col in df.columns:
+            s = pd.to_numeric(df[col], errors='coerce')
+            l2r_series = s if l2r_series is None else l2r_series.combine_first(s)
+    if l2r_series is None or 'cnv_type' not in df.columns:
+        return
+    ct_num = pd.to_numeric(df['cnv_type'], errors='coerce')
+    sign = np.where(ct_num == 1.0, 1.0, np.where(ct_num == 0.0, -1.0, np.nan))
+    df['polarity_consistent_l2r'] = np.where(
+        np.isfinite(l2r_series.to_numpy(dtype=float)) & np.isfinite(sign),
+        np.round(l2r_series.to_numpy(dtype=float) * sign, 4),
+        np.nan,
+    )
+
+
 def run_recursive_shap_feature_selection(X, y, sample_ids, n_features=12, eval_metric='PRAUC', random_seed=42):
     """
-    Executes automated recursive feature pruning using CatBoost's native RecursiveByShapValues algorithm.
-
-    MATHEMATICAL & SCIENTIFIC PRINCIPLES:
-    - TreeSHAP (Lundberg et al., Nature Machine Intelligence 2020) computes exact Shapley values
-      measuring the expected marginal contribution of each genomic metric across all possible
-      feature coalitions.
-    - Unlike linear correlation or variance filters, RecursiveByShapValues evaluates feature utility
-      in the context of non-linear interactions (e.g. caller concordance amplified by high log2 ratio
-      variance).
-    - To eliminate patient data leakage during feature pruning, evaluation is conducted under
-      GroupKFold partitioning strictly stratified across unique sample identifiers.
-
-    Args:
-        X (pd.DataFrame): Continuous and ordinal feature matrix.
-        y (pd.Series): Binary truth classifications.
-        sample_ids (pd.Series): Patient/sample identifier array.
-        n_features (int): Cardinality of the target feature subset (default: 12).
-        eval_metric (str): Loss metric guiding pruning ('PRAUC' or 'Logloss').
-        random_seed (int): Deterministic PRNG seed.
-
-    Returns:
-        Tuple[List[str], Dict]: Pruned feature names and CatBoost feature selection summary metadata.
+    Executes automated recursive feature pruning using CatBoost's native RecursiveByShapValues
+    under StratifiedGroupKFold partitioning (AUD-034).
     """
     from catboost import CatBoostClassifier, Pool, EFeaturesSelectionAlgorithm
 
-    # Partition cohort across patient groups to prevent intra-library technical signature leakage
-    n_groups = len(np.unique(sample_ids))
-    if n_groups >= 2:
-        n_splits = min(5, n_groups)
-        gkf = GroupKFold(n_splits=n_splits)
-        train_idx, eval_idx = next(gkf.split(X, y, groups=sample_ids))
-    else:
-        from sklearn.model_selection import train_test_split
-        train_idx, eval_idx = train_test_split(np.arange(len(X)), test_size=0.25, random_state=random_seed)
+    # Drop constant / all-NaN columns strictly inside this training subset
+    active_cols = _drop_constant_columns(X)
+    X_act = X[active_cols]
 
-    X_train, y_train = X.iloc[train_idx], y.iloc[train_idx]
-    X_eval, y_eval = X.iloc[eval_idx], y.iloc[eval_idx]
+    splits = _make_group_splitter(y, sample_ids, max_splits=5, random_seed=random_seed)
+    if not splits:
+        logging.warning("Insufficient groups/classes for Recursive SHAP feature selection; retaining active columns.")
+        return list(X_act.columns), {}
+    train_idx, eval_idx = splits[0]
+    for tr_i, ev_i in splits:
+        if len(np.unique(y.iloc[tr_i])) == 2 and len(np.unique(y.iloc[ev_i])) == 2:
+            train_idx, eval_idx = tr_i, ev_i
+            break
 
-    # Calculate class weighting to address sparse positive class frequency
+    X_train, y_train = X_act.iloc[train_idx], y.iloc[train_idx]
+    X_eval, y_eval = X_act.iloc[eval_idx], y.iloc[eval_idx]
+
     n_neg = (y_train == 0).sum()
     n_pos = (y_train == 1).sum()
     scale_weight = float(n_neg) / float(n_pos) if n_pos > 0 else 1.0
@@ -378,12 +631,12 @@ def run_recursive_shap_feature_selection(X, y, sample_ids, n_features=12, eval_m
         learning_rate=0.05,
         scale_pos_weight=scale_weight,
         eval_metric=cb_metric,
-        nan_mode='Min',  # Treat missing caller metrics as negative infinity, preserving presence/absence signals
+        nan_mode='Min',
         random_seed=random_seed,
         verbose=0
     )
 
-    features_to_select = list(X.columns)
+    features_to_select = list(X_act.columns)
     if len(features_to_select) <= n_features:
         logging.info(f"Available feature cardinality ({len(features_to_select)}) <= target ({n_features}). Retaining all.")
         return features_to_select, {}
@@ -408,31 +661,11 @@ def run_recursive_shap_feature_selection(X, y, sample_ids, n_features=12, eval_m
 
 def run_group_aware_optuna_tuning(X, y, sample_ids, n_trials=30, eval_metric='PRAUC', random_seed=42):
     """
-    Conducts Bayesian Hyperparameter Optimization via Optuna under 5-Fold GroupKFold cross-validation.
+    Conducts zero-leakage Bayesian Hyperparameter Optimization via Optuna under
+    StratifiedGroupKFold cross-validation (AUD-034).
 
-    MATHEMATICAL & SCIENTIFIC PRINCIPLES:
-    - Evaluates hyperparameter configurations using a Tree-structured Parzen Estimator (TPE),
-      which constructs probabilistic models of objective score distributions l(x) and g(x).
-    - Optimizes decision tree architecture parameters:
-        * depth: [4, 7] (Constrains oblivious tree depth to control interaction complexity).
-        * learning_rate: [0.02, 0.12] (Governs gradient step shrinkage along the loss surface).
-        * l2_leaf_reg: [1.0, 10.0] (Penalizes extreme leaf weight magnitudes to mitigate noise fitting).
-        * border_count: [64, 128, 254] (Quantization granularity for continuous genomic metrics).
-        * rsm (Random Subspace Method): [0.7, 1.0] (Feature bagging fraction per split).
-    - Objective Metric: Maximizes Precision-Recall Area Under Curve (PR-AUC), which is strictly
-      invariant to large true-negative counts (unlike ROC-AUC), making it the gold standard
-      for rare genomic event classification (Davis & Goadrich, ICML 2006).
-
-    Args:
-        X (pd.DataFrame): Training feature matrix.
-        y (pd.Series): Binary labels.
-        sample_ids (pd.Series): Patient grouping labels.
-        n_trials (int): Cardinality of Bayesian exploration trials (default: 30).
-        eval_metric (str): Target optimization metric ('PRAUC', 'F2', 'MCC').
-        random_seed (int): PRNG seed.
-
-    Returns:
-        Tuple[Dict, float]: Optimal hyperparameter parameter dictionary and corresponding mean cross-validation score.
+    Never passes the scored validation fold (X_val, y_val) to CatBoost's eval_set /
+    early_stopping_rounds, preventing validation-fold early-stopping leakage.
     """
     try:
         import optuna
@@ -448,8 +681,10 @@ def run_group_aware_optuna_tuning(X, y, sample_ids, n_trials=30, eval_metric='PR
             'rsm': 0.8
         }, 0.0
 
+    # Pre-build deterministic StratifiedGroupKFold inner splits once
+    inner_splits = _make_group_splitter(y, sample_ids, max_splits=5, random_seed=random_seed)
+
     def objective(trial):
-        # Sample candidate configuration from bounded Bayesian prior distributions
         params = {
             'iterations': trial.suggest_int('iterations', 100, 350, step=50),
             'depth': trial.suggest_int('depth', 4, 7),
@@ -462,56 +697,37 @@ def run_group_aware_optuna_tuning(X, y, sample_ids, n_trials=30, eval_metric='PR
             'verbose': 0
         }
 
-        # Enforce zero-leakage patient grouping across 5 cross-validation folds
-        n_groups = len(np.unique(sample_ids))
-        n_splits = min(5, n_groups) if n_groups >= 2 else 2
-        gkf = GroupKFold(n_splits=n_splits)
         scores = []
-
-        splits_gen = gkf.split(X, y, groups=sample_ids) if n_groups >= 2 else [
-            (np.arange(len(X))[:int(0.75 * len(X))], np.arange(len(X))[int(0.75 * len(X)):])
-        ]
-
-        for train_idx, val_idx in splits_gen:
+        for train_idx, val_idx in inner_splits:
             X_train, y_train = X.iloc[train_idx], y.iloc[train_idx]
             X_val, y_val = X.iloc[val_idx], y.iloc[val_idx]
 
-            # Re-compute fold-specific class imbalance weights
-            n_pos = (y_train == 1).sum()
-            n_neg = (y_train == 0).sum()
-            scale_weight = float(n_neg) / float(n_pos) if n_pos > 0 else 1.0
-
-            # Guard against degenerated validation folds lacking class variance
-            if len(np.unique(y_val)) < 2:
+            n_pos = int((y_train == 1).sum())
+            n_neg = int((y_train == 0).sum())
+            if n_pos == 0 or n_neg == 0 or len(np.unique(y_val)) < 2:
                 continue
+            scale_weight = float(n_neg) / float(n_pos)
 
+            # Fit strictly on X_train without passing (X_val, y_val) to eval_set (AUD-034)
             model = CatBoostClassifier(**params, scale_pos_weight=scale_weight)
-            model.fit(
-                X_train, y_train,
-                eval_set=(X_val, y_val),
-                early_stopping_rounds=25,
-                verbose=False
-            )
+            model.fit(X_train, y_train, verbose=False)
 
             val_probs = model.predict_proba(X_val)[:, 1]
             val_preds = (val_probs >= 0.5).astype(int)
 
-            # Evaluate performance against user-specified optimization objective
             if eval_metric == 'PRAUC':
-                prec, rec, _ = precision_recall_curve(y_val, val_probs)
-                score = float(auc(rec, prec))
+                score = float(average_precision_score(y_val, val_probs))
             elif eval_metric == 'F2':
                 score = float(fbeta_score(y_val, val_preds, beta=2, zero_division=0))
             elif eval_metric == 'MCC':
                 score = float(matthews_corrcoef(y_val, val_preds)) if len(np.unique(val_preds)) > 1 else 0.0
             else:
-                prec, rec, _ = precision_recall_curve(y_val, val_probs)
-                score = float(auc(rec, prec))
+                score = float(average_precision_score(y_val, val_probs))
             scores.append(score)
 
         return float(np.mean(scores)) if scores else 0.0
 
-    logging.info(f"Launching Bayesian Hyperparameter Search ({n_trials} trials, metric: {eval_metric}, GroupKFold=5)...")
+    logging.info(f"Launching zero-leakage Bayesian Hyperparameter Search ({n_trials} trials, metric: {eval_metric}, StratifiedGroupKFold={len(inner_splits)})...")
     study = optuna.create_study(direction='maximize', sampler=optuna.samplers.TPESampler(seed=random_seed))
     study.optimize(objective, n_trials=n_trials)
 
@@ -572,15 +788,40 @@ def main():
             logging.warning(f"Could not load map file {args.map_file}: {e}")
 
     # -------------------------------------------------------------------------
-    # STAGE 2: Truthset Projection & Ground Truth Assignment
+    # STAGE 2: Inference-Only Mode (--pretrained-model) OR Truthset Projection
     # -------------------------------------------------------------------------
-    truth_df = load_truth_labels(args.truth_labels)
-    if args.map_file and 'id_map' in locals() and id_map:
-        truth_df['sample_id'] = truth_df['sample_id'].apply(lambda s: id_map.get(str(s).strip(), str(s).strip()))
-    logging.info(f"Loaded {len(truth_df)} validated gold-standard truth intervals.")
+    has_pretrained = bool(args.pretrained_model and os.path.exists(args.pretrained_model))
+    has_truth = bool(args.truth_labels and os.path.exists(args.truth_labels))
 
-    probes_lookup = load_probes_lookup(args.probes_bed) if args.probes_bed else None
-    merged = map_calls_to_truth(features_all, truth_df, probes_lookup=probes_lookup)
+    if not has_pretrained and not has_truth:
+        logging.error(
+            "Either --truth-labels (training/OOF CV mode) or --pretrained-model <.cbm> "
+            "(clinical inference-only mode) must be provided and exist."
+        )
+        sys.exit(2)
+
+    if has_truth:
+        truth_df = load_truth_labels(args.truth_labels)
+        if args.map_file and 'id_map' in locals() and id_map:
+            truth_df['sample_id'] = truth_df['sample_id'].apply(lambda s: id_map.get(str(s).strip(), str(s).strip()))
+        logging.info(f"Loaded {len(truth_df)} validated gold-standard truth intervals.")
+        probes_lookup = load_probes_lookup(args.probes_bed) if args.probes_bed else None
+        merged = map_calls_to_truth(features_all, truth_df, probes_lookup=probes_lookup)
+    else:
+        merged = features_all.copy()
+        merged['chrom'] = merged['chrom'].astype(str).str.replace('^chr', '', regex=True, case=False)
+        if 'cnv_type' in merged.columns:
+            merged['cnv_type_norm'] = merged['cnv_type'].apply(_normalise_cnv_type)
+        else:
+            merged['cnv_type_norm'] = 'CNV'
+        merged['start'] = merged['start'].astype(int)
+        merged['end'] = merged['end'].astype(int)
+        merged['truth_label'] = np.nan
+
+    # Ensure numeric polarity encoding (DEL=0, DUP=1) and signed polarity_consistent_l2r (HIGH-05)
+    if 'cnv_type' in merged.columns and not pd.api.types.is_numeric_dtype(merged['cnv_type']):
+        merged['cnv_type'] = merged['cnv_type_norm'].map({'DEL': 0.0, 'DUP': 1.0})
+    _ensure_polarity_consistent_l2r(merged)
 
     # -------------------------------------------------------------------------
     # STAGE 3: Strict Analytical Quarantining of Confounding Features
@@ -592,273 +833,671 @@ def main():
     # 2. 'strvctvre', 'strvctvre_score', 'phen2gene_score', 'biological_priority_score':
     #    Pathogenicity priors belong to CLINICAL UTILITY, not ANALYTICAL VALIDITY. CatBoost must
     #    discriminate physical CNVs from sequencing artifacts, completely blind to phenotype.
+    # 3. 'chrom_encoded': Excluded to prevent chromosomal memorisation / cohort-specific
+    #    karyotype leakage across folds and to preserve cross-cohort transferability.
     excluded_cols = [
-        'sample_id', 'chrom', 'start', 'end', 'cnv_type', 'cnv_type_norm',
+        'sample_id', 'chrom', 'chrom_encoded', 'start', 'end', 'cnv_type_norm',
         'is_precise', 'is_sv_refined', 'strvctvre_score', 'biological_priority_score',
-        'strvctvre', 'phen2gene_score'
+        'strvctvre', 'phen2gene_score',
+        # Exact collinear duplicate aliases produced for backward-compatible TSV export (AUD-034)
+        'is_gcnv', 'number_of_callers', 'bin_weight', 'depth_ratio',
     ]
     X_cols = [c for c in merged.columns if c not in excluded_cols and c != 'truth_label']
 
     # Isolate continuous and discrete numerical columns for CatBoost ingestion
     X = merged[X_cols].select_dtypes(include=[np.number])
-    logging.info(f"Ingested {X.shape[1]} features for CatBoost optimization: {list(X.columns)}")
+    sample_ids = merged['sample_id'].astype(str)
+
+    # Pangenome feature governance: paired ablation switch & mixed-aligner confounding guard
+    pg_cols_present = [c for c in X.columns if c.startswith('pg_')]
+    bam_pg_cols = [c for c in pg_cols_present if c != 'pg_refgap_overlap_pct']
+    mixed_aligner_quarantined = False
+    pangenome_sample_coverage = {'n_pg_samples': 0, 'n_total_samples': int(sample_ids.nunique())}
+    if bam_pg_cols:
+        sample_has_pg = merged.groupby(sample_ids)[bam_pg_cols].apply(lambda d: bool(d.notna().any().any()))
+        n_pg_samples = int(sample_has_pg.sum())
+        n_tot_samples = int(len(sample_has_pg))
+        pangenome_sample_coverage = {'n_pg_samples': n_pg_samples, 'n_total_samples': n_tot_samples}
+    else:
+        n_pg_samples = 0
+        n_tot_samples = int(sample_ids.nunique())
+
+    if args.exclude_pangenome_features and pg_cols_present:
+        X = X.drop(columns=pg_cols_present)
+        logging.info(f"Excluded {len(pg_cols_present)} pangenome pg_* feature(s) via --exclude-pangenome-features: {pg_cols_present}")
+    elif (not has_pretrained) and bam_pg_cols and (0 < n_pg_samples < n_tot_samples):
+        if not args.allow_mixed_aligner_pg_features:
+            X = X.drop(columns=pg_cols_present)
+            mixed_aligner_quarantined = True
+            logging.warning(
+                f"MIXED-ALIGNER CONFOUNDING GUARD: {n_pg_samples}/{n_tot_samples} training samples carry "
+                f"pangenome BAM pg_* features while {n_tot_samples - n_pg_samples}/{n_tot_samples} are linear/NaN. "
+                f"Auto-quarantining {len(pg_cols_present)} pg_* feature(s) to prevent CatBoost nan_mode='Min' "
+                f"from exploiting aligner provenance as a batch shortcut. Pass --allow-mixed-aligner-pg-features to override."
+            )
+        else:
+            logging.warning(
+                f"MIXED-ALIGNER OVERRIDE ACTIVE (--allow-mixed-aligner-pg-features): retaining pg_* features "
+                f"across {n_pg_samples}/{n_tot_samples} pangenome samples."
+            )
+
+    logging.info(f"Ingested {X.shape[1]} orthogonal candidate features (chrom_encoded & exact duplicates excluded): {list(X.columns)}")
     tractability_cols = [c for c in X.columns if 'consensus' in c or 'poor_target' in c]
     if tractability_cols:
         logging.info(f"Target Tractability Penalisation active with features: {tractability_cols}")
-    y = merged['truth_label']
-    sample_ids = merged['sample_id']
+    pg_active_cols = [c for c in X.columns if c.startswith('pg_') and X[c].dropna().nunique() > 1]
+    if pg_active_cols:
+        logging.info(f"Pangenome graph alignment features active ({len(pg_active_cols)}): {pg_active_cols}")
 
-    # Compute empirical class imbalance weight: W_pos = N_neg / N_pos
-    n_neg = int((y == 0).sum())
-    n_pos = int((y == 1).sum())
-    scale_weight = float(n_neg) / float(n_pos) if n_pos > 0 else 1.0
-    logging.info(f"Cohort Distribution: Negatives={n_neg}, Positives={n_pos}. ScalePosWeight={scale_weight:.4f}")
-
-    # -------------------------------------------------------------------------
-    # STAGE 4: Recursive SHAP Feature Pruning (Optional / Configurable)
-    # -------------------------------------------------------------------------
-    if args.select_features:
-        if n_pos > 0 and n_neg > 0:
-            selected_features, sel_summary = run_recursive_shap_feature_selection(
-                X, y, sample_ids,
-                n_features=args.n_features,
-                eval_metric=args.eval_metric
+    calibrator_used_path = None
+    evaluation_protocol_label = "Nested Patient-Grouped Out-of-Fold Cross-Validation"
+    evaluation_mode_key = "nested_stratified_patient_grouped_oof_cv"
+    if has_pretrained:
+        logging.info(f"Inference-only deployment mode: loading frozen CatBoost model from {args.pretrained_model}")
+        pretrained_model = CatBoostClassifier()
+        pretrained_model.load_model(args.pretrained_model)
+        model_features = list(pretrained_model.feature_names_ or [])
+        if not model_features:
+            model_features = list(X.columns)
+        X_infer = pd.DataFrame(index=merged.index)
+        missing_feats = []
+        for mf in model_features:
+            if mf in merged.columns:
+                X_infer[mf] = pd.to_numeric(merged[mf], errors='coerce')
+            else:
+                X_infer[mf] = np.nan
+                missing_feats.append(mf)
+        if missing_feats:
+            logging.warning(
+                f"Pretrained model expects {len(missing_feats)} feature(s) absent from cohort matrix "
+                f"(filled with NaN for native CatBoost nan_mode handling): {missing_feats}"
             )
-            X = X[selected_features]
-        else:
-            logging.warning("Cohort exhibits zero variance in positive/negative classes. Preserving top features.")
-            selected_features = list(X.columns[:args.n_features])
-            X = X[selected_features]
+        # Cross-aligner domain-shift warning guard when a pangenome-trained model scores linear BAMs
+        pg_model_feats = [mf for mf in model_features if mf.startswith('pg_')]
+        if pg_model_feats:
+            high_miss_pg = [mf for mf in pg_model_feats if len(X_infer) > 0 and float(X_infer[mf].isna().mean()) > 0.90]
+            if high_miss_pg:
+                logging.warning(
+                    f"CROSS-ALIGNER DOMAIN SHIFT WARNING: Pretrained model relies on {len(pg_model_feats)} pangenome "
+                    f"pg_* feature(s), of which {len(high_miss_pg)} exceed 90% NaN in this inference cohort ({high_miss_pg}). "
+                    f"Realign this cohort with --enable_pangenome_realign true or deploy a linear-trained .cbm model."
+                )
 
-        feat_path = os.path.join(args.output_dir, 'selected_features.txt')
-        with open(feat_path, 'w') as f:
-            for feat in selected_features:
-                f.write(f"{feat}\n")
-        logging.info(f"Recorded {len(selected_features)} selected features in {feat_path}")
+        raw_margins = pretrained_model.predict(X_infer, prediction_type='RawFormulaVal')
+        raw_probs = pretrained_model.predict_proba(X_infer)[:, 1]
+        model_spw = _extract_model_scale_pos_weight(pretrained_model)
 
-    # -------------------------------------------------------------------------
-    # STAGE 5: Bayesian Hyperparameter Optimization & Model Fitting
-    # -------------------------------------------------------------------------
-    model_params = {
-        'iterations': 150,
-        'depth': 6,
-        'learning_rate': 0.05,
-        'l2_leaf_reg': 3.0,
-        'scale_pos_weight': scale_weight,
-        'nan_mode': 'Min',
-        'random_state': 42,
-        'verbose': 0
-    }
+        cal_path = _resolve_calibrator_path(args.pretrained_model, args.calibrator_json)
+        cal_meta = None
+        if cal_path:
+            try:
+                with open(cal_path, 'r', encoding='utf-8') as cf:
+                    cal_meta = json.load(cf)
+                calibrator_used_path = cal_path
+            except Exception as e:
+                logging.warning(f"Failed to load companion calibrator sidecar {cal_path}: {e}")
+                cal_meta = None
 
-    if args.tune_hyperparameters:
-        if n_pos > 0 and n_neg > 0:
-            best_params, best_metric_val = run_group_aware_optuna_tuning(
-                X, y, sample_ids,
-                n_trials=args.n_trials,
-                eval_metric=args.eval_metric
+        if cal_meta and isinstance(cal_meta.get('platt_prevalence'), dict):
+            pp = cal_meta['platt_prevalence']
+            oof_probs_calibrated = _sigmoid_margins(float(pp['coef']) * raw_margins + float(pp['intercept']))
+            if isinstance(cal_meta.get('platt_balanced'), dict):
+                pb = cal_meta['platt_balanced']
+                probs = _sigmoid_margins(float(pb['coef']) * raw_margins + float(pb['intercept']))
+            else:
+                probs = raw_probs
+            if cal_meta.get('scale_pos_weight'):
+                model_spw = float(cal_meta['scale_pos_weight'])
+            logging.info(
+                f"Applied companion Platt calibrator sidecar ({os.path.basename(cal_path)}): "
+                f"scale_pos_weight={model_spw:.2f}, pi_train={cal_meta.get('pi_train')}"
             )
-            model_params.update(best_params)
-            model_params['scale_pos_weight'] = scale_weight
         else:
-            logging.warning("Insufficient class balance for Bayesian tuning. Applying pre-calibrated baseline.")
-            best_params = {k: v for k, v in model_params.items() if k in ['iterations', 'depth', 'learning_rate', 'l2_leaf_reg']}
-            best_metric_val = 0.0
+            probs = raw_probs
+            # HIGH-05: Refuse to label raw scale_pos_weight-skewed probabilities as Platt-calibrated!
+            oof_probs_calibrated = np.full(len(merged), np.nan, dtype=float)
+            logging.warning(
+                f"No companion Platt calibrator sidecar (.calibration.json) found for {os.path.basename(args.pretrained_model)} "
+                f"(model scale_pos_weight={model_spw:.2f}). Leaving pred_prob_calibrated=NaN instead of mislabelling raw skewed scores."
+            )
 
-        hp_path = os.path.join(args.output_dir, 'best_hyperparameters.json')
-        with open(hp_path, 'w') as f:
-            json.dump({'best_hyperparameters': best_params, 'best_metric_val': best_metric_val, 'metric': args.eval_metric}, f, indent=2)
-        logging.info(f"Recorded optimal hyperparameter ensemble in {hp_path}")
-
-    # Execute full cohort model fitting
-    if n_pos == 0 or n_neg == 0:
-        logging.warning("Single-class target partition. Assigning deterministic probability bounds.")
-        probs = np.ones(len(merged)) if n_pos > 0 else np.zeros(len(merged))
-    else:
-        model = CatBoostClassifier(**model_params)
+        selected_features = model_features
+        n_pos = int((merged['truth_label'] == 1).sum()) if has_truth else 0
+        n_neg = int((merged['truth_label'] == 0).sum()) if has_truth else 0
+        scale_weight = model_spw if (not has_truth or n_pos == 0) else (float(n_neg) / float(n_pos))
+        y = merged['truth_label'].fillna(0).astype(int) if has_truth else pd.Series(np.zeros(len(merged), dtype=int))
+        oof_shap_full = np.zeros((len(merged), len(model_features)), dtype=float)
+        col_to_idx = {c: i for i, c in enumerate(model_features)}
         try:
-            model.fit(X, y)
-            probs = model.predict_proba(X)[:, 1]
+            from catboost import Pool
+            shap_raw = pretrained_model.get_feature_importance(Pool(X_infer), type='ShapValues')
+            oof_shap_full = shap_raw[:, :-1]
+            shap_df = pd.DataFrame(oof_shap_full, columns=model_features)
+            shap_df.insert(0, 'sample_id', merged['sample_id'].values)
+            shap_df.to_csv(os.path.join(args.output_dir, 'catboost_shap_values.tsv'), sep='\t', index=False)
         except Exception as e:
-            logging.warning(f"CatBoost fitting exception: {e}. Defaulting to truth labels as fallback.")
-            probs = y.astype(float).to_numpy()
+            logging.warning(f"Pretrained-model SHAP export skipped: {e}")
+    else:
+        y = merged['truth_label'].astype(int)
+        # Compute cohort-level class imbalance weight: W_pos = N_neg / N_pos (reported & used for deployment model)
+        n_neg = int((y == 0).sum())
+        n_pos = int((y == 1).sum())
+        scale_weight = float(n_neg) / float(n_pos) if n_pos > 0 else 1.0
+        logging.info(f"Cohort Distribution: Negatives={n_neg}, Positives={n_pos}. ScalePosWeight={scale_weight:.4f}")
+
+        # -------------------------------------------------------------------------
+        # STAGES 4 & 5: Nested Zero-Leakage Patient-Grouped Out-of-Fold Evaluation
+        # -------------------------------------------------------------------------
+        cb_threads = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else min(4, os.cpu_count() or 2)
+        base_model_params = {
+            'iterations': 150,
+            'depth': 6,
+            'learning_rate': 0.05,
+            'l2_leaf_reg': 3.0,
+            'nan_mode': 'Min',
+            'thread_count': max(1, min(4, cb_threads)),
+            'verbose': 0,
+        }
+
+        selected_features = list(X.columns)
+        oof_shap_full = np.zeros((len(merged), X.shape[1]), dtype=float)
+        oof_probs_calibrated = np.zeros(len(merged), dtype=float)
+        col_to_idx = {c: i for i, c in enumerate(X.columns)}
+        fold_records = []
+
+        if n_pos == 0 or n_neg == 0:
+            logging.warning("Single-class target partition. Assigning deterministic probability bounds (cannot fit binary classifier).")
+            probs = np.ones(len(merged), dtype=float) if n_pos > 0 else np.zeros(len(merged), dtype=float)
+            oof_probs_calibrated = probs.copy()
+        else:
+            unique_patients = np.unique(sample_ids)
+            n_groups = len(unique_patients)
+            outer_splits = _make_group_splitter(
+                y, sample_ids, max_splits=5, random_seed=42,
+                allow_single_sample_cv=args.allow_single_sample_cv,
+            )
+            from catboost import Pool
+
+            if not outer_splits:
+                evaluation_mode_key = "warning_non_grouped_fallback_direct_fit"
+                evaluation_protocol_label = (
+                    f"WARNING: NON-GROUPED FALLBACK (N={n_groups} patient(s); patient-grouped CV requires >= 2 patients)"
+                )
+                logging.warning(
+                    f"Small-cohort fallback: insufficient patients/class counts for K>=2 patient-grouped CV "
+                    f"(n_groups={n_groups}, n_pos={n_pos}, n_neg={n_neg}). Fitting direct model on full dataset."
+                )
+                active_global_cols = _drop_constant_columns(X)
+                selected_features = active_global_cols
+                deploy_params = dict(base_model_params)
+                deploy_params['scale_pos_weight'] = scale_weight
+                deploy_params['random_seed'] = 42
+                if len(y) < 10:
+                    deploy_params['bootstrap_type'] = 'No'
+                    deploy_params['depth'] = min(deploy_params.get('depth', 6), 3)
+                deploy_model = CatBoostClassifier(**deploy_params)
+                deploy_model.fit(X[selected_features], y)
+                deploy_model.save_model(os.path.join(args.output_dir, 'catboost_model.cbm'))
+                probs = deploy_model.predict_proba(X[selected_features])[:, 1]
+                oof_probs_calibrated = probs.copy()
+                try:
+                    full_pool = Pool(X[selected_features], y)
+                    shap_raw = deploy_model.get_feature_importance(full_pool, type='ShapValues')
+                    feat_indices = [col_to_idx[c] for c in selected_features]
+                    oof_shap_full[:, feat_indices] = shap_raw[:, :-1]
+                except Exception as e:
+                    logging.warning(f"Small-cohort SHAP computation skipped: {e}")
+            else:
+                if n_groups < 2:
+                    evaluation_mode_key = "warning_non_grouped_single_sample_cv"
+                    evaluation_protocol_label = (
+                        f"WARNING: NON-GROUPED FALLBACK (N={n_groups} patient; --allow-single-sample-cv StratifiedKFold)"
+                    )
+                    logging.warning(
+                        f"NON-GROUPED SINGLE-SAMPLE CV ACTIVE (N={n_groups} patient): StratifiedKFold splits observations "
+                        f"within the same patient and does NOT prevent patient leakage."
+                    )
+                else:
+                    logging.info(f"Executing nested {len(outer_splits)}-fold patient-grouped Out-of-Fold CV across {n_groups} patients...")
+
+                oof_probs = np.zeros(len(merged), dtype=float)
+                oof_raw_margins = np.full(len(merged), np.nan, dtype=float)
+                feature_votes = {c: 0 for c in X.columns}
+
+                for fold_idx, (tr_idx, va_idx) in enumerate(outer_splits):
+                    X_tr_raw, y_tr, g_tr = X.iloc[tr_idx], y.iloc[tr_idx], sample_ids.iloc[tr_idx]
+                    X_va_raw, y_va = X.iloc[va_idx], y.iloc[va_idx]
+
+                    # Guard invariant: strict patient disjointness between train and validation folds
+                    if n_groups >= 2:
+                        overlap_pts = set(g_tr.unique()).intersection(set(sample_ids.iloc[va_idx].unique()))
+                        if overlap_pts:
+                            raise RuntimeError(f"Patient leakage detected in fold {fold_idx}: {overlap_pts}")
+
+                    n_pos_tr = int((y_tr == 1).sum())
+                    n_neg_tr = int((y_tr == 0).sum())
+                    if n_pos_tr == 0 or n_neg_tr == 0:
+                        logging.warning(f"Fold {fold_idx}: single-class training split (pos={n_pos_tr}, neg={n_neg_tr}).")
+                        fill_v = 1.0 if n_pos_tr > 0 else 0.0
+                        oof_probs[va_idx] = fill_v
+                        oof_probs_calibrated[va_idx] = fill_v
+                        continue
+
+                    # Drop dead / constant / all-NaN columns strictly inside training fold (AUD-034)
+                    active_fold_cols = _drop_constant_columns(X_tr_raw)
+                    X_tr = X_tr_raw[active_fold_cols]
+                    X_va = X_va_raw[active_fold_cols]
+
+                    # Nested Stage 4: Recursive SHAP feature pruning strictly inside training fold
+                    if args.select_features:
+                        fold_feats, _ = run_recursive_shap_feature_selection(
+                            X_tr, y_tr, g_tr,
+                            n_features=args.n_features,
+                            eval_metric=args.eval_metric,
+                            random_seed=42 + fold_idx,
+                        )
+                    else:
+                        fold_feats = list(active_fold_cols)
+
+                    for f_name in fold_feats:
+                        feature_votes[f_name] = feature_votes.get(f_name, 0) + 1
+
+                    # Nested Stage 5: Zero-leakage Bayesian Optuna tuning strictly inside training fold
+                    fold_hp = dict(base_model_params)
+                    fold_inner_score = 0.0
+                    if args.tune_hyperparameters:
+                        best_bp, fold_inner_score = run_group_aware_optuna_tuning(
+                            X_tr[fold_feats], y_tr, g_tr,
+                            n_trials=args.n_trials,
+                            eval_metric=args.eval_metric,
+                            random_seed=42 + fold_idx,
+                        )
+                        fold_hp.update(best_bp)
+
+                    fold_scale_weight = float(n_neg_tr) / float(n_pos_tr)
+                    fold_hp['scale_pos_weight'] = fold_scale_weight
+                    fold_hp['random_seed'] = 42 + fold_idx
+
+                    fold_model = CatBoostClassifier(**fold_hp)
+                    fold_model.fit(X_tr[fold_feats], y_tr)
+
+                    # Out-of-fold margins calibrated via fold-nested Platt scaling so pooled
+                    # OOF scores share a uniform calibrated decision scale across folds (AUD-034)
+                    va_margins = fold_model.predict(X_va[fold_feats], prediction_type='RawFormulaVal')
+                    oof_raw_margins[va_idx] = va_margins
+                    va_probs_bal, va_probs_prev = _calibrate_fold_scores_platt(
+                        fold_hp, X_tr[fold_feats], y_tr, g_tr, va_margins, random_seed=42 + fold_idx
+                    )
+                    oof_probs[va_idx] = va_probs_bal
+                    oof_probs_calibrated[va_idx] = va_probs_prev
+
+                    # Out-of-fold TreeSHAP attributions on held-out validation patients
+                    try:
+                        va_pool = Pool(X_va[fold_feats], y_va)
+                        shap_raw = fold_model.get_feature_importance(va_pool, type='ShapValues')
+                        shap_vals = shap_raw[:, :-1]
+                        feat_indices = [col_to_idx[c] for c in fold_feats]
+                        oof_shap_full[np.ix_(va_idx, feat_indices)] = shap_vals
+                    except Exception as e:
+                        logging.warning(f"Fold {fold_idx}: OOF SHAP computation skipped: {e}")
+
+                    fold_prauc = float(average_precision_score(y_va, va_probs_bal)) if len(np.unique(y_va)) > 1 else float('nan')
+                    fold_records.append({
+                        'fold': fold_idx,
+                        'n_train': int(len(tr_idx)),
+                        'n_val': int(len(va_idx)),
+                        'n_pos_val': int((y_va == 1).sum()),
+                        'val_prauc': None if math.isnan(fold_prauc) else round(fold_prauc, 4),
+                        'inner_cv_score': round(float(fold_inner_score), 4),
+                        'hyperparameters': {k: v for k, v in fold_hp.items() if k in ('iterations', 'depth', 'learning_rate', 'l2_leaf_reg', 'border_count', 'rsm')},
+                        'selected_features': fold_feats,
+                    })
+
+                probs = oof_probs
+
+                # Consensus selected features ranked by outer-fold stability then mean |OOF SHAP|
+                active_global_cols = _drop_constant_columns(X)
+                if args.select_features:
+                    mean_abs_oof_shap = np.mean(np.abs(oof_shap_full), axis=0)
+                    ranked_cols = sorted(
+                        active_global_cols,
+                        key=lambda c: (feature_votes.get(c, 0), float(mean_abs_oof_shap[col_to_idx[c]])),
+                        reverse=True,
+                    )
+                    selected_features = ranked_cols[:args.n_features]
+                    feat_path = os.path.join(args.output_dir, 'selected_features.txt')
+                    with open(feat_path, 'w') as f:
+                        for feat in selected_features:
+                            f.write(f"{feat}\n")
+                    logging.info(f"Recorded {len(selected_features)} consensus nested-CV features in {feat_path}")
+                else:
+                    selected_features = active_global_cols
+
+                # Fit final deployment model on full cohort strictly for external-cohort serialization
+                deploy_params = dict(base_model_params)
+                if fold_records:
+                    hp_keys = ('iterations', 'depth', 'learning_rate', 'l2_leaf_reg', 'rsm')
+                    for k in hp_keys:
+                        vals = [r['hyperparameters'][k] for r in fold_records if k in r['hyperparameters']]
+                        if vals:
+                            deploy_params[k] = int(round(float(np.median(vals)))) if k in ('iterations', 'depth') else float(np.median(vals))
+                    bc_vals = [r['hyperparameters']['border_count'] for r in fold_records if 'border_count' in r['hyperparameters']]
+                    if bc_vals:
+                        deploy_params['border_count'] = int(max(set(bc_vals), key=bc_vals.count))
+                deploy_params['scale_pos_weight'] = scale_weight
+                deploy_params['random_seed'] = 42
+
+                deploy_model = CatBoostClassifier(**deploy_params)
+                deploy_model.fit(X[selected_features], y)
+                deploy_model_path = os.path.join(args.output_dir, 'catboost_model.cbm')
+                deploy_model.save_model(deploy_model_path)
+
+                # HIGH-05: Serialize companion OOF Platt calibrator sidecar alongside catboost_model.cbm
+                deploy_pg_active = [c for c in selected_features if c.startswith('pg_')]
+                cal_payload = _fit_deploy_platt_calibrator(
+                    oof_raw_margins, y, selected_features, scale_weight, deploy_pg_active
+                )
+                cal_sidecar_path = os.path.join(args.output_dir, 'catboost_model.calibration.json')
+                if cal_payload is not None:
+                    with open(cal_sidecar_path, 'w', encoding='utf-8') as cf:
+                        json.dump(cal_payload, cf, indent=2)
+                    calibrator_used_path = cal_sidecar_path
+                    logging.info(f"Serialized companion Platt calibrator sidecar to {cal_sidecar_path}")
+
+                hp_path = os.path.join(args.output_dir, 'best_hyperparameters.json')
+                with open(hp_path, 'w') as f:
+                    json.dump({
+                        'evaluation_mode': evaluation_mode_key,
+                        'platt_fold_calibration': True,
+                        'platt_calibrator_sidecar': os.path.basename(cal_sidecar_path) if cal_payload is not None else None,
+                        'chrom_encoded_excluded': True,
+                        'pangenome_features_active': deploy_pg_active,
+                        'pangenome_sample_coverage': pangenome_sample_coverage,
+                        'mixed_aligner_quarantined': mixed_aligner_quarantined,
+                        'metric': args.eval_metric,
+                        'consensus_hyperparameters': deploy_params,
+                        'consensus_features': selected_features,
+                        'feature_fold_votes': feature_votes,
+                        'per_fold_results': fold_records,
+                    }, f, indent=2)
+                logging.info(f"Recorded nested-CV hyperparameter & stability metadata in {hp_path}")
 
     merged['pred_prob'] = probs
+    merged['pred_prob_calibrated'] = oof_probs_calibrated
     merged['pred_label'] = (probs >= args.threshold).astype(int)
 
     # -------------------------------------------------------------------------
-    # STAGE 6: Diagnostic Discrimination Curves & SHAP Value Export
+    # STAGE 6: Out-of-Fold Diagnostic Discrimination Curves & SHAP Value Export
     # -------------------------------------------------------------------------
     auroc = 0.0
     prauc = 0.0
     if n_pos > 0 and n_neg > 0:
         try:
-            # AU-ROC Curve Calculation
+            # AU-ROC Curve Calculation (Out-of-Fold)
             fpr, tpr, _ = roc_curve(y, probs)
             auroc = float(auc(fpr, tpr))
             roc_df = pd.DataFrame({'FPR': fpr, 'TPR': tpr})
             roc_df.to_csv(os.path.join(args.output_dir, 'catboost_roc_data.tsv'), sep='\t', index=False)
 
-            # Precision-Recall Curve Calculation (PR-AUC)
+            # Exact Step-Function Precision-Recall AUC (Average Precision, Out-of-Fold)
             prec, rec, _ = precision_recall_curve(y, probs)
-            prauc = float(auc(rec, prec))
+            prauc = float(average_precision_score(y, probs))
             pr_df = pd.DataFrame({'Recall': rec, 'Precision': prec})
             pr_df.to_csv(os.path.join(args.output_dir, 'catboost_pr_data.tsv'), sep='\t', index=False)
-            logging.info(f"Analytical Model Performance - AU-ROC: {auroc:.4f} | PR-AUC: {prauc:.4f}")
+            logging.info(f"Out-of-Fold Analytical Model Performance - AU-ROC: {auroc:.4f} | PR-AUC (AP): {prauc:.4f}")
         except Exception as e:
             logging.warning(f"Failed to generate AU-ROC / PR-AUC curves: {e}")
 
-        # Export individual variant SHAP attribution matrices
-        try:
-            from catboost import Pool
-            train_pool = Pool(X, y)
-            shap_raw = model.get_feature_importance(train_pool, type='ShapValues')
-            shap_vals = shap_raw[:, :-1]  # Exclude expected bias offset column
-            shap_df = pd.DataFrame(shap_vals, columns=X.columns)
-            shap_df.insert(0, 'sample_id', merged['sample_id'])
-            shap_df.to_csv(os.path.join(args.output_dir, 'catboost_shap_values.tsv'), sep='\t', index=False)
-            logging.info("Exported variant-level SHAP attributions to catboost_shap_values.tsv")
-        except Exception as e:
-            logging.warning(f"Could not compute SHAP attribution matrices: {e}")
+        # Export out-of-fold / inference variant-level TreeSHAP attribution matrix
+        if not has_pretrained:
+            try:
+                export_cols = selected_features if args.select_features else list(X.columns)
+                export_indices = [col_to_idx[c] for c in export_cols]
+                shap_df = pd.DataFrame(oof_shap_full[:, export_indices], columns=export_cols)
+                shap_df.insert(0, 'sample_id', merged['sample_id'].values)
+                shap_df.to_csv(os.path.join(args.output_dir, 'catboost_shap_values.tsv'), sep='\t', index=False)
+                logging.info("Exported out-of-fold variant-level SHAP attributions to catboost_shap_values.tsv")
+            except Exception as e:
+                logging.warning(f"Could not export OOF SHAP attribution matrices: {e}")
 
     # -------------------------------------------------------------------------
-    # STAGE 7: 1,000-Iteration Bootstrap Resampling (Empirical 95% Confidence Intervals)
+    # STAGE 7: 1,000-Iteration Patient-Clustered Block Bootstrap (95% CI)
     # -------------------------------------------------------------------------
     # Compares:
     #   Condition A: Baseline Workflow (Without CatBoost: all consensus calls accepted)
-    #   Condition B: Pathway B (With CatBoost In Silico Validation: prob >= threshold)
-    def run_bootstrap_resampling(y_true, y_pred, n_bootstraps=1000, seed=42):
+    #   Condition B: Pathway B (With CatBoost In Silico Validation: score >= threshold)
+    def run_bootstrap_resampling(y_true, y_pred, groups=None, n_bootstraps=1000, seed=42):
+        """Stratified patient-clustered block bootstrap preserving positive-patient count (AUD-113)."""
         rng = np.random.RandomState(seed)
         n = len(y_true)
-        yt_arr = np.asarray(y_true)
-        yp_arr = np.asarray(y_pred)
+        yt_arr = np.asarray(y_true, dtype=int)
+        yp_arr = np.asarray(y_pred, dtype=int)
         sens_list, prec_list, spec_list, f2_list, mcc_list = [], [], [], [], []
         n_iters = n_bootstraps if (n >= 10 and n_pos > 0 and n_neg > 0) else 1
 
+        use_strat_block = False
+        use_block = False
+        pos_group_indices, neg_group_indices, group_indices = [], [], []
+        if groups is not None:
+            g_arr = np.asarray(groups)
+            uniq_g = np.unique(g_arr)
+            if len(uniq_g) >= 2:
+                use_block = True
+                for g in uniq_g:
+                    g_idx = np.flatnonzero(g_arr == g)
+                    group_indices.append(g_idx)
+                    if np.any(yt_arr[g_idx] == 1):
+                        pos_group_indices.append(g_idx)
+                    else:
+                        neg_group_indices.append(g_idx)
+                if len(pos_group_indices) >= 1 and len(neg_group_indices) >= 1:
+                    use_strat_block = True
+
+        pos_idx_flat = np.flatnonzero(yt_arr == 1)
+        neg_idx_flat = np.flatnonzero(yt_arr == 0)
+
         for _ in range(n_iters):
-            idx = rng.randint(0, n, n) if n_iters > 1 else np.arange(n)
+            if n_iters == 1:
+                idx = np.arange(n)
+            elif use_strat_block:
+                s_pos = rng.randint(0, len(pos_group_indices), len(pos_group_indices))
+                s_neg = rng.randint(0, len(neg_group_indices), len(neg_group_indices))
+                parts = [pos_group_indices[gi] for gi in s_pos] + [neg_group_indices[gi] for gi in s_neg]
+                idx = np.concatenate(parts)
+            elif use_block:
+                sampled_g = rng.randint(0, len(group_indices), len(group_indices))
+                idx = np.concatenate([group_indices[gi] for gi in sampled_g])
+            else:
+                # Stratified row-level bootstrap preserving positive/negative counts
+                s_pos = pos_idx_flat[rng.randint(0, len(pos_idx_flat), len(pos_idx_flat))]
+                s_neg = neg_idx_flat[rng.randint(0, len(neg_idx_flat), len(neg_idx_flat))]
+                idx = np.concatenate([s_pos, s_neg])
             yt_b = yt_arr[idx]
             yp_b = yp_arr[idx]
             cm = confusion_matrix(yt_b, yp_b, labels=[0, 1])
             tn, fp, fn, tp = cm.ravel()
 
-            sens = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+            sens = tp / (tp + fn) if (tp + fn) > 0 else np.nan
             prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-            spec = tn / (tn + fp) if (tn + fp) > 0 else 0.0
-            f2 = (5.0 * prec * sens) / (4.0 * prec + sens) if (4.0 * prec + sens) > 0 else 0.0
+            spec = tn / (tn + fp) if (tn + fp) > 0 else np.nan
+            f2 = (5.0 * prec * sens) / (4.0 * prec + sens) if (not math.isnan(sens) and (4.0 * prec + sens) > 0) else 0.0
             mcc = matthews_corrcoef(yt_b, yp_b) if len(np.unique(yt_b)) > 1 and len(np.unique(yp_b)) > 1 else 0.0
 
-            sens_list.append(sens)
+            if not math.isnan(sens):
+                sens_list.append(sens)
             prec_list.append(prec)
-            spec_list.append(spec)
+            if not math.isnan(spec):
+                spec_list.append(spec)
             f2_list.append(f2)
             mcc_list.append(mcc)
 
+        def _ci(vals):
+            if not vals:
+                return (0.0, 0.0, 0.0)
+            return (float(np.mean(vals)), float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5)))
+
         return {
-            'Sensitivity': (float(np.mean(sens_list)), float(np.percentile(sens_list, 2.5)), float(np.percentile(sens_list, 97.5))),
-            'Precision': (float(np.mean(prec_list)), float(np.percentile(prec_list, 2.5)), float(np.percentile(prec_list, 97.5))),
-            'Specificity': (float(np.mean(spec_list)), float(np.percentile(spec_list, 2.5)), float(np.percentile(spec_list, 97.5))),
-            'F2_Score': (float(np.mean(f2_list)), float(np.percentile(f2_list, 2.5)), float(np.percentile(f2_list, 97.5))),
-            'MCC': (float(np.mean(mcc_list)), float(np.percentile(mcc_list, 2.5)), float(np.percentile(mcc_list, 97.5))),
+            'Sensitivity': _ci(sens_list),
+            'Precision': _ci(prec_list),
+            'Specificity': _ci(spec_list),
+            'F2_Score': _ci(f2_list),
+            'MCC': _ci(mcc_list),
         }
 
-    try:
-        baseline_boot = run_bootstrap_resampling(y, np.ones(len(y), dtype=int))
-        catboost_boot = run_bootstrap_resampling(y, merged['pred_label'].to_numpy())
+    if has_truth and n_pos > 0 and n_neg > 0:
+        try:
+            baseline_boot = run_bootstrap_resampling(y, np.ones(len(y), dtype=int), groups=sample_ids.to_numpy())
+            catboost_boot = run_bootstrap_resampling(y, merged['pred_label'].to_numpy(), groups=sample_ids.to_numpy())
 
-        bs_md_path = os.path.join(args.output_dir, 'catboost_bootstrap_metrics_comparison.md')
-        with open(bs_md_path, 'w') as f:
-            f.write("# Bootstrap Resampling Performance Comparison (95% CI)\n\n")
-            f.write(f"**AU-ROC**: {auroc:.4f} | **PR-AUC**: {prauc:.4f} | **Decision Threshold**: {args.threshold}\n\n")
-            f.write("| Metric | Without CatBoost Validation (Baseline) | With CatBoost In Silico Validation |\n")
-            f.write("| :--- | :---: | :---: |\n")
-            for m in ['Sensitivity', 'Precision', 'Specificity', 'F2_Score', 'MCC']:
-                b_m, b_l, b_u = baseline_boot[m]
-                c_m, c_l, c_u = catboost_boot[m]
-                f.write(f"| **{m}** | {b_m:.3f} [{b_l:.3f} - {b_u:.3f}] | {c_m:.3f} [{c_l:.3f} - {c_u:.3f}] |\n")
+            bs_md_path = os.path.join(args.output_dir, 'catboost_bootstrap_metrics_comparison.md')
+            with open(bs_md_path, 'w') as f:
+                f.write("# Bootstrap Resampling Performance Comparison (95% CI)\n\n")
+                f.write(f"**AU-ROC**: {auroc:.4f} | **PR-AUC**: {prauc:.4f} | **Decision Threshold**: {args.threshold}\n\n")
+                f.write("| Metric | Without CatBoost Validation (Baseline) | With CatBoost In Silico Validation |\n")
+                f.write("| :--- | :---: | :---: |\n")
+                for m in ['Sensitivity', 'Precision', 'Specificity', 'F2_Score', 'MCC']:
+                    b_m, b_l, b_u = baseline_boot[m]
+                    c_m, c_l, c_u = catboost_boot[m]
+                    f.write(f"| **{m}** | {b_m:.3f} [{b_l:.3f} - {b_u:.3f}] | {c_m:.3f} [{c_l:.3f} - {c_u:.3f}] |\n")
 
-        bs_tsv_path = os.path.join(args.output_dir, 'catboost_bootstrap_metrics.tsv')
-        with open(bs_tsv_path, 'w') as f:
-            f.write("Workflow_Stage\tMetric\tMean\tCI_Lower\tCI_Upper\n")
-            for m in ['Sensitivity', 'Precision', 'Specificity', 'F2_Score', 'MCC']:
-                b_m, b_l, b_u = baseline_boot[m]
-                f.write(f"Without_CatBoost\t{m}\t{b_m:.4f}\t{b_l:.4f}\t{b_u:.4f}\n")
-            for m in ['Sensitivity', 'Precision', 'Specificity', 'F2_Score', 'MCC']:
-                c_m, c_l, c_u = catboost_boot[m]
-                f.write(f"With_CatBoost\t{m}\t{c_m:.4f}\t{c_l:.4f}\t{c_u:.4f}\n")
-        logging.info(f"Recorded bootstrap metric comparison in {bs_md_path}")
-    except Exception as e:
-        logging.warning(f"Could not compute bootstrap resampling distributions: {e}")
+            bs_tsv_path = os.path.join(args.output_dir, 'catboost_bootstrap_metrics.tsv')
+            with open(bs_tsv_path, 'w') as f:
+                f.write("Workflow_Stage\tMetric\tMean\tCI_Lower\tCI_Upper\n")
+                for m in ['Sensitivity', 'Precision', 'Specificity', 'F2_Score', 'MCC']:
+                    b_m, b_l, b_u = baseline_boot[m]
+                    f.write(f"Without_CatBoost\t{m}\t{b_m:.4f}\t{b_l:.4f}\t{b_u:.4f}\n")
+                for m in ['Sensitivity', 'Precision', 'Specificity', 'F2_Score', 'MCC']:
+                    c_m, c_l, c_u = catboost_boot[m]
+                    f.write(f"With_CatBoost\t{m}\t{c_m:.4f}\t{c_l:.4f}\t{c_u:.4f}\n")
+            logging.info(f"Recorded bootstrap metric comparison in {bs_md_path}")
+        except Exception as e:
+            logging.warning(f"Could not compute bootstrap resampling distributions: {e}")
 
     # -------------------------------------------------------------------------
     # STAGE 8: VCF In Silico Prioritization & INFO Annotation Injection
     # -------------------------------------------------------------------------
-    vcf_files = glob.glob(os.path.join(args.vcf_dir, '**/*.vcf*'), recursive=True)
-    if not vcf_files:
-        vcf_files = glob.glob(os.path.join(args.vcf_dir, '*.vcf*'))
+    # Export complete candidate-level OOF scoring table for downstream dual-track benchmarking
+    scored_cols = [c for c in ['sample_id', 'chrom', 'start', 'end', 'cnv_type', 'cnv_type_norm', 'truth_label', 'pred_prob', 'pred_prob_calibrated', 'pred_label'] if c in merged.columns]
+    merged[scored_cols].to_csv(os.path.join(args.output_dir, 'catboost_scored_candidates.tsv'), sep='\t', index=False)
+    logging.info(f"Exported {len(merged):,} scored candidate predictions to catboost_scored_candidates.tsv")
 
-    # Purge index files (.tbi / .csi), output directory files, and already predicted VCFs
-    out_dir_abs = os.path.abspath(args.output_dir)
-    vcf_files = [
-        f for f in vcf_files
-        if not f.endswith('.tbi') and not f.endswith('.csi')
-        and not f.endswith('_predicted.vcf.gz') and not f.endswith('_predicted.vcf')
-        and os.path.abspath(f) != out_dir_abs
-        and not os.path.abspath(f).startswith(out_dir_abs + os.sep)
-    ]
-    logging.info(f"Identified {len(vcf_files)} candidate VCF files to annotate and filter.")
+    if args.train_only or not args.vcf_dir:
+        vcf_files = []
+        logging.info("Train-only mode active (or --vcf-dir omitted): skipping Stage 8 VCF annotation/filtering.")
+    else:
+        vcf_files = glob.glob(os.path.join(args.vcf_dir, '**/*.vcf*'), recursive=True)
+        if not vcf_files:
+            vcf_files = glob.glob(os.path.join(args.vcf_dir, '*.vcf*'))
 
-    # Populate two-tier spatial lookup dictionary:
-    # 1. Exact match: (sample_id, chrom, start, end) -> prob
-    # 2. Regional search window: (sample_id, chrom) -> list of (start, end, prob)
+        # Purge index files (.tbi / .csi), output directory files, legacy aliases, and already predicted VCFs
+        out_dir_abs = os.path.abspath(args.output_dir)
+        vcf_files = [
+            f for f in vcf_files
+            if not f.endswith('.tbi') and not f.endswith('.csi')
+            and not f.endswith('_predicted.vcf.gz') and not f.endswith('_predicted.vcf')
+            and 'legacy_aliases' not in os.path.abspath(f).split(os.sep)
+            and os.path.abspath(f) != out_dir_abs
+            and not os.path.abspath(f).startswith(out_dir_abs + os.sep)
+        ]
+        logging.info(f"Identified {len(vcf_files)} candidate VCF files to annotate and filter.")
+
+    # Build SVTYPE-concordant lookup maps supporting raw/mapped IDs & Stage 7 ORIG_POS/ORIG_END (AUD-003)
+    active_id_map = id_map if ('id_map' in locals() and id_map) else {}
+    def _norm_sample(sid):
+        s_clean = str(sid).strip()
+        return active_id_map.get(s_clean, s_clean)
+
     pred_map = {}
-    pred_by_sample_chrom = {}
+    pred_by_sample_chrom_type = {}
     for _, row in merged.iterrows():
-        s_id = str(row['sample_id']).strip()
-        chrom = str(row['chrom']).strip().replace('chr', '')
+        s_id = _norm_sample(row['sample_id'])
+        chrom = str(row['chrom']).strip().replace('chr', '').replace('CHR', '')
         start = int(row['start'])
         end = int(row['end'])
+        svt = _normalise_cnv_type(row.get('cnv_type_norm', row.get('cnv_type', 'CNV')))
         prob = float(row['pred_prob'])
-        pred_map[(s_id, chrom, start, end)] = prob
+        pred_map[(s_id, chrom, svt, start, end)] = prob
+        pred_by_sample_chrom_type.setdefault((s_id, chrom, svt), []).append((start, end, prob))
 
-        sc_key = (s_id, chrom)
-        if sc_key not in pred_by_sample_chrom:
-            pred_by_sample_chrom[sc_key] = []
-        pred_by_sample_chrom[sc_key].append((start, end, prob))
+    def _record_svtype_cb(rec):
+        try:
+            svt = rec.info.get('SVTYPE') if 'SVTYPE' in rec.info else None
+        except Exception:
+            svt = None
+        if svt is not None:
+            if isinstance(svt, (tuple, list)):
+                svt = svt[0] if svt else ''
+            nt = _normalise_cnv_type(svt)
+            if nt in ('DEL', 'DUP'):
+                return nt
+        if rec.alts:
+            for alt in rec.alts:
+                nt = _normalise_cnv_type(alt)
+                if nt in ('DEL', 'DUP'):
+                    return nt
+        return 'CNV'
 
-    def lookup_prob(s_id, chrom, pos, stop):
+    def lookup_prob(s_id, chrom, svtype, pos, stop, orig_pos=None, orig_end=None):
         """
-        Retrieves CatBoost probability for a variant record, absorbing 0-based vs 1-based
-        coordinate discrepancies and up to 50 bp exon bait padding variances.
+        Retrieves SVTYPE-concordant CatBoost OOF score for a VCF record, checking:
+        1. Exact (sample, chrom, svtype, pos, stop) and (orig_pos, orig_end) (+/-1 bp),
+        2. Best reciprocal overlap (>=0.50) or +/-50 bp match on current or ORIG coordinates (AUD-003).
         """
-        # Exact coordinate match
-        if (s_id, chrom, pos, stop) in pred_map:
-            return pred_map[(s_id, chrom, pos, stop)]
-        # 0-based (BED) vs 1-based (VCF) coordinate translation
-        if (s_id, chrom, pos - 1, stop) in pred_map:
-            return pred_map[(s_id, chrom, pos - 1, stop)]
-        if (s_id, chrom, pos + 1, stop) in pred_map:
-            return pred_map[(s_id, chrom, pos + 1, stop)]
-        # Regional boundary slack (+/- 50 bp) to absorb exon-padding coordinate jitters
-        candidates = pred_by_sample_chrom.get((s_id, chrom), [])
-        for m_start, m_end, prob in candidates:
-            if (abs(m_start - pos) <= 50 or abs(m_start - (pos - 1)) <= 50) and abs(m_end - stop) <= 50:
-                return prob
+        s_norm = _norm_sample(s_id)
+        coord_pairs = [(pos, stop)]
+        if orig_pos is not None and orig_end is not None and (orig_pos != pos or orig_end != stop):
+            coord_pairs.append((orig_pos, orig_end))
+        type_candidates = [svtype] if svtype != 'CNV' else ['CNV', 'DEL', 'DUP']
+        if svtype != 'CNV':
+            type_candidates.append('CNV')
+
+        for cand_s in dict.fromkeys((s_norm, str(s_id).strip())):
+            for cand_t in type_candidates:
+                for cp_s, cp_e in coord_pairs:
+                    for shift in (0, -1, 1):
+                        hit = pred_map.get((cand_s, chrom, cand_t, cp_s + shift, cp_e))
+                        if hit is not None:
+                            return hit
+                candidates = pred_by_sample_chrom_type.get((cand_s, chrom, cand_t), [])
+                if not candidates:
+                    continue
+                best_prob = None
+                best_rank = (-1.0, -10**12)
+                for m_start, m_end, prob in candidates:
+                    m_s0, m_e0 = max(0, m_start - 1), max(m_start, m_end)
+                    for cp_s, cp_e in coord_pairs:
+                        q_s0, q_e0 = max(0, cp_s - 1), max(cp_s, cp_e)
+                        ro = _reciprocal_overlap(q_s0, q_e0, m_s0, m_e0)
+                        near = (abs(m_start - cp_s) <= 50 or abs(m_start - (cp_s - 1)) <= 50) and abs(m_end - cp_e) <= 50
+                        if ro >= 0.50 or near:
+                            dist = abs(m_start - cp_s) + abs(m_end - cp_e)
+                            rank = (ro, -dist)
+                            if rank > best_rank:
+                                best_rank = rank
+                                best_prob = prob
+                if best_prob is not None:
+                    return best_prob
         return 0.0
 
-    for vcf_path in vcf_files:
+    for vcf_path in sorted(vcf_files):
         filename = os.path.basename(vcf_path)
         sample_id = filename.split('_')[0].split('.')[0]
 
-        # Construct destination VCF filepath
-        if "cohort.inter-sample-merged." in filename:
+        is_gz_input = filename.endswith('.vcf.gz')
+        if "catboost-validated." in filename:
+            output_vcf_name = filename
+        elif "cohort.inter-sample-merged." in filename:
             output_vcf_name = filename.replace("cohort.inter-sample-merged.", "cohort.catboost-validated.inter-sample-merged.")
         elif filename.startswith("cohort."):
-            output_vcf_name = filename.replace("cohort.", "cohort.catboost-validated.")
+            output_vcf_name = filename.replace("cohort.", "cohort.catboost-validated.", 1)
+        elif is_gz_input:
+            output_vcf_name = filename.replace('.vcf.gz', '_predicted.vcf.gz')
+        elif filename.endswith('.vcf'):
+            output_vcf_name = filename.replace('.vcf', '_predicted.vcf')
         else:
-            output_vcf_name = filename.replace('.vcf.gz', '_predicted.vcf.gz') if filename.endswith('.vcf.gz') else filename.replace('.vcf', '_predicted.vcf.gz')
-            if not output_vcf_name.endswith('.vcf.gz'):
-                output_vcf_name += '.vcf.gz'
+            output_vcf_name = filename + '_predicted.vcf.gz'
 
+        write_gz = output_vcf_name.endswith('.vcf.gz')
         output_vcf_path = os.path.join(args.output_dir, output_vcf_name)
         logging.info(f"Annotating and filtering VCF: {filename} -> {output_vcf_name}")
 
@@ -868,155 +1507,208 @@ def main():
             if len(vcf_samples) == 1:
                 sample_id = vcf_samples[0]
 
-            # Inject CatBoost validation metadata fields into output VCF header
             header_out = vcf_in.header
             if "CATBOOST_SCORE" not in header_out.info:
                 header_out.info.add("CATBOOST_SCORE", "1", "Float",
-                                    "CatBoost in silico validation posterior probability (analytical validity)")
+                                    "CatBoost out-of-fold calibrated balanced analytical validity decision score")
             if "IN_SILICO_VALIDATED" not in header_out.info:
                 header_out.info.add("IN_SILICO_VALIDATED", "1", "String",
-                                    "Analytical in silico validation status: PASS (prob >= threshold) or FAIL")
+                                    "Analytical in silico validation status: PASS (score >= threshold) or FAIL")
 
-            vcf_out = pysam.VariantFile(output_vcf_path, 'wz', header=header_out)
+            vcf_out = pysam.VariantFile(output_vcf_path, 'wz' if write_gz else 'w', header=header_out)
 
             written_count = 0
             total_count = 0
             for record in vcf_in:
                 total_count += 1
-                r_chrom = str(record.chrom).strip().replace('chr', '')
+                r_chrom = str(record.chrom).strip().replace('chr', '').replace('CHR', '')
                 r_start = record.pos
                 r_end = record.stop
+                r_svtype = _record_svtype_cb(record)
                 if 'END' in record.info:
                     try:
                         r_end = int(record.info['END'])
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _cnv_log_suppressed("train_predict_catboost.py:1043", _exc)
                 if r_end <= r_start and 'SVLEN' in record.info:
                     try:
                         svlen_val = record.info['SVLEN']
                         if isinstance(svlen_val, (list, tuple)):
                             svlen_val = svlen_val[0]
                         r_end = r_start + abs(int(svlen_val))
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _cnv_log_suppressed("train_predict_catboost.py:1051", _exc)
                 r_end = max(r_start + 1, r_end)
 
-                # Evaluate posterior probability across constituent samples
+                # Extract pre-refinement Stage 7 ORIG_POS / ORIG_END when present (AUD-003)
+                orig_pos, orig_end = None, None
+                try:
+                    if 'ORIG_POS' in record.info and record.info['ORIG_POS'] is not None:
+                        orig_pos = int(record.info['ORIG_POS'])
+                    if 'ORIG_END' in record.info and record.info['ORIG_END'] is not None:
+                        orig_end = int(record.info['ORIG_END'])
+                except (ValueError, TypeError):
+                    orig_pos, orig_end = None, None
+
+                # Evaluate posterior probability strictly across actual carrier samples (AUD-003 / D3-08).
+                # Supports both standard diploid/haploid GT cohort VCFs and legacy SURVIVOR cohort VCFs
+                # where GT is missing (None, None) and carrier status is encoded in FORMAT/TY.
                 if len(vcf_samples) > 1:
-                    max_prob = max((lookup_prob(s, r_chrom, r_start, r_end) for s in vcf_samples), default=0.0)
+                    carrier_samples = []
+                    has_any_called_gt = False
+                    has_any_ty_carrier = False
+                    for s in vcf_samples:
+                        call = record.samples[s]
+                        gt = call.get('GT', None)
+                        gt_has_called_allele = (gt is not None) and any(a is not None for a in gt)
+                        if gt_has_called_allele:
+                            has_any_called_gt = True
+                            if any(a not in (0, None) for a in gt):
+                                carrier_samples.append(s)
+                        else:
+                            ty_raw = call.get('TY', None)
+                            ty_str = str(ty_raw).strip().upper() if ty_raw is not None else ''
+                            if ty_str in ('DEL', 'DUP', 'LOSS', 'GAIN', 'CNV'):
+                                has_any_ty_carrier = True
+                                carrier_samples.append(s)
+                    eval_samples = carrier_samples if (has_any_called_gt or has_any_ty_carrier) else vcf_samples
+                    max_prob = max(
+                        (lookup_prob(s, r_chrom, r_svtype, r_start, r_end, orig_pos, orig_end) for s in eval_samples),
+                        default=0.0,
+                    )
                     keep = max_prob >= args.threshold
                     prob = max_prob
                 elif len(vcf_samples) == 1:
-                    prob = lookup_prob(sample_id, r_chrom, r_start, r_end)
+                    prob = lookup_prob(sample_id, r_chrom, r_svtype, r_start, r_end, orig_pos, orig_end)
                     keep = prob >= args.threshold
                 else:
-                    # Site-only VCF without sample columns: search regional matches across cohort
-                    site_candidates = [
-                        p for (s, c), cand in pred_by_sample_chrom.items() if c == r_chrom
-                        for m_start, m_end, p in cand
-                        if (abs(m_start - r_start) <= 50 or abs(m_start - (r_start - 1)) <= 50) and abs(m_end - r_end) <= 50
-                    ]
+                    site_candidates = []
+                    for (s, c, t), cand in pred_by_sample_chrom_type.items():
+                        if c != r_chrom or (r_svtype != 'CNV' and t != 'CNV' and t != r_svtype):
+                            continue
+                        for m_start, m_end, p in cand:
+                            if _reciprocal_overlap(max(0, r_start - 1), r_end, max(0, m_start - 1), m_end) >= 0.50 or (
+                                (abs(m_start - r_start) <= 50 or abs(m_start - (r_start - 1)) <= 50) and abs(m_end - r_end) <= 50
+                            ):
+                                site_candidates.append(p)
                     prob = max(site_candidates, default=0.0)
                     keep = prob >= args.threshold
 
-                # Emit variant if posterior analytical probability meets or exceeds threshold
                 if keep:
                     try:
                         record.info["CATBOOST_SCORE"] = round(prob, 4)
                         record.info["IN_SILICO_VALIDATED"] = "PASS"
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _cnv_log_suppressed("train_predict_catboost.py:1078", _exc)
                     vcf_out.write(record)
                     written_count += 1
 
             vcf_in.close()
             vcf_out.close()
 
-            # Index output block-compressed VCF via tabix
-            pysam.tabix_index(output_vcf_path, force=True, preset='vcf')
+            if write_gz:
+                pysam.tabix_index(output_vcf_path, force=True, preset='vcf')
             logging.info(f"Sample {sample_id}: Validated {written_count} / {total_count} candidate calls ({written_count/max(1,total_count)*100:.1f}%).")
         except Exception as e:
             logging.error(f"Error filtering VCF {vcf_path}: {e}")
+            raise
 
     # -------------------------------------------------------------------------
     # STAGE 9: Analytical Validation Summary Report & Standard Performance Block
     # -------------------------------------------------------------------------
-    tp_c = int(((merged['pred_label'] == 1) & (merged['truth_label'] == 1)).sum())
-    fp_c = int(((merged['pred_label'] == 1) & (merged['truth_label'] == 0)).sum())
-    fn_c = int(((merged['pred_label'] == 0) & (merged['truth_label'] == 1)).sum())
-    tn_c = int(((merged['pred_label'] == 0) & (merged['truth_label'] == 0)).sum())
+    if has_truth:
+        tp_c = int(((merged['pred_label'] == 1) & (merged['truth_label'] == 1)).sum())
+        fp_c = int(((merged['pred_label'] == 1) & (merged['truth_label'] == 0)).sum())
+        fn_c = int(((merged['pred_label'] == 0) & (merged['truth_label'] == 1)).sum())
+        tn_c = int(((merged['pred_label'] == 0) & (merged['truth_label'] == 0)).sum())
 
-    sens_c = tp_c / max(1, tp_c + fn_c) if (tp_c + fn_c) > 0 else 0.0
-    prec_c = tp_c / max(1, tp_c + fp_c) if (tp_c + fp_c) > 0 else 0.0
-    spec_c = tn_c / max(1, tn_c + fp_c) if (tn_c + fp_c) > 0 else 0.0
-    f2_c = 5 * prec_c * sens_c / (4 * prec_c + sens_c) if (4 * prec_c + sens_c) > 0 else 0.0
-    mcc_num = (tp_c * tn_c) - (fp_c * fn_c)
-    mcc_den = math.sqrt(float(tp_c + fp_c) * float(tp_c + fn_c) * float(tn_c + fp_c) * float(tn_c + fn_c))
-    mcc_c = mcc_num / mcc_den if mcc_den > 0 else 0.0
+        sens_c = tp_c / max(1, tp_c + fn_c) if (tp_c + fn_c) > 0 else 0.0
+        prec_c = tp_c / max(1, tp_c + fp_c) if (tp_c + fp_c) > 0 else 0.0
+        spec_c = tn_c / max(1, tn_c + fp_c) if (tn_c + fp_c) > 0 else 0.0
+        f2_c = 5 * prec_c * sens_c / (4 * prec_c + sens_c) if (4 * prec_c + sens_c) > 0 else 0.0
+        mcc_num = (tp_c * tn_c) - (fp_c * fn_c)
+        mcc_den = math.sqrt(float(tp_c + fp_c) * float(tp_c + fn_c) * float(tn_c + fp_c) * float(tn_c + fn_c))
+        mcc_c = mcc_num / mcc_den if mcc_den > 0 else 0.0
 
-    perf_path = os.path.join(args.output_dir, 'catboost_predicted_performance.txt')
-    try:
-        with open(perf_path, 'w') as pf:
-            pf.write("Confusion Matrix:\n")
-            pf.write(f"  TP: {tp_c}\n")
-            pf.write(f"  FP: {fp_c}\n")
-            pf.write(f"  FN: {fn_c}\n")
-            pf.write(f"  TN: {tn_c}\n")
-            pf.write(f"Sensitivity: {sens_c:.4f}\n")
-            pf.write(f"Precision: {prec_c:.4f}\n")
-            pf.write(f"Specificity: {spec_c:.4f}\n")
-            pf.write(f"False Positive Rate: {(fp_c / max(1, tn_c + fp_c)):.4f}\n")
-            pf.write(f"False Negative Rate: {(fn_c / max(1, tp_c + fn_c)):.4f}\n")
-            pf.write(f"F_beta (beta=2): {f2_c:.4f}\n")
-            pf.write(f"Matthews Correlation Coefficient: {mcc_c:.4f}\n")
-            pf.write(f"True Negatives: {tn_c}\n\n")
+        perf_path = os.path.join(args.output_dir, 'catboost_predicted_performance.txt')
+        try:
+            with open(perf_path, 'w') as pf:
+                pf.write("# Evaluation Unit: Candidate-Level Out-of-Fold Calls (NOT probe-level)\n")
+                pf.write("Confusion Matrix:\n")
+                pf.write(f"  TP: {tp_c}\n")
+                pf.write(f"  FP: {fp_c}\n")
+                pf.write(f"  FN: {fn_c}\n")
+                pf.write(f"  TN: {tn_c}\n")
+                pf.write(f"Sensitivity: {sens_c:.4f}\n")
+                pf.write(f"Precision: {prec_c:.4f}\n")
+                pf.write(f"Specificity: {spec_c:.4f}\n")
+                pf.write(f"False Positive Rate: {(fp_c / max(1, tn_c + fp_c)):.4f}\n")
+                pf.write(f"False Negative Rate: {(fn_c / max(1, tp_c + fn_c)):.4f}\n")
+                pf.write(f"F_beta (beta=2): {f2_c:.4f}\n")
+                pf.write(f"Matthews Correlation Coefficient: {mcc_c:.4f}\n")
+                pf.write(f"True Negatives: {tn_c}\n\n")
 
-            merged_lens = merged['end'] - merged['start']
-            for sec, min_bp, max_bp in [('SMALL_CNVS', 0, 10000), ('MID_SIZE_CNVS', 10000, 100000), ('LARGE_CNVS', 100000, float('inf')), ('TOTAL_CNVS', 0, float('inf'))]:
-                sub = merged[(merged_lens >= min_bp) & (merged_lens < max_bp)]
-                s_tp = int(((sub['pred_label'] == 1) & (sub['truth_label'] == 1)).sum())
-                s_fp = int(((sub['pred_label'] == 1) & (sub['truth_label'] == 0)).sum())
-                s_fn = int(((sub['pred_label'] == 0) & (sub['truth_label'] == 1)).sum())
-                s_tn = int(((sub['pred_label'] == 0) & (sub['truth_label'] == 0)).sum())
-                s_sens = s_tp / max(1, s_tp + s_fn) if (s_tp + s_fn) > 0 else 0.0
-                s_prec = s_tp / max(1, s_tp + s_fp) if (s_tp + s_fp) > 0 else 0.0
-                s_spec = s_tn / max(1, s_tn + s_fp) if (s_tn + s_fp) > 0 else 0.0
-                s_f2 = 5 * s_prec * s_sens / (4 * s_prec + s_sens) if (4 * s_prec + s_sens) > 0 else 0.0
-                s_mcc_num = (s_tp * s_tn) - (s_fp * s_fn)
-                s_mcc_den = math.sqrt(float(s_tp + s_fp) * float(s_tp + s_fn) * float(s_tn + s_fp) * float(s_tn + s_fn))
-                s_mcc = s_mcc_num / s_mcc_den if s_mcc_den > 0 else 0.0
+                merged_lens = merged['end'] - merged['start']
+                for sec, min_bp, max_bp in [('SMALL_CNVS', 0, 10000), ('MID_SIZE_CNVS', 10000, 100000), ('LARGE_CNVS', 100000, float('inf')), ('TOTAL_CNVS', 0, float('inf'))]:
+                    sub = merged[(merged_lens >= min_bp) & (merged_lens < max_bp)]
+                    s_tp = int(((sub['pred_label'] == 1) & (sub['truth_label'] == 1)).sum())
+                    s_fp = int(((sub['pred_label'] == 1) & (sub['truth_label'] == 0)).sum())
+                    s_fn = int(((sub['pred_label'] == 0) & (sub['truth_label'] == 1)).sum())
+                    s_tn = int(((sub['pred_label'] == 0) & (sub['truth_label'] == 0)).sum())
+                    s_sens = s_tp / max(1, s_tp + s_fn) if (s_tp + s_fn) > 0 else 0.0
+                    s_prec = s_tp / max(1, s_tp + s_fp) if (s_tp + s_fp) > 0 else 0.0
+                    s_spec = s_tn / max(1, s_tn + s_fp) if (s_tn + s_fp) > 0 else 0.0
+                    s_f2 = 5 * s_prec * s_sens / (4 * s_prec + s_sens) if (4 * s_prec + s_sens) > 0 else 0.0
+                    s_mcc_num = (s_tp * s_tn) - (s_fp * s_fn)
+                    s_mcc_den = math.sqrt(float(s_tp + s_fp) * float(s_tp + s_fn) * float(s_tn + s_fp) * float(s_tn + s_fn))
+                    s_mcc = s_mcc_num / s_mcc_den if s_mcc_den > 0 else 0.0
 
-                pf.write(f"[{sec}]\n")
-                pf.write(f"  TP: {s_tp}\n")
-                pf.write(f"  FP: {s_fp}\n")
-                pf.write(f"  FN: {s_fn}\n")
-                pf.write(f"  TN: {s_tn}\n")
-                pf.write(f"  Sensitivity: {s_sens:.4f}\n")
-                pf.write(f"  Precision: {s_prec:.4f}\n")
-                pf.write(f"  Specificity: {s_spec:.4f}\n")
-                pf.write(f"  FPR: {(s_fp / max(1, s_tn + s_fp)):.4f}\n")
-                pf.write(f"  FNR: {(s_fn / max(1, s_tp + s_fn)):.4f}\n")
-                pf.write(f"  F2: {s_f2:.4f}\n")
-                pf.write(f"  MCC: {s_mcc:.4f}\n\n")
-        logging.info(f"Exported standardized performance metrics to {perf_path}")
-    except Exception as e:
-        logging.warning(f"Could not export standardized performance report: {e}")
+                    pf.write(f"[{sec}]\n")
+                    pf.write(f"  TP: {s_tp}\n")
+                    pf.write(f"  FP: {s_fp}\n")
+                    pf.write(f"  FN: {s_fn}\n")
+                    pf.write(f"  TN: {s_tn}\n")
+                    pf.write(f"  Sensitivity: {s_sens:.4f}\n")
+                    pf.write(f"  Precision: {s_prec:.4f}\n")
+                    pf.write(f"  Specificity: {s_spec:.4f}\n")
+                    pf.write(f"  FPR: {(s_fp / max(1, s_tn + s_fp)):.4f}\n")
+                    pf.write(f"  FNR: {(s_fn / max(1, s_tp + s_fn)):.4f}\n")
+                    pf.write(f"  F2: {s_f2:.4f}\n")
+                    pf.write(f"  MCC: {s_mcc:.4f}\n\n")
+            logging.info(f"Exported standardized performance metrics to {perf_path}")
+        except Exception as e:
+            logging.warning(f"Could not export standardized performance report: {e}")
 
+    implied_post = args.threshold / (args.threshold + scale_weight * (1.0 - args.threshold)) if scale_weight > 0 else args.threshold
     report_path = os.path.join(args.output_dir, 'catboost_prediction_summary.txt')
     with open(report_path, 'w') as f:
         f.write("========================================================================\n")
-        f.write(" CATBOOST IN SILICO ANALYTICAL VALIDATION REPORT (PATHWAY B)\n")
+        if has_pretrained:
+            f.write(" CATBOOST IN SILICO ANALYTICAL VALIDATION REPORT (PRETRAINED INFERENCE)\n")
+        else:
+            f.write(" CATBOOST IN SILICO ANALYTICAL VALIDATION REPORT (PATHWAY B - OOF CV)\n")
         f.write("========================================================================\n")
+        if has_pretrained:
+            f.write(f"Evaluation Protocol: Frozen Pretrained Model Inference ({os.path.basename(args.pretrained_model)})\n")
+        else:
+            f.write(f"Evaluation Protocol: {evaluation_protocol_label}\n")
+        f.write("Leakage Safeguards: chrom_encoded excluded; patient-clustered bootstrap\n")
         f.write(f"Total Call Candidates Assessed: {len(merged)}\n")
-        f.write(f"Analytically Validated (Prob >= {args.threshold}): {merged['pred_label'].sum()}\n")
-        f.write(f"Analytically Rejected (Prob < {args.threshold}): {(merged['pred_label'] == 0).sum()}\n")
-        f.write(f"Decision Threshold: {args.threshold}\n")
-        f.write(f"Empirical AU-ROC: {auroc:.4f}\n")
-        f.write(f"Empirical PR-AUC: {prauc:.4f}\n")
+        f.write(f"Analytically Validated (Score >= {args.threshold}): {merged['pred_label'].sum()}\n")
+        f.write(f"Analytically Rejected (Score < {args.threshold}): {(merged['pred_label'] == 0).sum()}\n")
+        f.write(f"Class-Weighted Decision Threshold: {args.threshold} (scale_pos_weight={scale_weight:.2f}; implied Bayes posterior={implied_post:.6f})\n")
+        f.write(f"Platt Calibrator Sidecar: {os.path.basename(calibrator_used_path) if calibrator_used_path else 'NONE (pred_prob_calibrated left NaN for uncalibrated pretrained inference)'}\n")
+        f.write(f"Active Pangenome Features ({len([c for c in selected_features if c.startswith('pg_')])}): {[c for c in selected_features if c.startswith('pg_')]}\n")
+        if has_truth:
+            f.write(f"Out-of-Fold AU-ROC: {auroc:.4f}\n")
+            f.write(f"Out-of-Fold PR-AUC (Average Precision): {prauc:.4f}\n")
+        else:
+            f.write("Out-of-Fold AU-ROC: N/A (unlabelled clinical inference cohort)\n")
+            f.write("Out-of-Fold PR-AUC (Average Precision): N/A (unlabelled clinical inference cohort)\n")
         f.write("========================================================================\n")
 
     logging.info(f"Analytical validation sequence completed successfully. Summary exported to {report_path}")
 
 
 if __name__ == '__main__':
-    main()
+    __import__("sys").exit(_cnv_run_diag(main, "train_predict_catboost.py"))

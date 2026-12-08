@@ -1,0 +1,520 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner/main/nextflow_schema.json",
+  "title": "CNV-Caller-Combiner Pipeline Parameters",
+  "description": "Portable, reproducible, and resource-efficient multi-caller consensus and CatBoost machine learning workflow for whole-exome CNV discovery.",
+  "type": "object",
+  "definitions": {
+    "workflow_options": {
+      "title": "Workflow & Execution Mode",
+      "type": "object",
+      "properties": {
+        "workflow": {
+          "type": "string",
+          "default": "none",
+          "enum": ["none", "local", "full", "full_with_dragen", "diagnostic", "canoes", "clamms", "xhmm", "cnvkit", "gcnv", "exomedepth", "dragen", "svaba", "mosdepth_consensus", "filter", "normalise", "merge", "survivor", "truvari", "refine", "cohort_merge", "survivor_with_features", "truvari_with_features", "feature_extraction", "cohort_db", "train", "predict", "ablation", "evaluate", "iaf", "annotate", "classifycnv", "seenv", "igv", "visualize", "qc", "fastq_to_bam", "fastq_to_cram", "fastq_to_sanger_bam", "fastq_to_sanger_cram", "cram_to_bam", "cram_to_target_bam", "bam_to_cram", "bam_to_fastq", "cram_to_fastq", "pangenome_realign", "pangenome_align_fastq"],
+          "description": "Pipeline subworkflow or end-to-end execution mode (covers all 20 canonical stages individually or end-to-end)."
+        },
+        "outdir": {
+          "type": "string",
+          "default": "./results",
+          "description": "Output directory for pipeline deliverables."
+        },
+        "filter_profile": {
+          "type": "string",
+          "default": "balanced",
+          "enum": ["balanced", "high_precision", "max_sensitivity"],
+          "description": "Caller-specific quality filtering preset."
+        },
+        "canoes_q_some_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum CANOES FMT/Q_SOME Phred quality score; null inherits from filter_profile (50 max_sensitivity, 65 balanced, 80 high_precision)."
+        },
+        "canoes_min_size": {
+          "type": ["integer", "null"],
+          "default": null,
+          "minimum": 0,
+          "description": "Minimum CANOES CNV length in bp; null inherits from filter_profile (0 max_sensitivity, 500 balanced, 1000 high_precision)."
+        },
+        "clamms_q_some_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum CLAMMS FMT/Q_SOME quality score; null inherits from filter_profile (30 max_sensitivity, 50 balanced, 100 high_precision)."
+        },
+        "clamms_q_exact_del_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "description": "Minimum CLAMMS FMT/Q_EXACT boundary quality for deletions; null inherits from filter_profile (-1.0 max_sensitivity, 0.0 balanced, 0.5 high_precision)."
+        },
+        "clamms_q_exact_dup_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "description": "Minimum CLAMMS FMT/Q_EXACT boundary quality for duplications; null inherits from filter_profile (-1.0 max_sensitivity, -0.5 balanced, -0.2 high_precision)."
+        },
+        "xhmm_sq_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum XHMM FMT/SQ Phred CNV quality score; null inherits from filter_profile (30 max_sensitivity, 50 balanced, 60 high_precision)."
+        },
+        "xhmm_ndq_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum XHMM FMT/NDQ non-diploid quality score; null inherits from filter_profile (0 max_sensitivity, 30 balanced, 60 high_precision)."
+        },
+        "xhmm_eq_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum XHMM FMT/EQ exact-event quality score; null inherits from filter_profile (0 max_sensitivity, 30 balanced, 60 high_precision)."
+        },
+        "xhmm_min_size": {
+          "type": ["integer", "null"],
+          "default": null,
+          "minimum": 0,
+          "description": "Minimum XHMM CNV length in bp; null inherits from filter_profile (0 max_sensitivity, 500 balanced, 1000 high_precision)."
+        },
+        "cnvkit_min_size": {
+          "type": ["integer", "null"],
+          "default": null,
+          "minimum": 0,
+          "description": "Minimum CNVkit segment length in bp; null inherits from filter_profile (1000 max_sensitivity, 5000 balanced, 10000 high_precision)."
+        },
+        "cnvkit_min_probes": {
+          "type": ["integer", "null"],
+          "default": null,
+          "minimum": 1,
+          "description": "Minimum CNVkit supporting probes (INFO/PROBES); null inherits from filter_profile (2 max_sensitivity, 3 balanced, 5 high_precision)."
+        },
+        "cnvkit_abs_log2_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum absolute log2 fold-change (|FOLD_CHANGE_LOG|) for CNVkit calls; null inherits from filter_profile (0.45 balanced, 0.55 high_precision, 0.35 max_sensitivity; 0 disables)."
+        },
+        "gcnv_qs_del_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum GATK-gCNV FMT/QS Phred quality for deletions; null inherits from filter_profile (50 max_sensitivity, 100 balanced, 400 high_precision)."
+        },
+        "gcnv_qs_dup_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum GATK-gCNV FMT/QS Phred quality for duplications; null inherits from filter_profile (20 max_sensitivity, 50 balanced, 400 high_precision)."
+        },
+        "gcnv_single_interval_qs_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum GATK-gCNV FMT/QS quality for single-interval (NP == 1) calls; null inherits from filter_profile (50 max_sensitivity, 100 balanced, 1000 high_precision)."
+        },
+        "dragen_qual_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum DRAGEN-CNV QUAL score; null inherits from filter_profile (20 max_sensitivity, 30 balanced, 50 high_precision)."
+        },
+        "dragen_min_bc": {
+          "type": ["integer", "null"],
+          "default": null,
+          "minimum": 1,
+          "description": "Minimum DRAGEN-CNV target bin count (FMT/BC); null inherits from filter_profile (1 max_sensitivity, 2 balanced, 3 high_precision)."
+        },
+        "dragen_min_size": {
+          "type": ["integer", "null"],
+          "default": null,
+          "minimum": 0,
+          "description": "Minimum DRAGEN-CNV length in bp; null inherits from filter_profile (2000 max_sensitivity, 5000 balanced, 10000 high_precision)."
+        },
+        "exomedepth_bf_min": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 0.0,
+          "description": "Minimum ExomeDepth Bayes Factor (BF); null inherits from filter_profile (5.0 max_sensitivity, 10.0 balanced, 30.0 high_precision)."
+        },
+        "exomedepth_min_size": {
+          "type": ["integer", "null"],
+          "default": null,
+          "minimum": 0,
+          "description": "Minimum ExomeDepth CNV length in bp; null inherits from filter_profile (0 max_sensitivity, 500 balanced, 1000 high_precision)."
+        },
+        "quarantine_outlier_samples": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in clinical Stage 16 sample-quarantine gate removing POOR_QUALITY_LIBRARY_NOISE samples (excess burden > max(T_floor, Q75+3*IQR), >20 hom 1/1 DELs, or DEL:DUP > 5:1 scattered across chroms) while protecting SUSPECTED_ANEUPLOIDY_OR_LOCALISED samples (>=70% on 1 chrom)."
+        },
+        "quarantine_outlier_threshold": {
+          "type": ["number", "null"],
+          "default": null,
+          "minimum": 1.0,
+          "description": "Optional explicit per-sample call-count quarantine cutoff overriding the caller-aware adaptive Tukey outer fence."
+        },
+        "quarantine_hom_del_cutoff": {
+          "type": "integer",
+          "default": 20,
+          "minimum": 1,
+          "description": "Per-sample homozygous (1/1 or autosomal CN=0) deletion burst threshold for clinical sample quarantine."
+        },
+        "quarantine_del_dup_ratio_cutoff": {
+          "type": "number",
+          "default": 5.0,
+          "minimum": 1.0,
+          "description": "Per-sample DEL:DUP polarity collapse ratio threshold when deletion burden is elevated."
+        },
+        "quarantine_aneuploidy_chrom_frac": {
+          "type": "number",
+          "default": 0.7,
+          "minimum": 0.5,
+          "maximum": 1.0,
+          "description": "Single-chromosome call fraction threshold protecting suspected aneuploidy/chromosomal syndromes from automated noise quarantine."
+        },
+        "merger": {
+          "type": "string",
+          "default": "truvari",
+          "enum": ["truvari", "survivor"],
+          "description": "Structural variant consensus merging engine."
+        },
+        "merger_mode": {
+          "type": ["string", "null"],
+          "default": null,
+          "enum": ["truvari", "survivor", null],
+          "description": "Optional alias for --merger; takes precedence over --merger when explicitly specified."
+        },
+        "min_callers_per_sample": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "description": "Minimum number of CNV callers required per sample to enter intra-sample merging."
+        },
+        "total_samples": {
+          "type": ["integer", "null"],
+          "default": null,
+          "minimum": 1,
+          "description": "Total cohort size for internal allele-frequency gating (null auto-derives N from samplesheet/cohort)."
+        },
+        "max_af": {
+          "type": "number",
+          "default": 0.01,
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Maximum cohort/population allele frequency for rare CNV retention (default: 0.01 = 1%)."
+        },
+        "ml_pathway": {
+          "type": "string",
+          "default": "B",
+          "enum": ["A", "B"],
+          "description": "Pathway B (Analytical Validity ML before IAF) or Pathway A (IAF before ML)."
+        },
+        "cohort_prefix": {
+          "type": "string",
+          "default": "Cohort",
+          "description": "Generic filename prefix for rare and ACMG-stratified cohort CSV deliverables."
+        },
+        "chromosomes": {
+          "type": "string",
+          "default": "",
+          "description": "Optional comma-separated chromosome override (e.g. 'chr22' or '1,2,...,22'); auto-detected from probes BED when empty."
+        },
+        "enable_pangenome_realign": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in cohort-uniform pangenome realignment (BAM/CRAM -> FASTQ -> HPRC GRCh38 vg giraffe -> linear GRCh38 BAM) before CNV calling."
+        },
+        "pangenome_release": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional pangenome graph release label (supplied via params file)."
+        },
+        "pangenome_gbz": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Path to GRCh38-anchored pangenome GBZ graph file (supplied via params file)."
+        },
+        "pangenome_dist": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Path to pangenome distance index (.dist) file (supplied via params file)."
+        },
+        "pangenome_min": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Path to pangenome minimizer index (.min or .shortread.withzip.min) file (supplied via params file)."
+        },
+        "pangenome_zipcodes": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Path to pangenome zipcodes index (.shortread.zipcodes) paired with .withzip.min (supplied via params file)."
+        },
+        "pangenome_ref_paths": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional pre-extracted linear GRCh38 reference path list for vg giraffe --ref-paths (supplied via params file)."
+        },
+        "pangenome_output_format": {
+          "type": "string",
+          "default": "bam",
+          "enum": ["bam", "cram", "both"],
+          "description": "Output alignment format emitted by pangenome realignment subworkflows."
+        },
+        "prebuilt_caller_vcfs": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional directory containing pre-generated Stage 4 raw caller VCF folders (out_CANOES, out_CLAMMS, out_CNVKIT, out_EXOMEDEPTH, out_GCNV, out_XHMM) to skip Stage 4 calling and re-run Stages 5-20 directly."
+        },
+        "publish_gcnv_models": {
+          "type": "boolean",
+          "default": false,
+          "description": "Publish trained GATK-gCNV cohort ploidy/shard models to outdir/gcnv_models for subsequent diagnostic CASE-only reuse."
+        },
+        "gcnv_pretrained_model_dir": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Directory containing frozen GATK-gCNV cohort models (ploidy-model + shard_*/gcnv-model) for diagnostic CASE-only projection."
+        }
+      }
+    },
+    "portability_and_fips": {
+      "title": "Portability, FIPS Compatibility & Air-Gapped Controls",
+      "type": "object",
+      "properties": {
+        "fips_strategy": {
+          "type": "string",
+          "default": "auto",
+          "enum": ["auto", "env", "bind", "off"],
+          "description": "Multi-tier RHEL/Rocky 9 FIPS container compatibility mode."
+        },
+        "debug_mode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable verbose debugging (CNV_DEBUG=1 inside containers, process.debug=true, dumpHashes=true, fail-fast maxRetries=0 via -profile debug)."
+        },
+        "contain_home": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass --no-home to Apptainer/Singularity for strict home-directory isolation."
+        },
+        "offline_sif_dir": {
+          "type": "string",
+          "default": "",
+          "description": "Local directory (or comma/colon-separated list) containing pre-pulled SIF/IMG container images for air-gapped HPC execution."
+        },
+        "container_cache_dirs": {
+          "type": "string",
+          "default": "",
+          "description": "Comma- or colon-separated fallback directories searched for pre-cached Apptainer/Singularity SIF/IMG images before pulling from a registry."
+        },
+        "container_pull_timeout": {
+          "type": "string",
+          "default": "20 min",
+          "description": "Fail-fast Apptainer/Singularity container pull timeout preventing multi-hour stalls on air-gapped compute nodes."
+        },
+        "annotsv_cache_dir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional writable directory for auto-downloaded AnnotSV databases (prevents writing into read-only repository directories)."
+        },
+        "bind_paths": {
+          "type": "string",
+          "default": "",
+          "description": "Comma-separated host paths to bind-mount into Apptainer/Singularity containers."
+        },
+        "runOptions": {
+          "type": "string",
+          "default": "",
+          "description": "Additional runtime flags forwarded to the container engine."
+        }
+      }
+    },
+    "resource_and_scalability": {
+      "title": "Resource Ceilings, Scratch & Disk Efficiency",
+      "type": "object",
+      "properties": {
+        "max_cpus": {
+          "type": "integer",
+          "default": 32,
+          "minimum": 1,
+          "description": "Maximum CPU cores requested by any single process."
+        },
+        "max_memory": {
+          "type": "string",
+          "default": "120.GB",
+          "pattern": "^\\d+(\\.\\d+)?\\.?\\s*(B|KB|MB|GB|TB)$",
+          "description": "Maximum memory requested by any single process (default 120.GB safely fits 128 GB physical HPC nodes)."
+        },
+        "max_time": {
+          "type": "string",
+          "default": "72.h",
+          "pattern": "^\\d+(\\.\\d+)?\\.?\\s*(s|m|h|d)$",
+          "description": "Maximum walltime requested by any single process."
+        },
+        "max_retries": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 0,
+          "description": "Maximum automatic retries on transient/OOM/timeout exit codes."
+        },
+        "use_scratch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Stage I/O-intensive alignment, assembly, and gCNV tasks on node-local scratch ($TMPDIR)."
+        },
+        "publish_dir_mode": {
+          "type": "string",
+          "default": "copy",
+          "enum": ["copy", "symlink", "rellink", "link", "move"],
+          "description": "Nextflow publishDir strategy ('symlink' or 'rellink' saves disk space on large benchmarks)."
+        }
+      }
+    },
+    "caller_and_visualisation_hygiene": {
+      "title": "Caller Tuning, Pangenome, Visualisation & Native Ablation",
+      "type": "object",
+      "properties": {
+        "clamms_insert_size": {
+          "type": "integer",
+          "default": 200,
+          "minimum": 50,
+          "description": "Nominal paired-end insert size (bp) exported to CLAMMS annotate_windows.sh."
+        },
+        "clamms_knn_k": {
+          "type": "integer",
+          "default": 20,
+          "minimum": 1,
+          "description": "Number of KNN reference neighbours per sample in CLAMMS custom_ref_panel.R (Packer et al. 2016)."
+        },
+        "canoes_max_calls_per_chr": {
+          "type": "integer",
+          "default": 50,
+          "description": "Per-sample, per-chromosome CANOES call ceiling before shunting to CNVs_fail.csv (<=0 disables suppression)."
+        },
+        "skip_acmg_stratification": {
+          "type": "boolean",
+          "default": false,
+          "description": "Skip per-class ACMG 1-5 / 4_5 VCF stratification in STRATIFY_VCF_BY_ACMG."
+        },
+        "igv_flanking": {
+          "type": "integer",
+          "default": 10000,
+          "minimum": 0,
+          "description": "Flanking window (bp) around each CNV/breakpoint rendered by igv-reports."
+        },
+        "igv_max_span_bp": {
+          "type": "integer",
+          "default": 200000,
+          "description": "Split CNVs wider than this span (bp) into compact LEFT/RIGHT breakpoint windows to avoid multi-hundred-MB HTML OOMs (<=0 disables)."
+        },
+        "seenv_max_calls": {
+          "type": "integer",
+          "default": 50,
+          "minimum": 1,
+          "description": "Maximum candidate CNVs rendered per sample by SeeNV infographic generation."
+        },
+        "catboost_exclude_pangenome_features": {
+          "type": "boolean",
+          "default": false,
+          "description": "Exclude all pg_* pangenome graph-alignment features from CatBoost training/inference."
+        },
+        "catboost_calibrator_json": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional frozen Platt/isotonic calibration sidecar JSON staged alongside catboost_pretrained_model."
+        },
+        "force_pangenome_realign": {
+          "type": "boolean",
+          "default": false,
+          "description": "Force re-surjection even when input BAM/CRAM filenames already contain .pangenome."
+        },
+        "pangenome_hprc_version": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional HPRC pangenome graph release identifier for index resolution."
+        },
+        "pangenome_index_dir": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional directory holding pre-downloaded vg giraffe pangenome index files."
+        },
+        "pangenome_add_graph_aln": {
+          "type": "boolean",
+          "default": true,
+          "description": "Emit vg giraffe --add-graph-aln tags for pangenome CatBoost feature extraction."
+        },
+        "pangenome_refgaps_bed": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional HPRC pangenome reference-gap BED file (supports PanSN GRCh38#0#chr* prefixes)."
+        },
+        "pangenome_refgaps_bed_url": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional remote URL for HPRC pangenome reference-gap BED file."
+        },
+        "pangenome_max_forks": {
+          "type": "integer",
+          "default": 12,
+          "minimum": 1,
+          "description": "Maximum concurrent VG_GIRAFFE_SURJECT_TO_BAM tasks."
+        },
+        "ablation_cohort_name": {
+          "type": "string",
+          "default": "Cohort",
+          "description": "Cohort label prefix for --workflow ablation output artefacts."
+        },
+        "ablation_pangenome_features_dir": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Directory of pangenome Stage 10 *_features.tsv files for --workflow ablation."
+        },
+        "ablation_linear_features_dir": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional paired linear Stage 10 *_features.tsv directory for --workflow ablation."
+        },
+        "ablation_truth_bed": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Gold-standard truth TSV or headerless 5-column truth BED for --workflow ablation."
+        },
+        "ablation_family_map": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional sample->family map TSV or PLINK .ped for leak-free family-grouped CV in --workflow ablation."
+        },
+        "ablation_zero_shot_model": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional frozen cross-cohort CatBoost .cbm model evaluated strictly out-of-sample in --workflow ablation."
+        },
+        "ablation_n_folds": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 2,
+          "description": "Number of StratifiedGroupKFold splits for --workflow ablation."
+        },
+        "ablation_bootstrap_n": {
+          "type": "integer",
+          "default": 1000,
+          "minimum": 0,
+          "description": "Cluster-level paired bootstrap replicates for --workflow ablation (0 skips bootstrap)."
+        },
+        "ablation_seed": {
+          "type": "integer",
+          "default": 42,
+          "description": "Deterministic random seed for --workflow ablation."
+        }
+      }
+    }
+  },
+  "allOf": [
+    { "$ref": "#/definitions/workflow_options" },
+    { "$ref": "#/definitions/portability_and_fips" },
+    { "$ref": "#/definitions/resource_and_scalability" },
+    { "$ref": "#/definitions/caller_and_visualisation_hygiene" }
+  ]
+}

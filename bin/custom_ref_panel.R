@@ -2,105 +2,226 @@
 
 # =============================================================================
 # Detailed documentation: custom_ref_panel.R
-# Purpose: This pipeline script calculates the custom reference panel files for
-#   CLAMMS callers. It uses PCA coordinates (from SVD) and Picard metrics (QCs)
-#   along with sample sex information to determine the K-Nearest Neighbors (KNN)
-#   for each sample. These neighbors serve as the matched reference panel.
+# Purpose: Calculates per-sample custom reference panels for CLAMMS using both
+#   SVD PCA coordinates and Picard technical QC metrics via K-Nearest Neighbors
+#   (KNN), with optional certified reference pool gating and robust sex parsing.
 #
 # Arguments (Positional):
-#   - args[1]: Path to PCA coordinates file (e.g. `pca.coordinates.txt`)
-#   - args[2]: Path to QC metrics file (e.g. `qcs_metrics`)
-#   - args[3]: Path to Sex information file (e.g. `sex_info.txt`)
+#   - args[1]: Path to PCA coordinates file (`pca.coordinates.txt`)
+#   - args[2]: Path to Picard QC metrics file (`qcs_metrics`)
+#   - args[3]: Path to Sex information file (`sex_info.txt`)
+#   - args[4]: (Optional) Certified reference sample list (`NO_REF_SAMPLES_FILE` or path)
+#   - args[5]: (Optional) Number of KNN nearest-neighbour reference samples (default: 20)
 #
 # Outputs:
-#   - pca.pdf: PCA plot of PC1 vs PC2.
-#   - <SAMPLE>.<K>nns.txt: A list of K-nearest neighbor sample IDs for each sample.
-#   - <SAMPLE>.ref.panel.files.txt: Tab-separated path-to-coverage and sex mappings for the KNNs.
-#   - distance_distribution.pdf: Cumulative distribution function (ECDF) plot of cluster mean distances.
+#   - pca.pdf: Diagnostic scatter plot of PC1 vs PC2 (or PC1 if N < 2 PCs).
+#   - <SAMPLE>.<K>nns.txt: List of K-nearest neighbor sample IDs per sample.
+#   - <SAMPLE>.ref.panel.files.txt: Tab-separated coverage path and sex for KNNs.
+#   - distance_distribution.pdf: ECDF plot of cluster centroid distances.
 # =============================================================================
 
-library(ggplot2)
-library(FNN)
+# --- Shared CNV-Caller-Combiner R diagnostics & stack-traceback handler ---
+local({
+    cmd_args <- commandArgs(trailingOnly = FALSE)
+    file_arg <- grep("^--file=", cmd_args, value = TRUE)
+    script_dir <- if (length(file_arg) > 0) dirname(sub("^--file=", "", file_arg[1])) else "."
+    lib_path <- file.path(script_dir, "lib", "r_error_handling.R")
+    if (file.exists(lib_path)) {
+        source(lib_path, local = FALSE)
+        cnv_init_r_diagnostics("custom_ref_panel.R")
+    }
+})
+# --------------------------------------------------------------------------
+
+suppressPackageStartupMessages({
+    library(ggplot2)
+    library(FNN)
+})
 
 ## GET USER INPUT
-args = commandArgs(trailingOnly=TRUE)
+args <- commandArgs(trailingOnly = TRUE)
 in.pca <- args[1]
 in.qcs <- args[2]
 in.sex <- args[3]
+in.ref.samples <- if (length(args) >= 4 && nchar(args[4]) > 0 && args[4] != "NO_REF_SAMPLES_FILE") args[4] else Sys.getenv("CLAMMS_REFERENCE_SAMPLES", unset = "")
+knn.k.raw <- if (length(args) >= 5 && nchar(args[5]) > 0) suppressWarnings(as.integer(args[5])) else 20L
+if (is.na(knn.k.raw) || knn.k.raw < 1L) {
+    stop(paste0("[CLAMMS ERROR] Invalid KNN neighbour count '", args[5], "'; must be a positive integer >= 1."))
+}
+knn.k <- knn.k.raw
 
-## GET THE PCA DATA
-# Read sample PCA coordinates (first column is sample name, columns 2-5 are PC1 to PC4)
-pca.data <- read.table(in.pca, col.names=c("SAMPLE", "PC1", "PC2", "PC3", "PC4"), colClasses=c("character", rep("numeric", 4)))
+## STEP 1: READ PCA DATA DYNAMICALLY (supports 1..4+ PCs for small cohorts N < 4)
+pca.data <- read.table(
+    in.pca,
+    sep = "\t",
+    header = FALSE,
+    stringsAsFactors = FALSE,
+    check.names = FALSE,
+    comment.char = ""
+)
+if (ncol(pca.data) < 2) {
+    stop(paste0("[CLAMMS ERROR] PCA file '", in.pca, "' must have at least 2 columns (SAMPLE + >=1 PC)."))
+}
+n.pcs <- ncol(pca.data) - 1
+colnames(pca.data) <- c("SAMPLE", paste0("PC", seq_len(n.pcs)))
+pca.data$SAMPLE <- trimws(as.character(pca.data$SAMPLE))
+for (j in 2:ncol(pca.data)) {
+    pca.data[, j] <- suppressWarnings(as.numeric(pca.data[, j]))
+    pca.data[!is.finite(pca.data[, j]), j] <- 0.0
+}
 
 ## PLOT PCA
-# Generate a diagnostic plot of PC1 vs PC2 to visualize cohort clustering
 pdf("pca.pdf")
-ggplot(pca.data, aes(x = PC1, y = PC2)) +
-    geom_point()
+if (n.pcs >= 2) {
+    print(ggplot(pca.data, aes(x = PC1, y = PC2)) + geom_point())
+} else {
+    plot.df <- data.frame(PC1 = pca.data$PC1, Zero = 0)
+    print(ggplot(plot.df, aes(x = PC1, y = Zero)) + geom_point() + ylab(""))
+}
 dev.off()
 
-## load("/home/phelelani/applications/clamms/data/example_qcs.Rdata")
-# Read quality metrics
-qcs.data <- read.table(in.qcs, header=TRUE, sep='\t')
-## selected_metrics <- c("AT_DROPOUT","GC_DROPOUT","ON_BAIT_VS_SELECTED","PCT_PF_UQ_READS","PCT_TARGET_BASES_10X","PCT_TARGET_BASES_50X")
-## qcs.data <- qcs.data[which(col.names %in% selected_metrics)]
-
-# CREATE A SCALED COPY OF THE DATA FRAME
-# Scale each PC column to the range [0, 1] to prevent magnitude differences from dominating KNN distance metrics.
-the.data.scaled <- pca.data
-for (i in 2:ncol(the.data.scaled)) {
-    mini <- min(the.data.scaled[,i])
-    maxi <- max(the.data.scaled[,i])
-    if (maxi > mini) {
-        the.data.scaled[,i] <- (the.data.scaled[,i] - mini) / (maxi - mini)
-    } else {
-        the.data.scaled[,i] <- 0.0
-    }
-}
-
-# GET K-NEAREST NEIGHBORS FOR EACH SAMPLE
-# K is chosen as min(20, total_samples - 1) to build a cohort of up to 20 reference samples.
-k.param <- max(1, min(20, nrow(the.data.scaled) - 1))
-if (nrow(the.data.scaled) <= 1) {
-    knns <- list(nn.index = matrix(1, nrow=1, ncol=1))
-} else {
-    knns <- get.knn(the.data.scaled[,c(seq(2,ncol(the.data.scaled)))], k=k.param, algorithm="kd_tree")
-}
-
-# GENERATE A SINGLE FILE FOR EACH SAMPLE LISTING ITS K-NEAREST NEIGHBOR SAMPLE IDS
-for (i in 1:nrow(the.data.scaled)) {
-    fname <- paste(the.data.scaled$SAMPLE[i], ".", k.param, "nns.txt", sep="")
-    nn.sampleids <- the.data.scaled$SAMPLE[ knns$nn.index[i,] ]
-    write.table(nn.sampleids, fname, quote=F, row.names=F, col.names=F)
-}
-
-# Read sex information
-sex.data <- read.table(in.sex, col.names=c("SAMPLE", "SEX"), colClasses=c("character", "character"))
-
-# GENERATE A SINGLE FILE FOR EACH SAMPLE LISTING ITS K-NEAREST NEIGHBOR SAMPLE IDS AND SEX FOR CLAMMS FIT_MODELS
-# This maps each neighbor's path to its corresponding sex code (M/F/U).
-for (i in 1:nrow(the.data.scaled)) {
-    nn.sampleids <- the.data.scaled$SAMPLE[ knns$nn.index[i,] ]
-    nn.paths <- paste(nn.sampleids, ".norm.cov.bed", sep="")
-    nn.sex <- sex.data$SEX[match(nn.sampleids, sex.data$SAMPLE)]
-    
-    ref.panel.df <- data.frame(PATH=nn.paths, SEX=nn.sex)
-    if (any(is.na(ref.panel.df$SEX))) {
-        warning(paste("Some nearest neighbors for sample", the.data.scaled$SAMPLE[i], "were not found in sexinfo. Removing them."))
-        ref.panel.df <- ref.panel.df[!is.na(ref.panel.df$SEX), ]
-    }
-    
-    fname <- paste(the.data.scaled$SAMPLE[i], ".ref.panel.files.txt", sep="")
-    write.table(ref.panel.df, fname, quote=F, sep="\t", row.names=F, col.names=F)
-}
-
-# TO CHECK HOW WELL EACH SAMPLE'S KNNS FIT, COMPUTE THE DISTANCE TO ITS KNN CLUSTER MEAN
-# This serves as a quality metrics metric to detect outlier samples in the cohort.
-the.data.scaled$DistanceToClusterMean <- sapply(1:nrow(the.data.scaled),  function(x) {
-    this.knns <- knns$nn.index[x,];
-    center <- colMeans(the.data.scaled[this.knns, 2:ncol(the.data.scaled)]);
-    return(as.numeric(dist(rbind(as.numeric(the.data.scaled[x, 2:ncol(the.data.scaled)]), as.numeric(center)))))
+## STEP 2: READ AND INTEGRATE PICARD QC METRICS INTO KNN FEATURE MATRIX
+feature.data <- pca.data
+qcs.data <- tryCatch({
+    read.table(
+        in.qcs,
+        header = TRUE,
+        sep = "\t",
+        stringsAsFactors = FALSE,
+        check.names = FALSE,
+        comment.char = "",
+        na.strings = c("", "NA", "NaN", "?")
+    )
+}, error = function(e) {
+    warning(paste0("[CLAMMS WARNING] Unable to parse Picard QC file '", in.qcs, "': ", e$message))
+    NULL
 })
+
+if (!is.null(qcs.data) && nrow(qcs.data) > 0 && "SAMPLE" %in% colnames(qcs.data)) {
+    qcs.data$SAMPLE <- trimws(as.character(qcs.data$SAMPLE))
+    matched.idx <- match(feature.data$SAMPLE, qcs.data$SAMPLE)
+    qc.cols <- setdiff(colnames(qcs.data), "SAMPLE")
+    added.qcs <- character(0)
+
+    for (qc.name in qc.cols) {
+        vals <- suppressWarnings(as.numeric(qcs.data[[qc.name]][matched.idx]))
+        finite.vals <- vals[is.finite(vals)]
+        # Only include QC feature if >= 2 samples have finite measurements with non-zero spread
+        if (length(finite.vals) >= 2 && (max(finite.vals) > min(finite.vals))) {
+            med.val <- median(finite.vals)
+            vals[!is.finite(vals)] <- med.val
+            feature.data[[qc.name]] <- vals
+            added.qcs <- c(added.qcs, qc.name)
+        }
+    }
+    if (length(added.qcs) > 0) {
+        cat(paste0("[CLAMMS] Integrated ", length(added.qcs), " Picard QC metric(s) into KNN space: ",
+                   paste(added.qcs, collapse = ", "), "\n"))
+    } else {
+        cat("[CLAMMS] No variable Picard QC metrics available; KNN using SVD PCs only.\n")
+    }
+}
+
+## STEP 3: MIN-MAX SCALE ALL KNN FEATURES TO [0, 1]
+the.data.scaled <- feature.data
+for (i in 2:ncol(the.data.scaled)) {
+    col.vals <- as.numeric(the.data.scaled[, i])
+    col.vals[!is.finite(col.vals)] <- 0.0
+    mini <- min(col.vals)
+    maxi <- max(col.vals)
+    if (maxi > mini) {
+        the.data.scaled[, i] <- (col.vals - mini) / (maxi - mini)
+    } else {
+        the.data.scaled[, i] <- 0.0
+    }
+}
+
+## STEP 4: ASYMMETRIC CERTIFIED REFERENCE POOL GATING (Two-Tier Reference-Query Mode)
+ref.mask <- rep(TRUE, nrow(the.data.scaled))
+if (nchar(in.ref.samples) > 0 && file.exists(in.ref.samples)) {
+    cert.samples <- trimws(readLines(in.ref.samples, warn = FALSE))
+    cert.samples <- cert.samples[cert.samples != ""]
+    matched.mask <- the.data.scaled$SAMPLE %in% cert.samples
+    if (sum(matched.mask) >= 2) {
+        ref.mask <- matched.mask
+        cat(paste0("[CLAMMS Two-Tier] Restricting KNN reference pool to ", sum(ref.mask),
+                   " certified controls from: ", in.ref.samples, "\n"))
+    } else {
+        warning(paste0("[CLAMMS WARNING] Fewer than 2 certified samples matched in PCA table; falling back to full cohort (",
+                       nrow(the.data.scaled), " samples)."))
+    }
+}
+
+## STEP 5: PARSE SEX INFORMATION ROBUSTLY (handles optional header, CRLF, M/MALE/1 & F/FEMALE/2)
+parse_sex_file <- function(path) {
+    sids <- character(0)
+    sexes <- character(0)
+    if (file.exists(path)) {
+        lines <- readLines(path, warn = FALSE)
+        for (ln in lines) {
+            ln <- trimws(gsub("\r$", "", ln))
+            if (nchar(ln) == 0 || startsWith(ln, "#")) next
+            parts <- strsplit(ln, "[ \t]+")[[1]]
+            if (length(parts) < 2) next
+            sid <- parts[1]
+            if (tolower(sid) %in% c("sample", "sample_id", "sampleid", "id", "iid")) next
+            raw_sex <- toupper(trimws(parts[2]))
+            norm_sex <- if (raw_sex %in% c("M", "MALE", "1", "XY")) {
+                "M"
+            } else if (raw_sex %in% c("F", "FEMALE", "2", "XX")) {
+                "F"
+            } else {
+                "U"
+            }
+            sids <- c(sids, sid)
+            sexes <- c(sexes, norm_sex)
+        }
+    }
+    data.frame(SAMPLE = sids, SEX = sexes, stringsAsFactors = FALSE)
+}
+sex.data <- parse_sex_file(in.sex)
+
+## STEP 6: GET K-NEAREST NEIGHBORS FOR EACH SAMPLE (EXCLUDING SELF)
+feat.cols <- seq(2, ncol(the.data.scaled))
+cluster.dists <- numeric(nrow(the.data.scaled))
+
+for (i in seq_len(nrow(the.data.scaled))) {
+    sample.i <- the.data.scaled$SAMPLE[i]
+    cand.idx <- which(ref.mask & (the.data.scaled$SAMPLE != sample.i))
+    if (length(cand.idx) == 0) {
+        cand.idx <- which(the.data.scaled$SAMPLE != sample.i)
+    }
+    if (length(cand.idx) == 0) {
+        nn.global.idx <- c(i)
+    } else {
+        k.i <- max(1, min(knn.k, length(cand.idx)))
+        ref.mat <- as.matrix(the.data.scaled[cand.idx, feat.cols, drop = FALSE])
+        qry.mat <- as.matrix(the.data.scaled[i, feat.cols, drop = FALSE])
+        knn.res <- get.knnx(data = ref.mat, query = qry.mat, k = k.i, algorithm = "kd_tree")
+        nn.global.idx <- cand.idx[as.integer(knn.res$nn.index[1, ])]
+    }
+
+    nn.sampleids <- the.data.scaled$SAMPLE[nn.global.idx]
+    k.actual <- length(nn.sampleids)
+
+    fname.nns <- paste0(sample.i, ".", k.actual, "nns.txt")
+    write.table(nn.sampleids, fname.nns, quote = FALSE, row.names = FALSE, col.names = FALSE)
+
+    nn.paths <- paste0(nn.sampleids, ".norm.cov.bed")
+    nn.sex <- sex.data$SEX[match(nn.sampleids, sex.data$SAMPLE)]
+    ref.panel.df <- data.frame(PATH = nn.paths, SEX = nn.sex, stringsAsFactors = FALSE)
+    if (any(is.na(ref.panel.df$SEX))) {
+        warning(paste("Some nearest neighbors for sample", sample.i, "were not found in sexinfo. Defaulting missing sex codes to U."))
+        ref.panel.df$SEX[is.na(ref.panel.df$SEX)] <- "U"
+    }
+    fname.panel <- paste0(sample.i, ".ref.panel.files.txt")
+    write.table(ref.panel.df, fname.panel, quote = FALSE, sep = "\t", row.names = FALSE, col.names = FALSE)
+
+    center <- colMeans(the.data.scaled[nn.global.idx, feat.cols, drop = FALSE])
+    cluster.dists[i] <- as.numeric(dist(rbind(as.numeric(the.data.scaled[i, feat.cols]), as.numeric(center))))
+}
+
+the.data.scaled$DistanceToClusterMean <- cluster.dists
 
 ## PLOT DISTANCE DISTRIBUTION
 pdf("distance_distribution.pdf")
