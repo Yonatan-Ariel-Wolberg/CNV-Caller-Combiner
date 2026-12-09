@@ -239,6 +239,49 @@ class TestEquation38SexPloidyClassifier:
         assert fp["X"] == 1000
         assert fp["Y"] == 500
 
+    @pytest.mark.parametrize("on_target_fraction", [1.0, 0.80])
+    def test_missing_chry_target_footprint_returns_unknown_not_turner(self, on_target_fraction):
+        """A 46,XY male on a chrY-free panel BED must return UNKNOWN, never 45,X (Turner)."""
+        profile = CAPTURE_PROFILES["twist"]
+        contig_data, footprints = _simulate_wes_idxstats(profile, n_x_copies=1, n_y_copies=0)
+        footprints_no_y = {k: v for k, v in footprints.items() if k != "Y"}
+
+        rx, ry, valid = sex_mod.compute_allosomal_ratios(
+            contig_data,
+            target_footprints=footprints_no_y,
+            on_target_fraction=on_target_fraction,
+        )
+        assert valid is False
+        assert rx == 0.0 and ry == 0.0
+
+        res = sex_mod.infer_sample_sex(
+            contig_data,
+            sample_id="MALE_NO_Y_BED",
+            target_footprints=footprints_no_y,
+            on_target_fraction=on_target_fraction,
+        )
+        assert res["inferred_sex"] == "UNKNOWN"
+        assert res["karyotype"] == "UNKNOWN"
+
+    def test_missing_chrx_target_or_bedcov_chry_returns_unknown(self):
+        """Zero chrX target footprint or absent chrY contig in bedcov must return valid=False."""
+        profile = CAPTURE_PROFILES["agilent"]
+        contig_data, footprints = _simulate_wes_idxstats(profile, n_x_copies=2, n_y_copies=0)
+        footprints_no_x = {k: v for k, v in footprints.items() if k != "X"}
+        assert sex_mod.compute_allosomal_ratios(contig_data, target_footprints=footprints_no_x) == (0.0, 0.0, False)
+
+        bedcov_no_y = {k: v for k, v in contig_data.items() if k not in ("Y", "chrY", "CHRY")}
+        assert sex_mod.compute_allosomal_ratios(bedcov_no_y, target_footprints=None) == (0.0, 0.0, False)
+
+        # Female with zero chrY reads but positive chrY footprint remains valid 46,XX
+        res_xx = sex_mod.infer_sample_sex(
+            contig_data,
+            sample_id="FEMALE_ZERO_Y_READS",
+            target_footprints=footprints,
+            on_target_fraction=1.0,
+        )
+        assert res_xx["karyotype"] == "46,XX"
+
     def test_cli_end_to_end_with_target_bed(self, tmp_path):
         bed = tmp_path / "kit.bed"
         bed.write_text(

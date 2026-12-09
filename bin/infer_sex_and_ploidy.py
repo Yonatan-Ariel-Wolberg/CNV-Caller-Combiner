@@ -295,24 +295,33 @@ def compute_allosomal_ratios(contig_data, target_footprints=None, on_target_frac
 
     rho_auto = auto_mapped / auto_denom
 
-    # ChrX ratio
+    # ChrX ratio — guard missing allosomal target footprint / contig length (Eq. 3.8)
     x_mapped, x_contig_len = _lookup_contig(contig_data, "X")
     if use_targets:
         x_target_len = float(target_footprints.get("X", 0.0))
+        if x_target_len <= 0.0:
+            return 0.0, 0.0, False
         x_denom = _effective_denominator(x_target_len, auto_target_len, x_contig_len, auto_contig_len, on_target_fraction)
     else:
         x_denom = x_contig_len
-    x_density = (x_mapped / x_denom) if x_denom > 0.0 else 0.0
+    if x_denom <= 0.0:
+        return 0.0, 0.0, False
+    x_density = x_mapped / x_denom
     x_ratio = x_density / rho_auto
 
-    # ChrY ratio
+    # ChrY ratio — return invalid (UNKNOWN) when chrY is unbaited/absent rather than
+    # coercing y_density = 0.0 (which misclassifies 46,XY males as 45,X on chrY-free panels).
     y_mapped, y_contig_len = _lookup_contig(contig_data, "Y")
     if use_targets:
         y_target_len = float(target_footprints.get("Y", 0.0))
+        if y_target_len <= 0.0:
+            return 0.0, 0.0, False
         y_denom = _effective_denominator(y_target_len, auto_target_len, y_contig_len, auto_contig_len, on_target_fraction)
     else:
         y_denom = y_contig_len
-    y_density = (y_mapped / y_denom) if y_denom > 0.0 else 0.0
+    if y_denom <= 0.0:
+        return 0.0, 0.0, False
+    y_density = y_mapped / y_denom
     y_ratio = y_density / rho_auto
 
     return x_ratio, y_ratio, True
