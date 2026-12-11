@@ -3,52 +3,143 @@
 # launch.sh
 #
 # Production & Beginner-Friendly Unified Launcher for CNV-Caller-Combiner.
-# Supports all workflows (local, cloud, hybrid, evaluate) and execution profiles
-# (wits, standard, docker, singularity, apptainer).
+# Supports interactive guided wizard mode and strict non-interactive CLI mode.
 #
-# Modes:
-#   1. Interactive Guided Wizard (default when run without arguments)
-#   2. Headless CLI Flag Mode (ideal for automated batch scripts and CI)
-#
-# Key Features:
-#   - Universal Workflow Support: local, cloud (ICAv2 DRAGEN), hybrid, evaluate
-#   - Profile-Agnostic: works across cluster (wits, slurm) and local/container engines
-#   - Reference Harmonization: handles hg38 and GRCh38 builds seamlessly
-#   - Auto-Generated Samplesheets & Biological Sex Info (via chrX/chrY coverage)
-#   - Pre-flight Diagnostic Auditing before job submission
+# Key Properties:
+#   - Resolves all relative user paths against the caller's original directory.
+#   - Isolates each run under <outdir> (.nextflow/cache, .nxf_home, work/, logs)
+#     so concurrent cohorts never collide in the shared repository directory.
+#   - Generates validated, properly escaped JSON via Python's json module.
+#   - Reuses existing samplesheets/sexinfo idempotently unless --force-rerun.
+#   - Loads HPC environment modules before sex inference and pre-flight checks.
+#   - Emits checkpointed, flock-guarded, SIGTERM self-requeueing SLURM scripts
+#     backed by bin/lib/slurm_checkpoint.sh.
 # ==============================================================================
 
 set -euo pipefail
 
+CALLER_PWD="$(pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "${SCRIPT_DIR}"
 
-# Color formatting
-GREEN='\033[0;32m'
-CYAN='\033[0;36m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
+# Disable ANSI styling when stdout is redirected or NO_COLOR is requested
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    GREEN='\033[0;32m'
+    CYAN='\033[0;36m'
+    YELLOW='\033[1;33m'
+    RED='\033[0;31m'
+    BOLD='\033[1m'
+    NC='\033[0m'
+else
+    GREEN=''; CYAN=''; YELLOW=''; RED=''; BOLD=''; NC=''
+fi
+
+die() {
+    printf '%bError: %s%b\n' "${RED}" "$*" "${NC}" >&2
+    exit 1
+}
+
+warn() {
+    printf '%bWarning: %s%b\n' "${YELLOW}" "$*" "${NC}" >&2
+}
+
+require_arg() {
+    local flag="$1"
+    local remaining="$2"
+    if [ "${remaining}" -lt 2 ]; then
+        die "Option '${flag}' requires a value. Run './launch.sh --help' for usage."
+    fi
+}
+
+resolve_path() {
+    local raw="$1"
+    [ -n "${raw}" ] || { echo ""; return 0; }
+    python3 -c 'import os, sys
+base, p = sys.argv[1], os.path.expanduser(sys.argv[2])
+print(os.path.abspath(p if os.path.isabs(p) else os.path.join(base, p)))' "${CALLER_PWD}" "${raw}"
+}
+
+sh_quote() {
+    printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
+require_existing_file() {
+    local label="$1"
+    local path="$2"
+    [ -f "${path}" ] || die "${label} not found: ${path}"
+}
+
+require_existing_dir() {
+    local label="$1"
+    local path="$2"
+    [ -d "${path}" ] || die "${label} directory not found: ${path}"
+}
+
+load_modules() {
+    if [ -f /etc/profile.d/modules.sh ]; then
+        # shellcheck disable=SC1091
+        source /etc/profile.d/modules.sh
+    fi
+    export PAGER=cat
+    if command -v module &>/dev/null; then
+        module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 2>/dev/null || true
+    fi
+    if [ -d "/opt/exp_soft/bioinf/nextflow/25.10" ] && [[ ":${PATH}:" != *":/opt/exp_soft/bioinf/nextflow/25.10:"* ]]; then
+        export PATH="/opt/exp_soft/bioinf/nextflow/25.10:${PATH}"
+    fi
+}
 
 # Defaults
 INPUT_DIR=""
+SAMPLESHEET_IN=""
 OUTDIR=""
 WORKFLOW="local"
+WORKFLOW_SET=false
 PROFILE="balanced"
 EXECUTOR_PROFILE=""
+SIZE_PROFILE=""
 SEXINFO_FILE=""
 REF_DIR=""
+REF_FASTA_IN=""
+TARGET_BED_IN=""
+INTERVAL_LIST_IN=""
 GENOME_BUILD="GRCh38"
+MERGER_MODE="truvari"
+ML_PATHWAY="B"
+MIN_CALLERS="1"
+PRETRAINED_MODEL=""
+TRAIN_ML=false
+TRUTH_BED=""
+VCF_DIR=""
+EVAL_CALLER=""
+CONSENSUS_BED=""
+SAMPLE_QC_PENALTIES=""
+ENABLE_PANGENOME=false
+PANGENOME_DIR=""
+CONTROL_SAMPLES=""
+PEDIGREE_FILE=""
+MAX_AF="0.01"
+ICAV2_PROJECT_ID=""
+ICAV2_UPLOAD_PATH=""
 GENERATE_IGV=false
 EXEC_MODE=""
 FIPS_STRATEGY="auto"
 MAX_CPUS=""
 MAX_MEMORY=""
+MAX_QUEUE_SIZE=""
 USE_SCRATCH=false
+USE_DENET=false
 OFFLINE_SIF_DIR=""
+EXTRA_CONFIG=""
+SLURM_PARTITION="batch"
+SLURM_TIME="72:00:00"
+SLURM_CPUS="8"
+SLURM_MEM="32G"
+SLURM_NICE=""
+MAX_RESTARTS="5"
+FORCE_RERUN=false
+SKIP_PREFLIGHT=false
 
-# Auto-detect executor environment default
+# Auto-detect default executor profile
 if [ -d "/dataG/ddd" ] && command -v sbatch &>/dev/null; then
     DEFAULT_EXECUTOR="wits"
 elif command -v sbatch &>/dev/null && command -v apptainer &>/dev/null; then
@@ -68,228 +159,445 @@ else
 fi
 
 print_help() {
-    cat << HELP_EOF
+    cat << 'HELP_EOF'
 CNV-Caller-Combiner Unified Launcher
 Usage: ./launch.sh [OPTIONS]
 
-Options:
+Core Options:
   -i, --input-dir DIR          Directory containing cohort BAM or CRAM alignment files
-  -o, --output-dir DIR         Destination directory for results and intermediate configs
-  -w, --workflow MODE          Workflow mode: local (default), cloud, hybrid, evaluate
+      --samplesheet FILE       Existing tab-separated samplesheet (SampleID, BAM/CRAM, BAI/CRAI)
+  -o, --output-dir DIR         Destination directory for configs, logs, work dir, and results
+  -w, --workflow MODE          Workflow: local (default), diagnostic, full, dragen (alias: cloud),
+                               full_with_dragen (alias: hybrid), pangenome_realign,
+                               mosdepth_consensus, qc, evaluate
   -p, --profile PROFILE        Quality profile: balanced (default), high_precision, max_sensitivity
-  -e, --executor-profile PROF  Environment profile: wits, slurm, docker, podman, singularity, apptainer, standard
+  -e, --executor-profile PROF  Environment profile: wits, slurm, docker, podman, singularity,
+                               apptainer, standard (comma-separated allowed)
+      --size-profile SIZE      Cohort sizing profile: small, medium, large, biobank (auto if omitted)
   -b, --build BUILD            Genome build: GRCh38 (default) or hg38
-  -s, --sexinfo FILE           Custom sample sex metadata TSV (sample_id, sex). If omitted, auto-inferred.
-  -r, --ref-dir DIR            Base directory for references (default checks institutional roots and ./references)
-  --fips-strategy MODE         RHEL/Rocky 9 FIPS container strategy: auto (default), env, bind, off
-  --max-cpus N                 Upper CPU ceiling per task (clamped via check_max)
-  --max-memory SIZE            Upper memory ceiling per task (e.g. 64.GB, 128.GB)
-  --use-scratch                Stage I/O-heavy alignment/assembly/gCNV tasks on node-local scratch (\$TMPDIR)
-  --offline-sif-dir DIR        Local pre-pulled SIF/IMG cache directory for air-gapped HPC execution
-  --batch                      Submit pipeline directly to SLURM cluster scheduler
-  --local                      Run Nextflow pipeline directly in foreground terminal
-  --summary [DIR]              Display executive summary report for a completed run directory
-  --results [DIR]              Alias for --summary
-  --status [DIR]               Display live per-phase progress & SLURM queue dashboard (bin/monitor_run.py)
-  --debug [WORK_DIR]           Inspect most recent failed task via debug_last_failed.sh
-  --diagnose [DIR]             Run automated root-cause failure classifier (bin/diagnose_failure.py)
-  --enable-igv                 Generate standalone offline IGV HTML reports per sample
-  --validate-only              Perform pre-flight diagnostics and generate configs without running
+  -s, --sexinfo FILE           Sample biological sex TSV (SampleID, sex). Auto-inferred if omitted
+  -r, --ref-dir DIR            Base directory containing reference FASTA and caller resources
+      --ref-fasta FILE         Explicit reference FASTA path (overrides --ref-dir scan)
+  -t, --target-bed FILE        Explicit exome target/probes BED path
+      --interval-list FILE     Explicit Picard interval_list path (for GATK-gCNV)
+
+Analysis, Pangenome, ML & Clinical Options:
+      --merger MODE            Intra-sample merger: truvari (default) or survivor
+      --ml-pathway PATH        Dual-pathway order: B (default, ML->IAF) or A (IAF->ML)
+      --min-callers N          Minimum caller support per sample (default: 1)
+      --pretrained-model FILE  Frozen CatBoost .cbm model (auto-stages sibling .calibration.json)
+      --train-ml               Enable CatBoost training/CV (requires --truth-bed)
+      --truth-bed FILE         Truth CNV BED/TSV (for --train-ml or --workflow evaluate)
+      --vcf-dir DIR            Directory of VCFs (required for --workflow evaluate)
+      --caller NAME            Caller label (required for --workflow evaluate)
+      --consensus-bed FILE     Soft Mosdepth consensus BED passed to feature extraction
+      --sample-qc-penalties F  Per-sample soft Cohort QC penalty TSV (Omega_j)
+      --enable-pangenome       Enable HPRC vg giraffe graph realignment + surjection
+      --pangenome-dir DIR      Directory with pre-staged HPRC .gbz/.dist/.min graph index files
+      --control-samples FILE   Unaffected control sample ID list for parental IAF baseline
+      --pedigree FILE          PLINK .ped pedigree file for family-aware IAF filtering
+      --max-af FLOAT           Internal allele frequency cutoff in (0, 1] (default: 0.01)
+      --enable-igv             Generate standalone offline IGV HTML reports per sample
+      --skip-igv               Disable offline IGV HTML reports (default)
+      --icav2-project-id ID    Illumina ICAv2 project ID (for cloud/dragen or hybrid)
+      --icav2-upload-path URI  ICAv2 CRAM upload path (for cloud/dragen or hybrid)
+
+HPC, Container & Checkpointing Options:
+      --fips-strategy MODE     RHEL/Rocky 9 FIPS strategy: auto (default), env, bind, off
+      --max-cpus N             Upper CPU ceiling per task (positive integer)
+      --max-memory SIZE        Upper memory ceiling per task (e.g. 64.GB, 128.GB)
+      --max-queue-size N       Maximum concurrent executor jobs submitted by Nextflow
+      --use-scratch            Enable node-local scratch ($TMPDIR) staging profile
+      --denet                  Enable passive denet telemetry profile (-profile ...,denet)
+      --offline-sif-dir DIR    Pre-pulled SIF/IMG cache directory for air-gapped HPC nodes
+  -c, --extra-config FILE      Additional Nextflow config file passed via -c
+      --partition NAME         SLURM partition for batch controller (default: batch)
+      --time HH:MM:SS          SLURM walltime for batch controller (default: 72:00:00)
+      --cpus N                 SLURM CPUs for batch controller (default: 8)
+      --mem SIZE               SLURM memory for batch controller (default: 32G)
+      --nice N                 SLURM scheduling niceness offset (non-negative integer)
+      --max-restarts N         Max graceful SIGTERM self-requeues (default: 5)
+      --force-rerun            Regenerate samplesheet/sexinfo and set FORCE_RERUN=1 on launch
+      --skip-preflight         Skip bin/validate_run.py pre-flight audit
+
+Execution Modes & Diagnostics:
+      --batch                  Write checkpointed run_pipeline.sbatch and submit via sbatch
+      --generate-sbatch        Write configs and checkpointed run_pipeline.sbatch without submitting
+      --local                  Run Nextflow directly in the foreground (isolated inside --output-dir)
+      --validate-only          Generate configs and run pre-flight validation without executing
+      --summary [DIR]          Display executive summary report for a completed run directory
+      --results [DIR]          Alias for --summary
+      --status [DIR]           Display live per-phase progress & SLURM queue dashboard
+      --debug [WORK_DIR]       Inspect most recent failed task via debug_last_failed.sh
+      --diagnose [DIR]         Run automated root-cause failure classifier
   -h, --help                   Show this help message and exit
 
 Examples:
   Interactive wizard:
     ./launch.sh
 
-  Headless SLURM submission (balanced local workflow):
-    ./launch.sh -i /path/to/cohort_bams -o ./cnv_run -p balanced --batch
+  Headless SLURM run (isolated under ./cnv_run, checkpointed & resumable):
+    ./launch.sh -i ./cohort_bams -o ./cnv_run -p balanced --denet --batch
 
-  RHEL/Rocky 9 FIPS cluster submission with node-local scratch:
-    ./launch.sh -i /path/to/bams -o ./cnv_run --fips-strategy bind --use-scratch --batch
-
-  Inspect results from a completed run:
-    ./launch.sh --summary ./cnv_run/balanced
+  Diagnostic run with curated samplesheet, soft QC/BED, and frozen CatBoost model:
+    ./launch.sh -w diagnostic --samplesheet pass1.tsv -o ./diag_pass1 -s sex.tsv \
+      -t probes.bed --consensus-bed consensus.bed --sample-qc-penalties omega.tsv \
+      --pretrained-model model.cbm --batch
 HELP_EOF
     exit 0
 }
 
-# Parse CLI arguments
+# Normalise --opt=val into separate tokens while preserving values verbatim
+ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -i|--input-dir) INPUT_DIR="$2"; shift 2 ;;
-        -o|--output-dir) OUTDIR="$2"; shift 2 ;;
-        -w|--workflow) WORKFLOW="$2"; shift 2 ;;
-        -p|--profile|--filter-profile) PROFILE="$2"; shift 2 ;;
-        -e|--executor-profile) EXECUTOR_PROFILE="$2"; shift 2 ;;
-        -b|--build) GENOME_BUILD="$2"; shift 2 ;;
-        -s|--sexinfo) SEXINFO_FILE="$2"; shift 2 ;;
-        -r|--ref-dir) REF_DIR="$2"; shift 2 ;;
-        --fips-strategy) FIPS_STRATEGY="$2"; shift 2 ;;
-        --max-cpus) MAX_CPUS="$2"; shift 2 ;;
-        --max-memory) MAX_MEMORY="$2"; shift 2 ;;
+        --) shift; ARGS+=("$@"); break ;;
+        --*=*) ARGS+=("${1%%=*}" "${1#*=}"); shift ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+if [ "${#ARGS[@]}" -gt 0 ]; then
+    set -- "${ARGS[@]}"
+else
+    set --
+fi
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -i|--input-dir) require_arg "$1" "$#"; INPUT_DIR="$2"; shift 2 ;;
+        --samplesheet) require_arg "$1" "$#"; SAMPLESHEET_IN="$2"; shift 2 ;;
+        -o|--output-dir) require_arg "$1" "$#"; OUTDIR="$2"; shift 2 ;;
+        -w|--workflow) require_arg "$1" "$#"; WORKFLOW="$2"; WORKFLOW_SET=true; shift 2 ;;
+        -p|--profile|--filter-profile) require_arg "$1" "$#"; PROFILE="$2"; shift 2 ;;
+        -e|--executor-profile) require_arg "$1" "$#"; EXECUTOR_PROFILE="$2"; shift 2 ;;
+        --size-profile) require_arg "$1" "$#"; SIZE_PROFILE="$2"; shift 2 ;;
+        -b|--build) require_arg "$1" "$#"; GENOME_BUILD="$2"; shift 2 ;;
+        -s|--sexinfo) require_arg "$1" "$#"; SEXINFO_FILE="$2"; shift 2 ;;
+        -r|--ref-dir) require_arg "$1" "$#"; REF_DIR="$2"; shift 2 ;;
+        --ref-fasta) require_arg "$1" "$#"; REF_FASTA_IN="$2"; shift 2 ;;
+        -t|--target-bed) require_arg "$1" "$#"; TARGET_BED_IN="$2"; shift 2 ;;
+        --interval-list) require_arg "$1" "$#"; INTERVAL_LIST_IN="$2"; shift 2 ;;
+        --merger|--merger-mode) require_arg "$1" "$#"; MERGER_MODE="$2"; shift 2 ;;
+        --ml-pathway) require_arg "$1" "$#"; ML_PATHWAY="$2"; shift 2 ;;
+        --min-callers) require_arg "$1" "$#"; MIN_CALLERS="$2"; shift 2 ;;
+        --pretrained-model) require_arg "$1" "$#"; PRETRAINED_MODEL="$2"; shift 2 ;;
+        --train-ml) TRAIN_ML=true; shift ;;
+        --truth-bed) require_arg "$1" "$#"; TRUTH_BED="$2"; shift 2 ;;
+        --vcf-dir) require_arg "$1" "$#"; VCF_DIR="$2"; shift 2 ;;
+        --caller) require_arg "$1" "$#"; EVAL_CALLER="$2"; shift 2 ;;
+        --consensus-bed) require_arg "$1" "$#"; CONSENSUS_BED="$2"; shift 2 ;;
+        --sample-qc-penalties) require_arg "$1" "$#"; SAMPLE_QC_PENALTIES="$2"; shift 2 ;;
+        --enable-pangenome) ENABLE_PANGENOME=true; shift ;;
+        --pangenome-dir) require_arg "$1" "$#"; PANGENOME_DIR="$2"; shift 2 ;;
+        --control-samples) require_arg "$1" "$#"; CONTROL_SAMPLES="$2"; shift 2 ;;
+        --pedigree) require_arg "$1" "$#"; PEDIGREE_FILE="$2"; shift 2 ;;
+        --max-af) require_arg "$1" "$#"; MAX_AF="$2"; shift 2 ;;
+        --icav2-project-id) require_arg "$1" "$#"; ICAV2_PROJECT_ID="$2"; shift 2 ;;
+        --icav2-upload-path) require_arg "$1" "$#"; ICAV2_UPLOAD_PATH="$2"; shift 2 ;;
+        --fips-strategy) require_arg "$1" "$#"; FIPS_STRATEGY="$2"; shift 2 ;;
+        --max-cpus) require_arg "$1" "$#"; MAX_CPUS="$2"; shift 2 ;;
+        --max-memory) require_arg "$1" "$#"; MAX_MEMORY="$2"; shift 2 ;;
+        --max-queue-size) require_arg "$1" "$#"; MAX_QUEUE_SIZE="$2"; shift 2 ;;
         --use-scratch) USE_SCRATCH=true; shift ;;
-        --offline-sif-dir) OFFLINE_SIF_DIR="$2"; shift 2 ;;
+        --denet) USE_DENET=true; shift ;;
+        --offline-sif-dir) require_arg "$1" "$#"; OFFLINE_SIF_DIR="$2"; shift 2 ;;
+        -c|--extra-config) require_arg "$1" "$#"; EXTRA_CONFIG="$2"; shift 2 ;;
+        --partition) require_arg "$1" "$#"; SLURM_PARTITION="$2"; shift 2 ;;
+        --time) require_arg "$1" "$#"; SLURM_TIME="$2"; shift 2 ;;
+        --cpus) require_arg "$1" "$#"; SLURM_CPUS="$2"; shift 2 ;;
+        --mem) require_arg "$1" "$#"; SLURM_MEM="$2"; shift 2 ;;
+        --nice) require_arg "$1" "$#"; SLURM_NICE="$2"; shift 2 ;;
+        --max-restarts) require_arg "$1" "$#"; MAX_RESTARTS="$2"; shift 2 ;;
+        --force-rerun) FORCE_RERUN=true; shift ;;
+        --skip-preflight) SKIP_PREFLIGHT=true; shift ;;
         --summary|--results)
             RESULTS_TARGET="${2:-}"
             if [ -z "${RESULTS_TARGET}" ] || [[ "${RESULTS_TARGET}" == -* ]]; then
+                [ -t 0 ] || die "--summary requires a results directory path in non-interactive mode."
                 read -r -p "Enter path to results directory: " RESULTS_TARGET
             fi
-            python3 "${SCRIPT_DIR}/bin/summarize_results.py" --results-dir "${RESULTS_TARGET}"
-            exit 0
+            [ -n "${RESULTS_TARGET}" ] || die "--summary path cannot be empty."
+            RESULTS_TARGET="$(resolve_path "${RESULTS_TARGET}")"
+            exec python3 "${SCRIPT_DIR}/bin/summarize_results.py" --results-dir "${RESULTS_TARGET}"
             ;;
         --status)
             STATUS_TARGET="${2:-}"
             if [ -n "${STATUS_TARGET}" ] && [[ "${STATUS_TARGET}" != -* ]]; then
-                python3 "${SCRIPT_DIR}/bin/monitor_run.py" --outdir "${STATUS_TARGET}"
-            else
-                python3 "${SCRIPT_DIR}/bin/monitor_run.py"
+                STATUS_TARGET="$(resolve_path "${STATUS_TARGET}")"
+                exec python3 "${SCRIPT_DIR}/bin/monitor_run.py" --outdir "${STATUS_TARGET}"
             fi
-            exit 0
+            exec python3 "${SCRIPT_DIR}/bin/monitor_run.py"
             ;;
         --debug)
             DEBUG_WORK="${2:-work}"
-            if [[ "${DEBUG_WORK}" == -* ]]; then
-                DEBUG_WORK="work"
-            fi
-            bash "${SCRIPT_DIR}/debug_last_failed.sh" -w "${DEBUG_WORK}"
-            exit 0
+            [[ "${DEBUG_WORK}" == -* ]] && DEBUG_WORK="work"
+            DEBUG_WORK="$(resolve_path "${DEBUG_WORK}")"
+            exec bash "${SCRIPT_DIR}/debug_last_failed.sh" -w "${DEBUG_WORK}"
             ;;
         --diagnose)
             DIAG_TARGET="${2:-}"
             if [ -n "${DIAG_TARGET}" ] && [[ "${DIAG_TARGET}" != -* ]]; then
-                python3 "${SCRIPT_DIR}/bin/diagnose_failure.py" --outdir "${DIAG_TARGET}"
-            else
-                python3 "${SCRIPT_DIR}/bin/diagnose_failure.py"
+                DIAG_TARGET="$(resolve_path "${DIAG_TARGET}")"
+                exec python3 "${SCRIPT_DIR}/bin/diagnose_failure.py" --outdir "${DIAG_TARGET}"
             fi
-            exit 0
+            exec python3 "${SCRIPT_DIR}/bin/diagnose_failure.py"
             ;;
         --batch) EXEC_MODE="batch"; shift ;;
+        --generate-sbatch) EXEC_MODE="generate_sbatch"; shift ;;
         --local) EXEC_MODE="local"; shift ;;
-        --validate-only) EXEC_MODE="validate_only"; shift ;;
+        --validate-only|--dry-run) EXEC_MODE="validate_only"; shift ;;
         --enable-igv) GENERATE_IGV=true; shift ;;
         --skip-igv) GENERATE_IGV=false; shift ;;
         -h|--help) print_help ;;
-        *) echo -e "${RED}Unknown option: $1${NC}" >&2; exit 1 ;;
+        *) die "Unknown option: $1. Run './launch.sh --help' for usage." ;;
     esac
 done
 
+INTERACTIVE=false
+if [ -z "${EXEC_MODE}" ] && [ -t 0 ]; then
+    INTERACTIVE=true
+fi
+
+# Validate scalar enums and numeric arguments early
+case "${PROFILE}" in
+    balanced|high_precision|max_sensitivity) ;;
+    *) die "Invalid --profile '${PROFILE}'. Choose: balanced, high_precision, max_sensitivity." ;;
+esac
+case "${GENOME_BUILD}" in
+    GRCh38|hg38) ;;
+    *) die "Invalid --build '${GENOME_BUILD}'. Choose: GRCh38 or hg38." ;;
+esac
+case "${FIPS_STRATEGY}" in
+    auto|env|bind|off) ;;
+    *) die "Invalid --fips-strategy '${FIPS_STRATEGY}'. Choose: auto, env, bind, off." ;;
+esac
+case "${MERGER_MODE}" in
+    truvari|survivor) ;;
+    *) die "Invalid --merger '${MERGER_MODE}'. Choose: truvari or survivor." ;;
+esac
+ML_PATHWAY="$(printf '%s' "${ML_PATHWAY}" | tr '[:lower:]' '[:upper:]')"
+case "${ML_PATHWAY}" in
+    A|B) ;;
+    *) die "Invalid --ml-pathway '${ML_PATHWAY}'. Choose: A or B." ;;
+esac
+if [ -n "${SIZE_PROFILE}" ]; then
+    case "${SIZE_PROFILE}" in
+        small|medium|large|biobank) ;;
+        *) die "Invalid --size-profile '${SIZE_PROFILE}'. Choose: small, medium, large, biobank." ;;
+    esac
+fi
+[[ "${MIN_CALLERS}" =~ ^[1-9][0-9]*$ ]] || die "--min-callers must be a positive integer (got '${MIN_CALLERS}')."
+[[ "${SLURM_CPUS}" =~ ^[1-9][0-9]*$ ]] || die "--cpus must be a positive integer (got '${SLURM_CPUS}')."
+[[ "${MAX_RESTARTS}" =~ ^[0-9]+$ ]] || die "--max-restarts must be a non-negative integer (got '${MAX_RESTARTS}')."
+[ -z "${MAX_CPUS}" ] || [[ "${MAX_CPUS}" =~ ^[1-9][0-9]*$ ]] || die "--max-cpus must be a positive integer (got '${MAX_CPUS}')."
+[ -z "${MAX_QUEUE_SIZE}" ] || [[ "${MAX_QUEUE_SIZE}" =~ ^[1-9][0-9]*$ ]] || die "--max-queue-size must be a positive integer (got '${MAX_QUEUE_SIZE}')."
+[ -z "${SLURM_NICE}" ] || [[ "${SLURM_NICE}" =~ ^[0-9]+$ ]] || die "--nice must be a non-negative integer (got '${SLURM_NICE}')."
+[ -z "${MAX_MEMORY}" ] || [[ "${MAX_MEMORY}" =~ ^[0-9]+(\.[0-9]+)?[[:space:].]*(B|KB|MB|GB|TB)$ ]] || die "--max-memory must look like '64.GB' or '128.GB' (got '${MAX_MEMORY}')."
+[[ "${SLURM_MEM}" =~ ^[0-9]+([KMGTP])?$ ]] || die "--mem must look like '32G' or '65536M' (got '${SLURM_MEM}')."
+python3 -c 'import sys
+v = float(sys.argv[1])
+assert 0.0 < v <= 1.0' "${MAX_AF}" 2>/dev/null || die "--max-af must be a float in (0, 1] (got '${MAX_AF}')."
+
+# Resolve and validate explicitly supplied paths against CALLER_PWD
+[ -n "${INPUT_DIR}" ] && INPUT_DIR="$(resolve_path "${INPUT_DIR}")" && require_existing_dir "Input" "${INPUT_DIR}"
+[ -n "${SAMPLESHEET_IN}" ] && SAMPLESHEET_IN="$(resolve_path "${SAMPLESHEET_IN}")" && require_existing_file "Samplesheet" "${SAMPLESHEET_IN}"
+[ -n "${INPUT_DIR}" ] && [ -n "${SAMPLESHEET_IN}" ] && die "Specify either --input-dir or --samplesheet, not both."
+[ -n "${OUTDIR}" ] && OUTDIR="$(resolve_path "${OUTDIR}")"
+[ -n "${SEXINFO_FILE}" ] && SEXINFO_FILE="$(resolve_path "${SEXINFO_FILE}")" && require_existing_file "Sexinfo" "${SEXINFO_FILE}"
+[ -n "${REF_DIR}" ] && REF_DIR="$(resolve_path "${REF_DIR}")" && require_existing_dir "Reference" "${REF_DIR}"
+[ -n "${REF_FASTA_IN}" ] && REF_FASTA_IN="$(resolve_path "${REF_FASTA_IN}")" && require_existing_file "Reference FASTA" "${REF_FASTA_IN}"
+[ -n "${TARGET_BED_IN}" ] && TARGET_BED_IN="$(resolve_path "${TARGET_BED_IN}")" && require_existing_file "Target BED" "${TARGET_BED_IN}"
+[ -n "${INTERVAL_LIST_IN}" ] && INTERVAL_LIST_IN="$(resolve_path "${INTERVAL_LIST_IN}")" && require_existing_file "Interval list" "${INTERVAL_LIST_IN}"
+[ -n "${PRETRAINED_MODEL}" ] && PRETRAINED_MODEL="$(resolve_path "${PRETRAINED_MODEL}")" && require_existing_file "Pretrained CatBoost model" "${PRETRAINED_MODEL}"
+[ -n "${TRUTH_BED}" ] && TRUTH_BED="$(resolve_path "${TRUTH_BED}")" && require_existing_file "Truth BED" "${TRUTH_BED}"
+[ -n "${VCF_DIR}" ] && VCF_DIR="$(resolve_path "${VCF_DIR}")" && require_existing_dir "VCF" "${VCF_DIR}"
+[ -n "${CONSENSUS_BED}" ] && CONSENSUS_BED="$(resolve_path "${CONSENSUS_BED}")" && require_existing_file "Consensus BED" "${CONSENSUS_BED}"
+[ -n "${SAMPLE_QC_PENALTIES}" ] && SAMPLE_QC_PENALTIES="$(resolve_path "${SAMPLE_QC_PENALTIES}")" && require_existing_file "Sample QC penalties TSV" "${SAMPLE_QC_PENALTIES}"
+[ -n "${PANGENOME_DIR}" ] && PANGENOME_DIR="$(resolve_path "${PANGENOME_DIR}")" && require_existing_dir "Pangenome index" "${PANGENOME_DIR}"
+[ -n "${CONTROL_SAMPLES}" ] && CONTROL_SAMPLES="$(resolve_path "${CONTROL_SAMPLES}")" && require_existing_file "Control samples list" "${CONTROL_SAMPLES}"
+[ -n "${PEDIGREE_FILE}" ] && PEDIGREE_FILE="$(resolve_path "${PEDIGREE_FILE}")" && require_existing_file "Pedigree file" "${PEDIGREE_FILE}"
+[ -n "${OFFLINE_SIF_DIR}" ] && OFFLINE_SIF_DIR="$(resolve_path "${OFFLINE_SIF_DIR}")" && require_existing_dir "Offline SIF" "${OFFLINE_SIF_DIR}"
+[ -n "${EXTRA_CONFIG}" ] && EXTRA_CONFIG="$(resolve_path "${EXTRA_CONFIG}")" && require_existing_file "Extra Nextflow config" "${EXTRA_CONFIG}"
+
 EXECUTOR_PROFILE="${EXECUTOR_PROFILE:-${DEFAULT_EXECUTOR}}"
 
-echo -e "${CYAN}${BOLD}"
-echo "========================================================================"
-echo "    🧬  CNV-CALLER-COMBINER: UNIFIED PIPELINE LAUNCHER"
-echo "========================================================================"
-echo -e "${NC}"
+# Load cluster modules BEFORE sexinfo inference and pre-flight validation
+load_modules
 
-# 1. Determine workflow mode
-if [ -z "${EXEC_MODE}" ] && [ -z "${INPUT_DIR}" ]; then
+printf '%b' "${CYAN}${BOLD}"
+echo "========================================================================"
+echo "    CNV-CALLER-COMBINER: UNIFIED PIPELINE LAUNCHER"
+echo "========================================================================"
+printf '%b' "${NC}"
+
+# Step 1: Workflow selection
+if [ "${INTERACTIVE}" = true ] && [ "${WORKFLOW_SET}" = false ]; then
     echo -e "${BOLD}Step 1: Pipeline Workflow Selection${NC}"
-    echo "1) local   [Default] - Run 6 local callers (GATK gCNV, XHMM, CANOES, CLAMMS, CNVkit, ExomeDepth, SvABA)"
-    echo "2) cloud             - Run cloud-based Illumina ICAv2 DRAGEN Germline CNV/SV pipeline"
-    echo "3) hybrid            - Run both local callers + ICAv2 DRAGEN cloud and merge all callsets"
-    echo "4) evaluate          - Benchmark existing callsets against a truth BED"
-    echo "5) summary           - View and summarize results from a completed run"
-    read -r -p "Select workflow [1-5, default 1]: " WF_CHOICE
+    echo "1) local              [Default] - 6 local CNV callers (CANOES, CLAMMS, CNVkit, ExomeDepth, GATK-gCNV, XHMM) + SvABA refinement"
+    echo "2) diagnostic                   - Sovereign on-premise clinical run (6 local CNV callers + SvABA, DRAGEN disabled)"
+    echo "3) pangenome_realign            - One-time HPRC vg giraffe graph alignment & GRCh38 BAM surjection"
+    echo "4) mosdepth_consensus           - Build empirical Mosdepth >=20x / >=90% consensus target BED"
+    echo "5) qc                           - Standalone target-aware BAM/CRAM QC"
+    echo "6) cloud (dragen)               - Illumina ICAv2 DRAGEN Germline CNV/SV pipeline"
+    echo "7) hybrid (full_with_dragen)    - Local callers + ICAv2 DRAGEN cloud merged"
+    echo "8) evaluate                     - Benchmark existing caller VCFs against a truth BED"
+    echo "9) summary                      - Summarize results from a completed run"
+    read -r -p "Select workflow [1-9, default 1]: " WF_CHOICE
     case "${WF_CHOICE:-1}" in
-        2) WORKFLOW="dragen" ;;
-        3) WORKFLOW="full_with_dragen" ;;
-        4) WORKFLOW="evaluate" ;;
-        5)
+        2) WORKFLOW="diagnostic" ;;
+        3) WORKFLOW="pangenome_realign" ;;
+        4) WORKFLOW="mosdepth_consensus" ;;
+        5) WORKFLOW="qc" ;;
+        6) WORKFLOW="dragen" ;;
+        7) WORKFLOW="full_with_dragen" ;;
+        8) WORKFLOW="evaluate" ;;
+        9)
             read -r -p "Enter path to results directory: " RESULTS_TARGET
-            python3 "${SCRIPT_DIR}/bin/summarize_results.py" --results-dir "${RESULTS_TARGET}"
-            exit 0
+            exec python3 "${SCRIPT_DIR}/bin/summarize_results.py" --results-dir "$(resolve_path "${RESULTS_TARGET}")"
             ;;
         *) WORKFLOW="local" ;;
     esac
 fi
 
-# Map legacy/friendly launcher aliases to valid main.nf workflow names
+# Map friendly aliases and strictly validate against supported main.nf router modes
 case "${WORKFLOW}" in
     cloud)  WORKFLOW="dragen" ;;
     hybrid) WORKFLOW="full_with_dragen" ;;
 esac
+case "${WORKFLOW}" in
+    local|diagnostic|full|dragen|full_with_dragen|pangenome_realign|mosdepth_consensus|qc|evaluate) ;;
+    *) die "Unsupported --workflow '${WORKFLOW}'. Run './launch.sh --help' for valid modes." ;;
+esac
+[ "${WORKFLOW}" = "pangenome_realign" ] && ENABLE_PANGENOME=true
 echo -e "Selected workflow: ${GREEN}${BOLD}${WORKFLOW}${NC}"
 
-# 2. Input directory
-if [ -z "${INPUT_DIR}" ]; then
-    echo
-    echo -e "${BOLD}Step 2: Input Sequencing Alignments${NC}"
-    echo "Enter folder containing cohort BAM or CRAM files:"
-    read -r -p "Folder path: " INPUT_DIR
+NEEDS_ALIGNMENTS=true
+NEEDS_SEXINFO=true
+NEEDS_CALLER_REFS=true
+IS_DRAGEN_WORKFLOW=false
+case "${WORKFLOW}" in
+    evaluate)
+        NEEDS_ALIGNMENTS=false; NEEDS_SEXINFO=false; NEEDS_CALLER_REFS=false ;;
+    pangenome_realign|mosdepth_consensus)
+        NEEDS_SEXINFO=false; NEEDS_CALLER_REFS=false ;;
+    qc)
+        NEEDS_SEXINFO=false; NEEDS_CALLER_REFS=false ;;
+    dragen)
+        IS_DRAGEN_WORKFLOW=true; NEEDS_SEXINFO=false; NEEDS_CALLER_REFS=false ;;
+    full_with_dragen|full)
+        IS_DRAGEN_WORKFLOW=true ;;
+esac
+
+# Step 2: Workflow-specific inputs
+if [ "${WORKFLOW}" = "evaluate" ]; then
+    if [ -z "${VCF_DIR}" ]; then
+        [ "${INTERACTIVE}" = true ] || die "--workflow evaluate requires --vcf-dir DIR."
+        read -r -p "Enter VCF directory: " VCF_DIR
+        VCF_DIR="$(resolve_path "${VCF_DIR}")"
+        require_existing_dir "VCF" "${VCF_DIR}"
+    fi
+    if [ -z "${TRUTH_BED}" ]; then
+        [ "${INTERACTIVE}" = true ] || die "--workflow evaluate requires --truth-bed FILE."
+        read -r -p "Enter truth CNV BED path: " TRUTH_BED
+        TRUTH_BED="$(resolve_path "${TRUTH_BED}")"
+        require_existing_file "Truth BED" "${TRUTH_BED}"
+    fi
+    if [ -z "${EVAL_CALLER}" ]; then
+        [ "${INTERACTIVE}" = true ] || die "--workflow evaluate requires --caller NAME."
+        read -r -p "Enter caller label (e.g. CANOES, TRUVARI): " EVAL_CALLER
+        [ -n "${EVAL_CALLER}" ] || die "--caller cannot be empty."
+    fi
+elif [ "${WORKFLOW}" = "qc" ]; then
+    [ -z "${SAMPLESHEET_IN}" ] || die "--workflow qc expects --input-dir DIR (flat directory of BAM/CRAM files), not --samplesheet."
+    if [ -z "${INPUT_DIR}" ]; then
+        [ "${INTERACTIVE}" = true ] || die "--workflow qc requires --input-dir DIR."
+        read -r -p "Enter folder containing cohort BAM or CRAM files: " INPUT_DIR
+        INPUT_DIR="$(resolve_path "${INPUT_DIR}")"
+        require_existing_dir "Input" "${INPUT_DIR}"
+    fi
+elif [ "${NEEDS_ALIGNMENTS}" = true ]; then
+    if [ -z "${INPUT_DIR}" ] && [ -z "${SAMPLESHEET_IN}" ]; then
+        [ "${INTERACTIVE}" = true ] || die "Missing input alignments. Provide --input-dir DIR or --samplesheet FILE."
+        echo
+        echo -e "${BOLD}Step 2: Input Sequencing Alignments${NC}"
+        read -r -p "Enter BAM/CRAM folder path OR existing samplesheet TSV: " RAW_IN
+        RAW_IN="$(resolve_path "${RAW_IN}")"
+        if [ -f "${RAW_IN}" ]; then
+            SAMPLESHEET_IN="${RAW_IN}"
+        elif [ -d "${RAW_IN}" ]; then
+            INPUT_DIR="${RAW_IN}"
+        else
+            die "Input path does not exist: ${RAW_IN}"
+        fi
+    fi
 fi
 
-if [ ! -d "${INPUT_DIR}" ]; then
-    echo -e "${RED}❌ Error: Directory '${INPUT_DIR}' does not exist.${NC}" >&2
-    exit 1
+if [ "${IS_DRAGEN_WORKFLOW}" = true ] && [ -z "${ICAV2_UPLOAD_PATH}" ]; then
+    warn "Workflow '${WORKFLOW}' uses Illumina ICAv2 DRAGEN; pass --icav2-upload-path (and --icav2-project-id) or supply them via --extra-config."
 fi
-INPUT_DIR="$(cd "${INPUT_DIR}" && pwd)"
+if [ "${TRAIN_ML}" = true ] && [ -z "${TRUTH_BED}" ]; then
+    die "--train-ml requires --truth-bed FILE."
+fi
 
-# 3. Output directory
+# Step 3: Output directory
 if [ -z "${OUTDIR}" ]; then
+    [ "${INTERACTIVE}" = true ] || die "Missing required --output-dir DIR in non-interactive mode."
     echo
     echo -e "${BOLD}Step 3: Results Destination${NC}"
     if [ -d "/spaces/${USER}" ]; then
         DEFAULT_OUT="/spaces/${USER}/cnv_${WORKFLOW}_$(date +%Y%m%d_%H%M)"
     else
-        DEFAULT_OUT="${PWD}/cnv_${WORKFLOW}_$(date +%Y%m%d_%H%M)"
+        DEFAULT_OUT="${CALLER_PWD}/cnv_${WORKFLOW}_$(date +%Y%m%d_%H%M)"
     fi
     read -r -p "Output folder [Default: ${DEFAULT_OUT}]: " OUTDIR
-    OUTDIR="${OUTDIR:-${DEFAULT_OUT}}"
+    OUTDIR="$(resolve_path "${OUTDIR:-${DEFAULT_OUT}}")"
 fi
 mkdir -p "${OUTDIR}"
-OUTDIR="$(cd "${OUTDIR}" && pwd)"
 
-# 4. Create samplesheet
-echo
-echo -e "${BOLD}Step 4: Creating and Validating Samplesheet...${NC}"
-SAMPLESHEET="${OUTDIR}/samplesheet.tsv"
-python3 "${SCRIPT_DIR}/bin/make_samplesheet.py" \
-    --input-dir "${INPUT_DIR}" \
-    --output "${SAMPLESHEET}"
-
-TOTAL_SAMPLES=$(tail -n +2 "${SAMPLESHEET}" | wc -l)
-if [ "${TOTAL_SAMPLES}" -eq 0 ]; then
-    echo -e "${RED}❌ Error: No valid BAM/CRAM alignment pairs found in ${INPUT_DIR}.${NC}" >&2
-    exit 1
-fi
-echo -e "Found ${GREEN}${TOTAL_SAMPLES} alignment samples${NC} in ${INPUT_DIR}"
-
+# Step 4: Samplesheet creation / validation (idempotent unless --force-rerun)
+SAMPLESHEET=""
+TOTAL_SAMPLES=0
 IS_CRAM=false
-if head -n 1 "${SAMPLESHEET}" | grep -qi "CRAM"; then
-    IS_CRAM=true
+if [ "${NEEDS_ALIGNMENTS}" = true ] && [ "${WORKFLOW}" != "qc" ]; then
+    echo
+    echo -e "${BOLD}Step 4: Preparing Samplesheet...${NC}"
+    if [ -n "${SAMPLESHEET_IN}" ]; then
+        SAMPLESHEET="${SAMPLESHEET_IN}"
+        echo -e "Using supplied samplesheet: ${GREEN}${SAMPLESHEET}${NC}"
+    else
+        SAMPLESHEET="${OUTDIR}/samplesheet.tsv"
+        if [ -s "${SAMPLESHEET}" ] && [ "${FORCE_RERUN}" = false ]; then
+            echo -e "Reusing existing samplesheet: ${GREEN}${SAMPLESHEET}${NC} (pass --force-rerun to regenerate)"
+        else
+            python3 "${SCRIPT_DIR}/bin/make_samplesheet.py" \
+                --input-dir "${INPUT_DIR}" \
+                --output "${SAMPLESHEET}"
+        fi
+    fi
+
+    TOTAL_SAMPLES=$(awk 'NR>1 && NF>0 && $0 !~ /^[[:space:]]*#/ {c++} END {print c+0}' "${SAMPLESHEET}")
+    [ "${TOTAL_SAMPLES}" -gt 0 ] || die "No sample rows found in samplesheet: ${SAMPLESHEET}"
+    echo -e "Cohort size: ${GREEN}${TOTAL_SAMPLES} sample(s)${NC}"
+
+    if python3 -c 'import sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    lines = [l.strip() for l in fh if l.strip() and not l.lstrip().startswith("#")]
+data = lines[1:] if len(lines) > 1 else lines
+has_cram = any(tok.lower().endswith(".cram") for row in data for tok in row.split("\t"))
+sys.exit(0 if has_cram else 1)' "${SAMPLESHEET}"; then
+        IS_CRAM=true
+    fi
+elif [ "${WORKFLOW}" = "qc" ]; then
+    TOTAL_SAMPLES=$(find "${INPUT_DIR}" -maxdepth 1 \( -name "*.bam" -o -name "*.cram" \) | wc -l)
+    [ "${TOTAL_SAMPLES}" -gt 0 ] || die "No top-level .bam or .cram files found in ${INPUT_DIR}"
 fi
 
-# 5. Reference Bundle Discovery (Supporting both hg38 and GRCh38; discovered before sexinfo so CRAMs have --ref-fasta)
+# Step 5: Deterministic Reference & Resource Discovery (respecting --build)
 echo
 echo -e "${BOLD}Step 5: Reference Discovery (${GENOME_BUILD})...${NC}"
-WITS_REF="/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa"
-LOCAL_REF="${SCRIPT_DIR}/references/fasta/Homo_sapiens_assembly38.fasta"
-
-if [ -n "${REF_DIR}" ] && [ -d "${REF_DIR}" ]; then
-    REF_FASTA=$(find "${REF_DIR}" -maxdepth 2 \( -name "*.fa" -o -name "*.fasta" \) | head -n 1 || true)
-elif [ -f "${WITS_REF}" ]; then
-    REF_FASTA="${WITS_REF}"
-elif [ -f "${LOCAL_REF}" ]; then
-    REF_FASTA="${LOCAL_REF}"
-else
-    REF_FASTA=""
-fi
-
-if [ -z "${REF_FASTA}" ] || [ ! -f "${REF_FASTA}" ]; then
-    echo -e "${YELLOW}⚠️  Standard reference FASTA not detected automatically.${NC}"
-    echo "Run '${BOLD}./bin/setup_reference_bundle.sh${NC}' to stage standard reference assets."
-    if [ -z "${EXEC_MODE}" ]; then
-        read -r -p "Enter path to reference FASTA: " REF_FASTA
-    else
-        echo -e "${RED}❌ Missing required reference FASTA. Provide via --ref-dir or stage references first.${NC}" >&2
-        exit 1
-    fi
-fi
-
-REF_FAI="${REF_FASTA}.fai"
-REF_DICT="${REF_FASTA%.*}.dict"
 
 discover_asset() {
+    local cand
     for cand in "$@"; do
         if [ -n "${cand}" ] && [ -e "${cand}" ]; then
             echo "${cand}"
@@ -299,265 +607,648 @@ discover_asset() {
     echo ""
 }
 
-TARGETS_BED=$(discover_asset \
-    "${REF_DIR:+${REF_DIR}/targets.bed}" \
-    "${REF_DIR:+${REF_DIR}/probes.bed}" \
-    "/dataG/ddd/data/resources/canoes/probes_sanger.bed" \
-    "${SCRIPT_DIR}/references/targets.bed")
-if [ -z "${TARGETS_BED}" ] && [ -z "${EXEC_MODE}" ]; then
+find_reference_fasta() {
+    local root="$1"
+    local build="$2"
+    python3 -c 'import os, sys
+root, build = sys.argv[1], sys.argv[2].lower()
+cands = []
+for dirpath, dirnames, filenames in os.walk(root):
+    depth = os.path.relpath(dirpath, root).count(os.sep) if dirpath != root else 0
+    if depth >= 2:
+        dirnames[:] = []
+    for fn in sorted(filenames):
+        fl = fn.lower()
+        if fl.endswith((".fa", ".fasta", ".fna", ".fa.gz", ".fasta.gz")):
+            full = os.path.join(dirpath, fn)
+            score = 0
+            if build in fl:
+                score -= 10
+            if any(k in fl for k in ("phix", "chr_only", "lambda", "ebv", "adapter")):
+                score += 50
+            cands.append((score, depth, full))
+cands.sort()
+print(cands[0][2] if cands else "")' "${root}" "${build}"
+}
+
+REF_FASTA="${REF_FASTA_IN}"
+if [ -z "${REF_FASTA}" ] && [ -n "${REF_DIR}" ]; then
+    REF_FASTA="$(find_reference_fasta "${REF_DIR}" "${GENOME_BUILD}")"
+fi
+if [ -z "${REF_FASTA}" ]; then
+    if [ "${GENOME_BUILD}" = "hg38" ]; then
+        REF_FASTA="$(discover_asset \
+            "${SCRIPT_DIR}/references/fasta/Homo_sapiens_assembly38.fasta" \
+            "${SCRIPT_DIR}/references/fasta/hg38.fa" \
+            "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa")"
+    else
+        REF_FASTA="$(discover_asset \
+            "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa" \
+            "${SCRIPT_DIR}/references/fasta/Homo_sapiens_assembly38.fasta")"
+    fi
+fi
+
+if [ "${WORKFLOW}" != "evaluate" ]; then
+    while [ -z "${REF_FASTA}" ] || [ ! -f "${REF_FASTA}" ]; do
+        warn "Reference FASTA not detected automatically. Run './bin/setup_reference_bundle.sh' to stage assets."
+        [ "${INTERACTIVE}" = true ] || die "Missing required reference FASTA. Supply --ref-fasta or --ref-dir."
+        read -r -p "Enter path to reference FASTA: " REF_FASTA || die "Aborted waiting for reference FASTA."
+        REF_FASTA="$(resolve_path "${REF_FASTA}")"
+    done
+fi
+
+REF_FAI=""
+REF_DICT=""
+if [ -n "${REF_FASTA}" ]; then
+    REF_FAI="${REF_FASTA}.fai"
+    REF_STEM="${REF_FASTA%.gz}"
+    REF_STEM="${REF_STEM%.fasta}"
+    REF_STEM="${REF_STEM%.fna}"
+    REF_STEM="${REF_STEM%.fa}"
+    REF_DICT="$(discover_asset "${REF_STEM}.dict" "${REF_FASTA}.dict")"
+    [ -n "${REF_DICT}" ] || REF_DICT="${REF_STEM}.dict"
+    [ -f "${REF_FAI}" ] || warn "Missing reference index (.fai): ${REF_FAI}"
+    if [ "${NEEDS_CALLER_REFS}" = true ] || [ "${WORKFLOW}" = "mosdepth_consensus" ]; then
+        [ -f "${REF_DICT}" ] || warn "Missing sequence dictionary (.dict): ${REF_DICT}"
+    fi
+fi
+
+TARGETS_BED="${TARGET_BED_IN}"
+if [ -z "${TARGETS_BED}" ]; then
+    TARGETS_BED="$(discover_asset \
+        "${REF_DIR:+${REF_DIR}/targets.bed}" \
+        "${REF_DIR:+${REF_DIR}/probes.bed}" \
+        "/dataG/ddd/data/resources/canoes/probes_sanger.bed" \
+        "${SCRIPT_DIR}/references/targets.bed")"
+fi
+if [ -z "${TARGETS_BED}" ] && [ "${INTERACTIVE}" = true ]; then
     read -r -p "Enter path to exome target/probes BED: " TARGETS_BED
+    [ -n "${TARGETS_BED}" ] && TARGETS_BED="$(resolve_path "${TARGETS_BED}")" && require_existing_file "Target BED" "${TARGETS_BED}"
+fi
+if [ "${WORKFLOW}" = "evaluate" ] || [ "${WORKFLOW}" = "mosdepth_consensus" ] || [ "${NEEDS_CALLER_REFS}" = true ]; then
+    [ -n "${TARGETS_BED}" ] || die "Missing required target BED. Supply --target-bed FILE."
 fi
 
-INTERVAL_LIST=$(discover_asset \
-    "${REF_DIR:+${REF_DIR}/targets.interval_list}" \
-    "/dataG/ddd/data/resources/clamms/probes_sanger.interval_list" \
-    "${SCRIPT_DIR}/references/targets.interval_list" \
-    "${TARGETS_BED}")
-
-REFFLAT_FILE=$(discover_asset \
-    "${REF_DIR:+${REF_DIR}/refFlat.txt}" \
-    "/dataG/ddd/data/resources/cnvkit/refFlat.txt" \
-    "${SCRIPT_DIR}/references/refFlat.txt")
-if [ -z "${REFFLAT_FILE}" ] && [ -z "${EXEC_MODE}" ]; then
-    read -r -p "Enter path to UCSC refFlat.txt for CNVkit (or leave blank if skipping CNVkit): " REFFLAT_FILE
+INTERVAL_LIST="${INTERVAL_LIST_IN}"
+if [ -z "${INTERVAL_LIST}" ] && [ "${NEEDS_CALLER_REFS}" = true ]; then
+    TARGET_STEM="${TARGETS_BED%.bed}"
+    INTERVAL_LIST="$(discover_asset \
+        "${TARGET_STEM}.interval_list" \
+        "${REF_DIR:+${REF_DIR}/targets.interval_list}" \
+        "/dataG/ddd/data/resources/canoes/probes_sanger.interval_list" \
+        "${SCRIPT_DIR}/references/targets.interval_list")"
+    if [ -z "${INTERVAL_LIST}" ]; then
+        warn "No Picard .interval_list found matching ${TARGETS_BED}; falling back to BED path (GATK-gCNV may require an interval_list)."
+        INTERVAL_LIST="${TARGETS_BED}"
+    fi
 fi
 
-CLAMMS_MAP=$(discover_asset \
-    "${REF_DIR:+${REF_DIR}/clamms/mappability.bed}" \
-    "/dataG/ddd/data/resources/clamms/mappability.bed" \
-    "${SCRIPT_DIR}/references/clamms/mappability.bed")
-CLAMMS_SPEC=$(discover_asset \
-    "${REF_DIR:+${REF_DIR}/clamms/clamms_special_regions.bed}" \
-    "/dataG/ddd/data/resources/clamms/clamms_special_regions.grch38_sorted.bed" \
-    "${SCRIPT_DIR}/references/clamms/clamms_special_regions.bed")
-XHMM_CONF=$(discover_asset \
-    "${REF_DIR:+${REF_DIR}/xhmm/params.txt}" \
-    "/dataG/ddd/data/resources/xhmm/params.txt" \
-    "${SCRIPT_DIR}/references/xhmm/params.txt" \
-    "${SCRIPT_DIR}/params/xhmm.conf")
-
-ANNOTSV_DIR=""
-if [ -d "${SCRIPT_DIR}/annotsv_db/AnnotSV_annotations/share/AnnotSV" ]; then
-    ANNOTSV_DIR="${SCRIPT_DIR}/annotsv_db/AnnotSV_annotations/share/AnnotSV"
+REFFLAT_FILE=""
+CLAMMS_MAP=""
+CLAMMS_SPEC=""
+XHMM_CONF=""
+if [ "${NEEDS_CALLER_REFS}" = true ]; then
+    REFFLAT_FILE="$(discover_asset \
+        "${REF_DIR:+${REF_DIR}/refFlat.txt}" \
+        "${HOME}/refFlat.txt" \
+        "/dataG/ddd/data/resources/cnvkit/refFlat.txt" \
+        "${SCRIPT_DIR}/references/refFlat.txt")"
+    if [ -z "${REFFLAT_FILE}" ] && [ "${INTERACTIVE}" = true ]; then
+        read -r -p "Enter path to UCSC refFlat.txt for CNVkit (blank to leave unset): " REFFLAT_FILE
+        [ -n "${REFFLAT_FILE}" ] && REFFLAT_FILE="$(resolve_path "${REFFLAT_FILE}")" && require_existing_file "refFlat.txt" "${REFFLAT_FILE}"
+    fi
+    CLAMMS_MAP="$(discover_asset \
+        "${REF_DIR:+${REF_DIR}/clamms/mappability.bed}" \
+        "/dataG/ddd/data/resources/clamms/mappability.bed" \
+        "${SCRIPT_DIR}/references/clamms/mappability.bed")"
+    CLAMMS_SPEC="$(discover_asset \
+        "${REF_DIR:+${REF_DIR}/clamms/clamms_special_regions.bed}" \
+        "/dataG/ddd/data/resources/clamms/clamms_special_regions.grch38_sorted.bed" \
+        "${SCRIPT_DIR}/references/clamms/clamms_special_regions.bed")"
+    XHMM_CONF="$(discover_asset \
+        "${REF_DIR:+${REF_DIR}/xhmm/params.txt}" \
+        "/dataG/ddd/data/resources/xhmm/params.txt" \
+        "${SCRIPT_DIR}/references/xhmm/params.txt" \
+        "${SCRIPT_DIR}/params/xhmm.conf")"
 fi
+
+ANNOTSV_DIR="$(discover_asset "${SCRIPT_DIR}/annotsv_db/AnnotSV_annotations/share/AnnotSV")"
 ANNOTSV_CACHE_DIR="${OUTDIR}/annotsv_cache"
+CLASSIFYCNV_PATH="$(discover_asset "${HOME}/ClassifyCNV/ClassifyCNV.py" "${SCRIPT_DIR}/ClassifyCNV/ClassifyCNV.py")"
 
-# 6. Sexinfo handling (passes --ref-fasta so CRAM cohorts infer biological sex accurately)
-echo
-echo -e "${BOLD}Step 6: Sample Biological Sex Metadata${NC}"
-if [ -n "${SEXINFO_FILE}" ] && [ -f "${SEXINFO_FILE}" ]; then
-    FINAL_SEXINFO="${SEXINFO_FILE}"
-    echo -e "Using provided sexinfo file: ${GREEN}${FINAL_SEXINFO}${NC}"
-else
-    FINAL_SEXINFO="${OUTDIR}/sexinfo.tsv"
-    echo "Auto-inferring sample biological sex from chrX/chrY coverage via bin/make_sexinfo.py..."
-    python3 "${SCRIPT_DIR}/bin/make_sexinfo.py" \
-        --samplesheet "${SAMPLESHEET}" \
-        --ref-fasta "${REF_FASTA}" \
-        --output "${FINAL_SEXINFO}" \
-        --default-sex "F"
-    echo -e "Generated sex metadata: ${GREEN}${FINAL_SEXINFO}${NC}"
+# Auto-discover pre-staged CatBoost calibrator sidecar matching modules/ml/modules-predict.nf
+CALIBRATOR_JSON=""
+if [ -n "${PRETRAINED_MODEL}" ]; then
+    CALIBRATOR_JSON="$(discover_asset \
+        "${PRETRAINED_MODEL%.cbm}.calibration.json" \
+        "${PRETRAINED_MODEL}.calibration.json" \
+        "$(dirname "${PRETRAINED_MODEL}")/catboost_model.calibration.json")"
 fi
 
-# 7. Quality Profile Selection
-if [ -z "${EXEC_MODE}" ]; then
+# Auto-discover HPRC pangenome graph index files if --pangenome-dir supplied
+PG_GBZ=""; PG_DIST=""; PG_MIN=""; PG_ZIP=""; PG_REFPATHS=""; PG_REFGAPS=""
+if [ -n "${PANGENOME_DIR}" ]; then
+    PG_GBZ=$(find "${PANGENOME_DIR}" -maxdepth 1 -name "*.gbz" | LC_ALL=C sort | head -n 1 || true)
+    PG_DIST=$(find "${PANGENOME_DIR}" -maxdepth 1 -name "*.dist" | LC_ALL=C sort | head -n 1 || true)
+    PG_MIN=$(find "${PANGENOME_DIR}" -maxdepth 1 -name "*.min" | LC_ALL=C sort | head -n 1 || true)
+    PG_ZIP=$(find "${PANGENOME_DIR}" -maxdepth 1 -name "*.zipcodes" | LC_ALL=C sort | head -n 1 || true)
+    PG_REFPATHS=$(find "${PANGENOME_DIR}" -maxdepth 1 -name "*ref_paths*.txt" | LC_ALL=C sort | head -n 1 || true)
+    PG_REFGAPS=$(find "${PANGENOME_DIR}" -maxdepth 1 -name "*refgaps*.bed" | LC_ALL=C sort | head -n 1 || true)
+fi
+if [ "${ENABLE_PANGENOME}" = true ] && [ -z "${PG_GBZ}" ] && [ -z "${EXTRA_CONFIG}" ]; then
+    die "Pangenome alignment enabled but no *.gbz index found. Pass --pangenome-dir DIR (or configure via --extra-config)."
+fi
+
+# Step 6: Sample biological sex metadata (idempotent unless --force-rerun)
+FINAL_SEXINFO=""
+if [ "${NEEDS_SEXINFO}" = true ]; then
+    echo
+    echo -e "${BOLD}Step 6: Sample Biological Sex Metadata${NC}"
+    if [ -n "${SEXINFO_FILE}" ]; then
+        FINAL_SEXINFO="${SEXINFO_FILE}"
+        echo -e "Using supplied sexinfo file: ${GREEN}${FINAL_SEXINFO}${NC}"
+    else
+        FINAL_SEXINFO="${OUTDIR}/sexinfo.tsv"
+        if [ -s "${FINAL_SEXINFO}" ] && [ "${FORCE_RERUN}" = false ]; then
+            echo -e "Reusing existing sexinfo file: ${GREEN}${FINAL_SEXINFO}${NC} (pass --force-rerun to regenerate)"
+        else
+            if ! command -v samtools &>/dev/null; then
+                warn "samtools is not in PATH; make_sexinfo.py will fall back to '--default-sex F' for unprobed samples. Load samtools or supply --sexinfo FILE."
+            fi
+            echo "Auto-inferring biological sex from chrX/chrY coverage via bin/make_sexinfo.py..."
+            python3 "${SCRIPT_DIR}/bin/make_sexinfo.py" \
+                --samplesheet "${SAMPLESHEET}" \
+                --ref-fasta "${REF_FASTA}" \
+                --output "${FINAL_SEXINFO}" \
+                --default-sex "F"
+            echo -e "Generated sex metadata: ${GREEN}${FINAL_SEXINFO}${NC}"
+        fi
+    fi
+fi
+
+# Step 7: Quality profile selection (interactive only when caller workflow runs)
+if [ "${INTERACTIVE}" = true ] && [ "${NEEDS_CALLER_REFS}" = true ]; then
     echo
     echo -e "${BOLD}Step 7: Quality Filtering Profile${NC}"
-    echo "1) Balanced [Recommended]   - Optimum sensitivity and precision (F1-score maximized)"
-    echo "2) High Precision           - Minimal false positives (strict caller intersection)"
-    echo "3) Max Sensitivity          - Maximum discovery of subtle/low-frequency CNVs"
+    echo "1) balanced        [Recommended] - Optimum sensitivity/precision balance (F2 / MCC)"
+    echo "2) high_precision                - Stricter per-caller thresholds to minimise false positives"
+    echo "3) max_sensitivity               - Permissive thresholds to maximise discovery sensitivity"
     read -r -p "Select [1-3, default 1]: " PROFILE_CHOICE
-    PROFILE_CHOICE="${PROFILE_CHOICE:-1}"
-    case "${PROFILE_CHOICE}" in
+    case "${PROFILE_CHOICE:-1}" in
         2) PROFILE="high_precision" ;;
         3) PROFILE="max_sensitivity" ;;
         *) PROFILE="balanced" ;;
     esac
 fi
-echo -e "Active profile: ${GREEN}${BOLD}${PROFILE}${NC}"
 
-# 8. Generate params JSON (portable auto-detected bind paths; zero hardcoded institutional defaults)
-PARAMS_FILE="${OUTDIR}/params-${WORKFLOW}-${PROFILE}.json"
-echo
-echo -e "${BOLD}Step 8: Generating Configuration File...${NC}"
-
-DETECTED_BINDS=()
-for candidate_dir in "${INPUT_DIR}" "${OUTDIR}" "$(dirname "${REF_FASTA}")" "/spaces" "/dataG" "/dataB"; do
-    if [ -n "${candidate_dir}" ] && [ -d "${candidate_dir}" ]; then
-        already=false
-        for existing in "${DETECTED_BINDS[@]:-}"; do
-            [ "${existing}" = "${candidate_dir}" ] && already=true && break
-        done
-        [ "${already}" = false ] && DETECTED_BINDS+=("${candidate_dir}")
-    fi
-done
-PORTABLE_BIND_PATHS=$(IFS=,; echo "${DETECTED_BINDS[*]}")
-
-json_str_or_null() {
-    if [ -n "$1" ]; then
-        printf '"%s"' "$1"
+# Auto-select cohort size profile if omitted (uniform across --local and --batch)
+if [ -z "${SIZE_PROFILE}" ]; then
+    if [ "${TOTAL_SAMPLES}" -le 50 ]; then
+        SIZE_PROFILE="small"
+    elif [ "${TOTAL_SAMPLES}" -le 300 ]; then
+        SIZE_PROFILE="medium"
+    elif [ "${TOTAL_SAMPLES}" -le 2000 ]; then
+        SIZE_PROFILE="large"
     else
-        printf 'null'
+        SIZE_PROFILE="biobank"
     fi
-}
-
-cat << JSON_EOF > "${PARAMS_FILE}"
-{
-    "workflow": "${WORKFLOW}",
-    "outdir": "${OUTDIR}/${PROFILE}",
-    "fips_strategy": "${FIPS_STRATEGY}",
-    "use_scratch": ${USE_SCRATCH},
-    $( [ -n "${MAX_CPUS}" ] && echo "\"max_cpus\": ${MAX_CPUS}," )
-    $( [ -n "${MAX_MEMORY}" ] && echo "\"max_memory\": \"${MAX_MEMORY}\"," )
-    $( [ -n "${OFFLINE_SIF_DIR}" ] && echo "\"offline_sif_dir\": \"${OFFLINE_SIF_DIR}\"," )
-    "bind_paths": "${PORTABLE_BIND_PATHS}",
-    "genome_build": "${GENOME_BUILD}",
-    "build": "${GENOME_BUILD}",
-    "runOptions": "",
-    $( [ "${IS_CRAM}" = true ] && echo "\"samplesheet_crams\": \"${SAMPLESHEET}\"," || echo "\"samplesheet_bams\": \"${SAMPLESHEET}\"," )
-    "ref": "${REF_FASTA}",
-    "fai": "${REF_FAI}",
-    "fasta": "${REF_FASTA}",
-    "dict": "${REF_DICT}",
-    "targets": $(json_str_or_null "${TARGETS_BED}"),
-    "probes": $(json_str_or_null "${TARGETS_BED}"),
-    "probes_bed": $(json_str_or_null "${TARGETS_BED}"),
-    "interval_list": $(json_str_or_null "${INTERVAL_LIST}"),
-    "refflat": $(json_str_or_null "${REFFLAT_FILE}"),
-    "mappability": $(json_str_or_null "${CLAMMS_MAP}"),
-    "special_reg": $(json_str_or_null "${CLAMMS_SPEC}"),
-    "sexinfo": "${FINAL_SEXINFO}",
-    "xhmm_conf": $(json_str_or_null "${XHMM_CONF}"),
-    "annotsv_db": $(json_str_or_null "${ANNOTSV_DIR}"),
-    "annotsv_cache_dir": "${ANNOTSV_CACHE_DIR}",
-    "annotsv_version": "3.5.10",
-    "total_samples": null,
-    "max_af": 0.01,
-    "filter_profile": "${PROFILE}",
-    "merger": "truvari",
-    "merger_mode": "truvari",
-    "run_svaba": true,
-    "run_refinement": true,
-    "generate_igv_reports": ${GENERATE_IGV},
-    "skip_cohort_merge": false,
-    "skip_af_filtering": false,
-    "skip_annotation": false,
-    "skip_ml_training": true
-}
-JSON_EOF
-echo -e "Saved parameters: ${GREEN}${PARAMS_FILE}${NC}"
-
-# 9. Pre-flight diagnostics (abort on critical errors; exit 0 for clean/warnings)
-echo
-echo -e "${BOLD}Step 9: Running Pre-flight Diagnostic Audit...${NC}"
-if ! python3 "${SCRIPT_DIR}/bin/validate_run.py" --params "${PARAMS_FILE}"; then
-    echo -e "${RED}❌ Critical pre-flight validation failure. Resolve the errors above before launching.${NC}" >&2
-    exit 1
 fi
 
-# 10. Execution dispatch
+# Build unified deduplicated Nextflow -profile string
+NXF_PROFILE=$(python3 -c 'import sys
+exec_p, size_p, qual_p, use_scratch, use_denet = sys.argv[1:]
+tokens = [t.strip() for t in exec_p.split(",") if t.strip()]
+size_set = {"small", "medium", "large", "biobank"}
+if use_scratch == "true":
+    tokens.append("scratch")
+if use_denet == "true":
+    tokens.append("denet")
+if size_p and not any(t in size_set for t in tokens):
+    tokens.append(size_p)
+if qual_p:
+    tokens.append(qual_p)
+seen, out = set(), []
+for t in tokens:
+    if t not in seen:
+        seen.add(t)
+        out.append(t)
+print(",".join(out))' "${EXECUTOR_PROFILE}" "${SIZE_PROFILE}" "${PROFILE}" "${USE_SCRATCH}" "${USE_DENET}")
+
+echo -e "Resolved Nextflow profile: ${GREEN}${BOLD}${NXF_PROFILE}${NC}"
+
+# Step 8: Serialize validated params JSON atomically via Python json.dumps
+RUN_OUTDIR="${OUTDIR}/${PROFILE}"
+PARAMS_FILE="${OUTDIR}/params-${WORKFLOW}-${PROFILE}.json"
+echo
+echo -e "${BOLD}Step 8: Writing Configuration File...${NC}"
+
+SKIP_ML=true
+if [ -n "${PRETRAINED_MODEL}" ] || [ "${TRAIN_ML}" = true ]; then
+    SKIP_ML=false
+fi
+RUN_DRAGEN=false
+[ "${IS_DRAGEN_WORKFLOW}" = true ] && RUN_DRAGEN=true
+
+L_WORKFLOW="${WORKFLOW}" \
+L_RUN_OUTDIR="${RUN_OUTDIR}" \
+L_OUTDIR="${OUTDIR}" \
+L_SCRIPT_DIR="${SCRIPT_DIR}" \
+L_INPUT_DIR="${INPUT_DIR}" \
+L_SAMPLESHEET="${SAMPLESHEET}" \
+L_IS_CRAM="${IS_CRAM}" \
+L_FIPS_STRATEGY="${FIPS_STRATEGY}" \
+L_USE_SCRATCH="${USE_SCRATCH}" \
+L_MAX_CPUS="${MAX_CPUS}" \
+L_MAX_MEMORY="${MAX_MEMORY}" \
+L_MAX_QUEUE_SIZE="${MAX_QUEUE_SIZE}" \
+L_OFFLINE_SIF_DIR="${OFFLINE_SIF_DIR}" \
+L_GENOME_BUILD="${GENOME_BUILD}" \
+L_REF_FASTA="${REF_FASTA}" \
+L_REF_FAI="${REF_FAI}" \
+L_REF_DICT="${REF_DICT}" \
+L_TARGETS_BED="${TARGETS_BED}" \
+L_INTERVAL_LIST="${INTERVAL_LIST}" \
+L_REFFLAT_FILE="${REFFLAT_FILE}" \
+L_CLAMMS_MAP="${CLAMMS_MAP}" \
+L_CLAMMS_SPEC="${CLAMMS_SPEC}" \
+L_FINAL_SEXINFO="${FINAL_SEXINFO}" \
+L_XHMM_CONF="${XHMM_CONF}" \
+L_ANNOTSV_DIR="${ANNOTSV_DIR}" \
+L_ANNOTSV_CACHE_DIR="${ANNOTSV_CACHE_DIR}" \
+L_CLASSIFYCNV_PATH="${CLASSIFYCNV_PATH}" \
+L_CONSENSUS_BED="${CONSENSUS_BED}" \
+L_SAMPLE_QC_PENALTIES="${SAMPLE_QC_PENALTIES}" \
+L_CONTROL_SAMPLES="${CONTROL_SAMPLES}" \
+L_PEDIGREE_FILE="${PEDIGREE_FILE}" \
+L_MAX_AF="${MAX_AF}" \
+L_PROFILE="${PROFILE}" \
+L_MERGER_MODE="${MERGER_MODE}" \
+L_ML_PATHWAY="${ML_PATHWAY}" \
+L_MIN_CALLERS="${MIN_CALLERS}" \
+L_SKIP_ML="${SKIP_ML}" \
+L_PRETRAINED_MODEL="${PRETRAINED_MODEL}" \
+L_CALIBRATOR_JSON="${CALIBRATOR_JSON}" \
+L_TRUTH_BED="${TRUTH_BED}" \
+L_VCF_DIR="${VCF_DIR}" \
+L_EVAL_CALLER="${EVAL_CALLER}" \
+L_ENABLE_PANGENOME="${ENABLE_PANGENOME}" \
+L_PG_GBZ="${PG_GBZ}" \
+L_PG_DIST="${PG_DIST}" \
+L_PG_MIN="${PG_MIN}" \
+L_PG_ZIP="${PG_ZIP}" \
+L_PG_REFPATHS="${PG_REFPATHS}" \
+L_PG_REFGAPS="${PG_REFGAPS}" \
+L_RUN_DRAGEN="${RUN_DRAGEN}" \
+L_ICAV2_PROJECT_ID="${ICAV2_PROJECT_ID}" \
+L_ICAV2_UPLOAD_PATH="${ICAV2_UPLOAD_PATH}" \
+L_GENERATE_IGV="${GENERATE_IGV}" \
+L_PARAMS_FILE="${PARAMS_FILE}" \
+python3 - << 'PYEOF'
+import json
+import os
+import tempfile
+
+env = os.environ
+def s_or_none(k):
+    v = env.get(k, "").strip()
+    return v if v else None
+
+def as_bool(k):
+    return env.get(k, "false").lower() == "true"
+
+# Collect deduplicated existing directories for Apptainer/Singularity bind mounts
+bind_cands = [
+    env.get("L_INPUT_DIR", ""),
+    env.get("L_OUTDIR", ""),
+    env.get("L_SCRIPT_DIR", ""),
+    env.get("HOME", ""),
+    env.get("L_VCF_DIR", ""),
+    env.get("L_OFFLINE_SIF_DIR", ""),
+    os.path.dirname(env.get("L_SAMPLESHEET", "")),
+    os.path.dirname(env.get("L_REF_FASTA", "")),
+    os.path.dirname(env.get("L_TARGETS_BED", "")),
+    os.path.dirname(env.get("L_PRETRAINED_MODEL", "")),
+    os.path.dirname(env.get("L_CONSENSUS_BED", "")),
+    os.path.dirname(env.get("L_SAMPLE_QC_PENALTIES", "")),
+    os.path.dirname(env.get("L_TRUTH_BED", "")),
+    os.path.dirname(env.get("L_PG_GBZ", "")),
+    "/spaces",
+    "/dataG",
+    "/dataB",
+]
+binds = []
+seen = set()
+for d in bind_cands:
+    if d and os.path.isdir(d) and d not in seen:
+        seen.add(d)
+        binds.append(d)
+
+wf = env["L_WORKFLOW"]
+cfg = {
+    "workflow": wf,
+    "outdir": env["L_RUN_OUTDIR"],
+    "publish_dir_mode": "copy",
+    "fips_strategy": env["L_FIPS_STRATEGY"],
+    "use_scratch": as_bool("L_USE_SCRATCH"),
+    "bind_paths": ",".join(binds),
+    "genome_build": env["L_GENOME_BUILD"],
+    "build": env["L_GENOME_BUILD"],
+    "runOptions": "",
+    "ref": s_or_none("L_REF_FASTA"),
+    "fasta": s_or_none("L_REF_FASTA"),
+    "fai": s_or_none("L_REF_FAI"),
+    "dict": s_or_none("L_REF_DICT"),
+    "targets": s_or_none("L_TARGETS_BED"),
+    "target_bed": s_or_none("L_TARGETS_BED"),
+    "probes": s_or_none("L_TARGETS_BED"),
+    "probes_bed": s_or_none("L_TARGETS_BED"),
+    "standard_bed": s_or_none("L_TARGETS_BED"),
+    "exome_targets": s_or_none("L_INTERVAL_LIST"),
+    "interval_list": s_or_none("L_INTERVAL_LIST"),
+    "refflat": s_or_none("L_REFFLAT_FILE"),
+    "mappability": s_or_none("L_CLAMMS_MAP"),
+    "special_reg": s_or_none("L_CLAMMS_SPEC"),
+    "sexinfo": s_or_none("L_FINAL_SEXINFO"),
+    "xhmm_conf": s_or_none("L_XHMM_CONF"),
+    "consensus_bed": s_or_none("L_CONSENSUS_BED"),
+    "sample_qc_penalties": s_or_none("L_SAMPLE_QC_PENALTIES"),
+    "control_samples": s_or_none("L_CONTROL_SAMPLES"),
+    "pedigree": s_or_none("L_PEDIGREE_FILE"),
+    "annotsv_db": s_or_none("L_ANNOTSV_DIR"),
+    "annotsv_cache_dir": env["L_ANNOTSV_CACHE_DIR"],
+    "annotsv_version": "3.5.10",
+    "classifycnv_path": s_or_none("L_CLASSIFYCNV_PATH"),
+    "total_samples": None,
+    "max_af": float(env["L_MAX_AF"]),
+    "filter_profile": env["L_PROFILE"],
+    "merger": env["L_MERGER_MODE"],
+    "merger_mode": env["L_MERGER_MODE"],
+    "min_callers_per_sample": int(env["L_MIN_CALLERS"]),
+    "enable_probe_length_harmonisation": True,
+    "ml_pathway": env["L_ML_PATHWAY"],
+    "run_dragen": as_bool("L_RUN_DRAGEN"),
+    "enable_dragen": as_bool("L_RUN_DRAGEN"),
+    "run_svaba": wf in ("local", "diagnostic", "full", "full_with_dragen"),
+    "run_refinement": wf in ("local", "diagnostic", "full", "full_with_dragen"),
+    "generate_igv_reports": as_bool("L_GENERATE_IGV"),
+    "skip_cohort_merge": False,
+    "skip_af_filtering": False,
+    "skip_annotation": False,
+    "skip_acmg_stratification": False,
+    "skip_ml_training": as_bool("L_SKIP_ML"),
+    "enable_pangenome_realign": as_bool("L_ENABLE_PANGENOME"),
+}
+
+if env.get("L_SAMPLESHEET"):
+    key = "samplesheet_crams" if as_bool("L_IS_CRAM") else "samplesheet_bams"
+    cfg[key] = env["L_SAMPLESHEET"]
+if wf == "qc":
+    cfg["input_dir"] = env["L_INPUT_DIR"]
+    cfg["output_dir"] = env["L_RUN_OUTDIR"]
+    cfg["ref_genome"] = s_or_none("L_REF_FASTA")
+    cfg["mapq_threshold"] = 20
+    cfg["threads"] = 4
+if wf == "evaluate":
+    cfg["vcf_dir"] = env["L_VCF_DIR"]
+    cfg["caller"] = env["L_EVAL_CALLER"]
+if s_or_none("L_TRUTH_BED"):
+    cfg["truth_bed"] = env["L_TRUTH_BED"]
+if s_or_none("L_MAX_CPUS"):
+    cfg["max_cpus"] = int(env["L_MAX_CPUS"])
+if s_or_none("L_MAX_MEMORY"):
+    cfg["max_memory"] = env["L_MAX_MEMORY"]
+if s_or_none("L_MAX_QUEUE_SIZE"):
+    cfg["max_queue_size"] = int(env["L_MAX_QUEUE_SIZE"])
+if s_or_none("L_OFFLINE_SIF_DIR"):
+    cfg["offline_sif_dir"] = env["L_OFFLINE_SIF_DIR"]
+if s_or_none("L_PRETRAINED_MODEL"):
+    cfg["catboost_pretrained_model"] = env["L_PRETRAINED_MODEL"]
+    cfg["catboost_threshold"] = 0.50
+    if s_or_none("L_CALIBRATOR_JSON"):
+        cfg["catboost_calibrator_json"] = env["L_CALIBRATOR_JSON"]
+if s_or_none("L_PG_GBZ"):
+    cfg["pangenome_gbz"] = env["L_PG_GBZ"]
+    cfg["pangenome_dist"] = s_or_none("L_PG_DIST")
+    cfg["pangenome_min"] = s_or_none("L_PG_MIN")
+    cfg["pangenome_zipcodes"] = s_or_none("L_PG_ZIP")
+    cfg["pangenome_ref_paths"] = s_or_none("L_PG_REFPATHS")
+    cfg["pangenome_add_graph_aln"] = True
+    cfg["pangenome_output_format"] = "bam"
+if s_or_none("L_PG_REFGAPS"):
+    cfg["pangenome_refgaps_bed"] = env["L_PG_REFGAPS"]
+    cfg["catboost_exclude_pangenome_features"] = False
+if s_or_none("L_ICAV2_PROJECT_ID"):
+    cfg["projectId"] = env["L_ICAV2_PROJECT_ID"]
+if s_or_none("L_ICAV2_UPLOAD_PATH"):
+    cfg["cramFilePairsUploadPath"] = env["L_ICAV2_UPLOAD_PATH"]
+
+target = env["L_PARAMS_FILE"]
+fd, tmp = tempfile.mkstemp(prefix=".params.", suffix=".tmp", dir=os.path.dirname(target))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=4)
+        fh.write("\n")
+    os.replace(tmp, target)
+except Exception:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+PYEOF
+echo -e "Saved parameters: ${GREEN}${PARAMS_FILE}${NC}"
+
+# Step 9: Pre-flight diagnostics
+if [ "${SKIP_PREFLIGHT}" = false ]; then
+    echo
+    echo -e "${BOLD}Step 9: Running Pre-flight Diagnostic Audit...${NC}"
+    if ! python3 "${SCRIPT_DIR}/bin/validate_run.py" --params "${PARAMS_FILE}"; then
+        die "Critical pre-flight validation failure. Resolve the errors above (or inspect ${PARAMS_FILE})."
+    fi
+fi
+
+# Step 10: Execution dispatch
 if [ -z "${EXEC_MODE}" ]; then
+    [ "${INTERACTIVE}" = true ] || die "Specify an execution mode: --batch, --generate-sbatch, --local, or --validate-only."
     echo
     echo -e "${BOLD}Step 10: Execution Mode${NC}"
-    echo "1) Submit to SLURM Cluster (Recommended for cohorts) [Default]"
-    echo "2) Run directly in terminal (Foreground, for small test batches)"
-    echo "3) Validate only (Save configs and exit)"
-    read -r -p "Select [1-3, default 1]: " LAUNCH_CHOICE
+    echo "1) Submit to SLURM cluster (checkpointed & resumable) [Default]"
+    echo "2) Write checkpointed run_pipeline.sbatch without submitting"
+    echo "3) Run directly in foreground terminal (isolated under ${OUTDIR})"
+    echo "4) Validate only (save configs and exit)"
+    read -r -p "Select [1-4, default 1]: " LAUNCH_CHOICE
     case "${LAUNCH_CHOICE:-1}" in
-        2) EXEC_MODE="local" ;;
-        3) EXEC_MODE="validate_only" ;;
+        2) EXEC_MODE="generate_sbatch" ;;
+        3) EXEC_MODE="local" ;;
+        4) EXEC_MODE="validate_only" ;;
         *) EXEC_MODE="batch" ;;
     esac
 fi
 
-load_environment() {
-    if command -v module &>/dev/null; then
-        module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 2>/dev/null || true
+write_sbatch_script() {
+    local out_script="$1"
+    local default_cache="${HOME}/.apptainer/cache"
+    [ -d "/spaces/${USER}" ] && default_cache="/spaces/${USER}/nxf_cache"
+    local nice_line=""
+    [ -n "${SLURM_NICE}" ] && nice_line="#SBATCH --nice=${SLURM_NICE}"
+    local q_script_dir q_outdir q_run_outdir q_params q_profile q_workflow q_cache q_extra_cfg q_force
+    q_script_dir="$(sh_quote "${SCRIPT_DIR}")"
+    q_outdir="$(sh_quote "${OUTDIR}")"
+    q_run_outdir="$(sh_quote "${RUN_OUTDIR}")"
+    q_params="$(sh_quote "${PARAMS_FILE}")"
+    q_profile="$(sh_quote "${NXF_PROFILE}")"
+    q_workflow="$(sh_quote "${WORKFLOW}")"
+    q_cache="$(sh_quote "${default_cache}")"
+    q_extra_cfg="$(sh_quote "${EXTRA_CONFIG}")"
+    q_force=$([ "${FORCE_RERUN}" = true ] && echo "1" || echo "0")
+
+    local tmp_sb
+    tmp_sb="$(mktemp "${OUTDIR}/.run_pipeline.sbatch.tmp.XXXXXX")"
+    cat << SBATCH_EOF > "${tmp_sb}"
+#!/usr/bin/env bash
+#SBATCH --job-name=cnv-${WORKFLOW}
+#SBATCH --output=${OUTDIR}/slurm-%x-%j.out
+#SBATCH --error=${OUTDIR}/slurm-%x-%j.err
+#SBATCH --partition=${SLURM_PARTITION}
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=${SLURM_CPUS}
+#SBATCH --mem=${SLURM_MEM}
+#SBATCH --time=${SLURM_TIME}
+${nice_line}
+#SBATCH --requeue
+#SBATCH --signal=B:TERM@300
+
+set -euo pipefail
+
+SCRIPT_DIR=${q_script_dir}
+OUTDIR=${q_outdir}
+RUN_OUTDIR=${q_run_outdir}
+PARAMS_FILE=${q_params}
+WORKFLOW=${q_workflow}
+NXF_PROFILE=${q_profile}
+EXTRA_CONFIG=${q_extra_cfg}
+export FORCE_RERUN="\${FORCE_RERUN:-${q_force}}"
+
+mkdir -p "\${OUTDIR}" "\${OUTDIR}/.nxf_home" "\${OUTDIR}/checkpoints" "\${OUTDIR}/work" "\${RUN_OUTDIR}"
+
+if [ -f "\${SCRIPT_DIR}/bin/lib/slurm_checkpoint.sh" ]; then
+    # shellcheck disable=SC1091
+    source "\${SCRIPT_DIR}/bin/lib/slurm_checkpoint.sh"
+    ckpt_init "\${OUTDIR}/checkpoints" "cnv_\${WORKFLOW}_${PROFILE}" "${MAX_RESTARTS}" 240
+    ckpt_guard_done "\${OUTDIR}/.\${WORKFLOW}_${PROFILE}.done" "\${RUN_OUTDIR}"
+fi
+
+if [ -f /etc/profile.d/modules.sh ]; then
+    # shellcheck disable=SC1091
+    source /etc/profile.d/modules.sh
+fi
+export PAGER=cat
+if command -v module &>/dev/null; then
+    module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 2>/dev/null || true
+fi
+if [ -d "/opt/exp_soft/bioinf/nextflow/25.10" ]; then
+    export PATH="/opt/exp_soft/bioinf/nextflow/25.10:\${PATH}"
+fi
+command -v nextflow &>/dev/null || { echo "ERROR: nextflow not found in PATH." >&2; exit 127; }
+
+export NXF_HOME="\${OUTDIR}/.nxf_home"
+export NXF_OPTS="\${NXF_OPTS:--Xms4g -Xmx20g -Djdk.lang.Process.launchMechanism=VFORK}"
+export NXF_APPTAINER_CACHEDIR="\${NXF_APPTAINER_CACHEDIR:-\${NXF_SINGULARITY_CACHEDIR:-${q_cache}}}"
+export NXF_SINGULARITY_CACHEDIR="\${NXF_SINGULARITY_CACHEDIR:-\${NXF_APPTAINER_CACHEDIR}}"
+export NXF_ANSI_LOG=false
+
+cd "\${OUTDIR}"
+type ckpt_check_nxf_lock >/dev/null 2>&1 && ckpt_check_nxf_lock "\${OUTDIR}"
+
+RUN_CMD=(
+    nextflow -log "\${OUTDIR}/nextflow_\${WORKFLOW}_${PROFILE}.log"
+    run "\${SCRIPT_DIR}/main.nf"
+    -profile "\${NXF_PROFILE}"
+    -params-file "\${PARAMS_FILE}"
+    --workflow "\${WORKFLOW}"
+    --outdir "\${RUN_OUTDIR}"
+    -w "\${OUTDIR}/work"
+    -resume
+)
+[ -n "\${EXTRA_CONFIG}" ] && RUN_CMD+=(-c "\${EXTRA_CONFIG}")
+
+if type ckpt_exec >/dev/null 2>&1; then
+    ckpt_exec "\${RUN_CMD[@]}"
+    ckpt_mark "\${OUTDIR}/.\${WORKFLOW}_${PROFILE}.done" "workflow=\${WORKFLOW}"
+else
+    "\${RUN_CMD[@]}"
+fi
+
+echo "Pipeline completed successfully at \$(date)"
+if [ -f "\${SCRIPT_DIR}/bin/summarize_results.py" ]; then
+    python3 "\${SCRIPT_DIR}/bin/summarize_results.py" --results-dir "\${RUN_OUTDIR}" || true
+fi
+SBATCH_EOF
+    if [ -z "${SLURM_NICE}" ]; then
+        sed -i '1,14{/^$/d;}' "${tmp_sb}"
     fi
-    if ! command -v nextflow &>/dev/null; then
-        echo -e "${RED}❌ Nextflow is not installed or not in PATH.${NC}" >&2
-        echo "Install Nextflow (curl -s https://get.nextflow.io | bash) or load its environment module." >&2
-        exit 1
-    fi
+    chmod 0755 "${tmp_sb}"
+    mv -f "${tmp_sb}" "${out_script}"
 }
 
 case "${EXEC_MODE}" in
     validate_only)
         echo
-        echo -e "${GREEN}Configuration and validation complete!${NC}"
+        echo -e "${GREEN}Configuration and validation complete.${NC}"
         echo -e "  Parameters:  ${PARAMS_FILE}"
-        echo -e "  Samplesheet: ${SAMPLESHEET}"
-        echo -e "  Sex Info:    ${FINAL_SEXINFO}"
-        echo "To execute manually:"
-        echo "  nextflow run main.nf -profile ${EXECUTOR_PROFILE},${PROFILE} -params-file ${PARAMS_FILE} -resume"
+        [ -n "${SAMPLESHEET}" ] && echo -e "  Samplesheet: ${SAMPLESHEET}"
+        [ -n "${FINAL_SEXINFO}" ] && echo -e "  Sex Info:    ${FINAL_SEXINFO}"
+        echo -e "  Profile:     ${NXF_PROFILE}"
+        echo "To execute manually (isolated inside ${OUTDIR}):"
+        echo "  cd $(printf '%q' "${OUTDIR}") && nextflow run $(printf '%q' "${SCRIPT_DIR}/main.nf") -profile $(printf '%q' "${NXF_PROFILE}") -params-file $(printf '%q' "${PARAMS_FILE}") -w $(printf '%q' "${OUTDIR}/work") -resume"
+        exit 0
+        ;;
+
+    generate_sbatch)
+        SBATCH_SCRIPT="${OUTDIR}/run_pipeline.sbatch"
+        write_sbatch_script "${SBATCH_SCRIPT}"
+        echo
+        echo -e "${GREEN}Generated checkpointed SLURM script:${NC} ${SBATCH_SCRIPT}"
+        echo "Submit with: sbatch $(printf '%q' "${SBATCH_SCRIPT}")"
         exit 0
         ;;
 
     local)
+        command -v nextflow &>/dev/null || die "Nextflow is not installed or not in PATH."
+        mkdir -p "${OUTDIR}/.nxf_home" "${OUTDIR}/work" "${RUN_OUTDIR}"
+        export NXF_HOME="${OUTDIR}/.nxf_home"
+        export NXF_OPTS="${NXF_OPTS:--Xms4g -Xmx20g -Djdk.lang.Process.launchMechanism=VFORK}"
         echo
-        echo -e "${CYAN}🚀 Launching Nextflow pipeline in foreground...${NC}"
-        load_environment
-        nextflow run "${SCRIPT_DIR}/main.nf" \
-            -profile "${EXECUTOR_PROFILE},${PROFILE}" \
-            -params-file "${PARAMS_FILE}" \
-            --workflow "${WORKFLOW}" \
-            --outdir "${OUTDIR}/${PROFILE}" \
-            -w "${OUTDIR}/work" \
+        echo -e "${CYAN}Launching Nextflow in foreground (isolated inside ${OUTDIR})...${NC}"
+        cd "${OUTDIR}"
+        LOCAL_CMD=(
+            nextflow -log "${OUTDIR}/nextflow_${WORKFLOW}_${PROFILE}.log"
+            run "${SCRIPT_DIR}/main.nf"
+            -profile "${NXF_PROFILE}"
+            -params-file "${PARAMS_FILE}"
+            --workflow "${WORKFLOW}"
+            --outdir "${RUN_OUTDIR}"
+            -w "${OUTDIR}/work"
             -resume
+        )
+        [ -n "${EXTRA_CONFIG}" ] && LOCAL_CMD+=(-c "${EXTRA_CONFIG}")
+        "${LOCAL_CMD[@]}"
         ;;
 
-    batch|*)
+    batch)
+        command -v sbatch &>/dev/null || die "sbatch not found in PATH. Use --local or --generate-sbatch instead."
         SBATCH_SCRIPT="${OUTDIR}/run_pipeline.sbatch"
-        DEFAULT_CACHE_DIR="${HOME}/.apptainer/cache"
-        [ -d "/spaces/${USER}" ] && DEFAULT_CACHE_DIR="/spaces/${USER}/nxf_cache"
-        cat << SBATCH_EOF > "${SBATCH_SCRIPT}"
-#!/usr/bin/env bash
-#SBATCH --job-name=cnv-${WORKFLOW}
-#SBATCH --output=${OUTDIR}/slurm-%x-%j.out
-#SBATCH --error=${OUTDIR}/slurm-%x-%j.err
-#SBATCH --partition=batch
-#SBATCH --time=72:00:00
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=32G
-
-set -euo pipefail
-if command -v module &>/dev/null; then
-    module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 2>/dev/null || true
-fi
-
-export NXF_APPTAINER_CACHEDIR="\${NXF_APPTAINER_CACHEDIR:-\${NXF_SINGULARITY_CACHEDIR:-${DEFAULT_CACHE_DIR}}}"
-export NXF_SINGULARITY_CACHEDIR="\${NXF_SINGULARITY_CACHEDIR:-\${NXF_APPTAINER_CACHEDIR}}"
-export NXF_ANSI_LOG=false
-
-cd "${SCRIPT_DIR}"
-
-nextflow run main.nf \\
-    -profile ${EXECUTOR_PROFILE},medium,${PROFILE} \\
-    -params-file "${PARAMS_FILE}" \\
-    --workflow "${WORKFLOW}" \\
-    --outdir "${OUTDIR}/${PROFILE}" \\
-    -w "${OUTDIR}/work" \\
-    -resume
-
-echo "Pipeline completed successfully at \$(date)"
-if [ -f "${SCRIPT_DIR}/bin/summarize_results.py" ]; then
-    python3 "${SCRIPT_DIR}/bin/summarize_results.py" --results-dir "${OUTDIR}/${PROFILE}" || true
-fi
-SBATCH_EOF
-        chmod +x "${SBATCH_SCRIPT}"
-
+        write_sbatch_script "${SBATCH_SCRIPT}"
         echo
-        echo -e "${CYAN}Submitting job to SLURM cluster scheduler...${NC}"
-        JOB_SUB=$(sbatch "${SBATCH_SCRIPT}")
-        JOB_ID=$(echo "${JOB_SUB}" | awk '{print $NF}')
-        echo -e "${GREEN}${BOLD}🎉 Job successfully submitted! (Job ID: ${JOB_ID})${NC}"
-        echo
-        echo "Helpful monitoring commands:"
-        echo -e "  Live progress dashboard: ${BOLD}./launch.sh --status ${OUTDIR}/${PROFILE}${NC}"
-        echo -e "  Check job queue:         ${BOLD}squeue -j ${JOB_ID}${NC}"
-        echo -e "  Follow live logs:        ${BOLD}tail -f ${OUTDIR}/slurm-cnv-${WORKFLOW}-${JOB_ID}.out${NC}"
-        echo -e "  Debug failed task:       ${BOLD}./launch.sh --debug ${OUTDIR}/work${NC}"
-        echo -e "  Summarize results:       ${BOLD}./launch.sh --summary ${OUTDIR}/${PROFILE}${NC}"
-        echo
+        echo -e "${CYAN}Submitting checkpointed job to SLURM...${NC}"
+        JOB_ID="$(sbatch --parsable "${SBATCH_SCRIPT}")"
+        printf 'job_id=%s\nsubmitted_at=%s\nscript=%s\nparams=%s\nprofile=%s\n' \
+            "${JOB_ID}" "$(date -Iseconds)" "${SBATCH_SCRIPT}" "${PARAMS_FILE}" "${NXF_PROFILE}" \
+            > "${OUTDIR}/SUBMITTED_JOB_ID.txt"
+        echo -e "${GREEN}${BOLD}Submitted SLURM job ${JOB_ID}${NC}"
+        echo "  Status:    ${SCRIPT_DIR}/launch.sh --status ${RUN_OUTDIR}"
+        echo "  Queue:     squeue -j ${JOB_ID}"
+        echo "  Logs:      tail -f ${OUTDIR}/slurm-cnv-${WORKFLOW}-${JOB_ID}.out"
+        echo "  Debug:     ${SCRIPT_DIR}/launch.sh --debug ${OUTDIR}/work"
+        echo "  Summarize: ${SCRIPT_DIR}/launch.sh --summary ${RUN_OUTDIR}"
         ;;
 esac
