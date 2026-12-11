@@ -9,7 +9,8 @@
 #SBATCH --exclude=n05,n06,n11,n18,n26,n31,n43
 #SBATCH --output=/spaces/ywolberg/ddduk_pangenome_90/slurm-%x-%j.out
 #SBATCH --error=/spaces/ywolberg/ddduk_pangenome_90/slurm-%x-%j.err
-#SBATCH --signal=B:TERM@120
+#SBATCH --signal=B:TERM@300
+#SBATCH --requeue
 
 # ==============================================================================
 # DDD-UK 90-Sample HPRC v2.1 Pangenome Realignment — STAGE 1
@@ -19,6 +20,30 @@
 #   - Emits verified samplesheet_pangenome_bams.tsv consumed by chained Stage 2.
 # ==============================================================================
 set -euo pipefail
+
+# >>> CNV-CALLER-COMBINER CHECKPOINT GUARD >>>
+_CKPT_LIB=""
+for _cand in \
+    "${CNV_PIPELINE_DIR:-}/bin/lib/slurm_checkpoint.sh" \
+    "${SLURM_SUBMIT_DIR:-}/bin/lib/slurm_checkpoint.sh" \
+    "${SLURM_SUBMIT_DIR:-}/../bin/lib/slurm_checkpoint.sh" \
+    "${HOME:-}/CNV-Caller-Combiner/bin/lib/slurm_checkpoint.sh" \
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/bin/lib/slurm_checkpoint.sh"; do
+    if [[ -n "${_cand}" && -f "${_cand}" ]]; then
+        _CKPT_LIB="${_cand}"
+        break
+    fi
+done
+if [[ -n "${_CKPT_LIB}" ]]; then
+    # shellcheck disable=SC1090
+    source "${_CKPT_LIB}"
+    CKPT_DIR="${CKPT_DIR:-${SLURM_SUBMIT_DIR:-.}/.sbatch_checkpoints}"
+CKPT_STAGE="${CKPT_STAGE:-run_ddduk_pangenome_stage1_realign}"
+    ckpt_init "${CKPT_DIR}" "${CKPT_STAGE}" "${MAX_RESTARTS:-5}" "${CKPT_GRACE_SEC:-240}"
+    CKPT_AUTO_MARK_ON_SUCCESS=1
+    ckpt_guard_done
+fi
+# <<< CNV-CALLER-COMBINER CHECKPOINT GUARD <<<
 
 WORKTREE_DIR="/spaces/ywolberg/CNV-Caller-Combiner-pangenome-worktree"
 BASE_DIR="/spaces/ywolberg/ddduk_pangenome_90"
@@ -81,7 +106,7 @@ if [ "${#BAM_FILES[@]}" -ne 90 ]; then
 fi
 FIRST_BAM="${BAM_FILES[0]}"
 TMP_HDR="${OUTDIR}/.first_bam_header.$$.sam"
-trap 'rm -f "${TMP_HDR}"' EXIT
+trap 'rc=$?; rm -f "${TMP_HDR:-}"; type _ckpt_handle_exit >/dev/null 2>&1 && _ckpt_handle_exit "${rc}"' EXIT
 samtools view -H "${FIRST_BAM}" > "${TMP_HDR}"
 SQ_COUNT=$(grep -c '^@SQ' "${TMP_HDR}" || true)
 echo "Header check on $(basename "${FIRST_BAM}"): @SQ=${SQ_COUNT} (expected 3366)"
@@ -92,7 +117,7 @@ fi
 grep -q $'^@PG\t.*PN:vg' "${TMP_HDR}" || { echo "ERROR: Missing @PG PN:vg" >&2; exit 12; }
 grep -q '^@RG' "${TMP_HDR}" || { echo "ERROR: Missing @RG" >&2; exit 13; }
 rm -f "${TMP_HDR}"
-GR_HITS=$((samtools view -F 4 "${FIRST_BAM}" | awk 'NR<=200 { if (index($0, "\tGR:Z:") > 0) c++ } NR==200 { exit } END { print c+0 }') || true)
+GR_HITS=$( (samtools view -F 4 "${FIRST_BAM}" | awk 'NR<=200 { if (index($0, "\tGR:Z:") > 0) c++ } NR==200 { exit } END { print c+0 }') || true )
 echo "Sampled GR:Z tag hits in first 200 mapped reads: ${GR_HITS}/200"
 if [ "${GR_HITS}" -eq 0 ]; then
     echo "ERROR: GR:Z graph alignment tags absent (--add-graph-aln failed)" >&2

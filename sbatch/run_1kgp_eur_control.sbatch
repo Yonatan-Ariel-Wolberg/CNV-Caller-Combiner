@@ -9,6 +9,8 @@
 #SBATCH --exclude=n05,n06,n11,n18,n26,n28,n31,n43
 #SBATCH --output=/spaces/ywolberg/1kgp_eur_control_%j.out
 #SBATCH --error=/spaces/ywolberg/1kgp_eur_control_%j.err
+#SBATCH --requeue
+#SBATCH --signal=B:TERM@300
 
 # ==============================================================================
 # 1000 Genomes Project (1KGP) European (CEU) Control Arm (n = 20)
@@ -16,6 +18,30 @@
 #   Center: Broad Institute (BI) | Platform: Illumina HiSeq 2000 | Kit: Agilent v2
 # ==============================================================================
 set -euo pipefail
+
+# >>> CNV-CALLER-COMBINER CHECKPOINT GUARD >>>
+_CKPT_LIB=""
+for _cand in \
+    "${CNV_PIPELINE_DIR:-}/bin/lib/slurm_checkpoint.sh" \
+    "${SLURM_SUBMIT_DIR:-}/bin/lib/slurm_checkpoint.sh" \
+    "${SLURM_SUBMIT_DIR:-}/../bin/lib/slurm_checkpoint.sh" \
+    "${HOME:-}/CNV-Caller-Combiner/bin/lib/slurm_checkpoint.sh" \
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/bin/lib/slurm_checkpoint.sh"; do
+    if [[ -n "${_cand}" && -f "${_cand}" ]]; then
+        _CKPT_LIB="${_cand}"
+        break
+    fi
+done
+if [[ -n "${_CKPT_LIB}" ]]; then
+    # shellcheck disable=SC1090
+    source "${_CKPT_LIB}"
+    CKPT_DIR="${CKPT_DIR:-${SLURM_SUBMIT_DIR:-.}/.sbatch_checkpoints}"
+CKPT_STAGE="${CKPT_STAGE:-run_1kgp_eur_control}"
+    ckpt_init "${CKPT_DIR}" "${CKPT_STAGE}" "${MAX_RESTARTS:-5}" "${CKPT_GRACE_SEC:-240}"
+    CKPT_AUTO_MARK_ON_SUCCESS=1
+    ckpt_guard_done
+fi
+# <<< CNV-CALLER-COMBINER CHECKPOINT GUARD <<<
 
 WORKSPACE_DIR="/home/ywolberg/CNV-Caller-Combiner"
 DATA_DIR="/spaces/ywolberg/1kgp_eur_control_fastq"

@@ -6,8 +6,34 @@
 #SBATCH --time=24:00:00
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
+#SBATCH --requeue
+#SBATCH --signal=B:TERM@300
 
 set -euo pipefail
+
+# >>> CNV-CALLER-COMBINER CHECKPOINT GUARD >>>
+_CKPT_LIB=""
+for _cand in \
+    "${CNV_PIPELINE_DIR:-}/bin/lib/slurm_checkpoint.sh" \
+    "${SLURM_SUBMIT_DIR:-}/bin/lib/slurm_checkpoint.sh" \
+    "${SLURM_SUBMIT_DIR:-}/../bin/lib/slurm_checkpoint.sh" \
+    "${HOME:-}/CNV-Caller-Combiner/bin/lib/slurm_checkpoint.sh" \
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/bin/lib/slurm_checkpoint.sh"; do
+    if [[ -n "${_cand}" && -f "${_cand}" ]]; then
+        _CKPT_LIB="${_cand}"
+        break
+    fi
+done
+if [[ -n "${_CKPT_LIB}" ]]; then
+    # shellcheck disable=SC1090
+    source "${_CKPT_LIB}"
+    CKPT_DIR="${CKPT_DIR:-${SLURM_SUBMIT_DIR:-.}/.sbatch_checkpoints}"
+CKPT_STAGE="${CKPT_STAGE:-run_slurm_consensus_and_eval}"
+    ckpt_init "${CKPT_DIR}" "${CKPT_STAGE}" "${MAX_RESTARTS:-5}" "${CKPT_GRACE_SEC:-240}"
+    CKPT_AUTO_MARK_ON_SUCCESS=1
+    ckpt_guard_done
+fi
+# <<< CNV-CALLER-COMBINER CHECKPOINT GUARD <<<
 
 # Load environment modules
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7

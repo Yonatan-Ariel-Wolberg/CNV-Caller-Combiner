@@ -25,9 +25,34 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --nodes=1
-#SBATCH --signal=B:TERM@120
+#SBATCH --signal=B:TERM@300
+#SBATCH --requeue
 
 set -euo pipefail
+
+# >>> CNV-CALLER-COMBINER CHECKPOINT GUARD >>>
+_CKPT_LIB=""
+for _cand in \
+    "${CNV_PIPELINE_DIR:-}/bin/lib/slurm_checkpoint.sh" \
+    "${SLURM_SUBMIT_DIR:-}/bin/lib/slurm_checkpoint.sh" \
+    "${SLURM_SUBMIT_DIR:-}/../bin/lib/slurm_checkpoint.sh" \
+    "${HOME:-}/CNV-Caller-Combiner/bin/lib/slurm_checkpoint.sh" \
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/bin/lib/slurm_checkpoint.sh"; do
+    if [[ -n "${_cand}" && -f "${_cand}" ]]; then
+        _CKPT_LIB="${_cand}"
+        break
+    fi
+done
+if [[ -n "${_CKPT_LIB}" ]]; then
+    # shellcheck disable=SC1090
+    source "${_CKPT_LIB}"
+    CKPT_DIR="${CKPT_DIR:-${SLURM_SUBMIT_DIR:-.}/.sbatch_checkpoints}"
+CKPT_STAGE="${CKPT_STAGE:-run_asym_12_suites_refresh_a1_a4}"
+    ckpt_init "${CKPT_DIR}" "${CKPT_STAGE}" "${MAX_RESTARTS:-5}" "${CKPT_GRACE_SEC:-240}"
+    CKPT_AUTO_MARK_ON_SUCCESS=1
+    ckpt_guard_done
+fi
+# <<< CNV-CALLER-COMBINER CHECKPOINT GUARD <<<
 
 # -----------------------------------------------------------------------------
 # Base Directories & Cache Setup (Shared with 7880737 for -resume Cache Reuse)
