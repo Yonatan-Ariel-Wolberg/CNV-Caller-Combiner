@@ -38,7 +38,7 @@ echo "  Audited: BAM contains ${PRIMARY_PAIRED} primary paired reads (~${EXPECTE
 
 # Collate by name to ensure pairing without massive memory sort; count singletons explicitly
 TMP_PREFIX="tmp_collate_$$_${RANDOM}"
-SINGLETON_TMP="$(mktemp -t bam2fq_singletons_XXXXXX.fastq)"
+SINGLETON_TMP="$(mktemp "${TMPDIR:-.}/bam2fq_singletons_$$_XXXXXX")"
 trap 'rm -f "${SINGLETON_TMP}" "${TMP_PREFIX}"*.bam 2>/dev/null || true' EXIT
 
 samtools collate -u -O -@ "${THREADS}" "${IN_BAM}" "${TMP_PREFIX}" | \
