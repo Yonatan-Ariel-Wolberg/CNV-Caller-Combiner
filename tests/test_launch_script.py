@@ -232,3 +232,84 @@ def test_launch_script_evaluate_workflow(tmp_path):
     assert params["truth_bed"] == str(truth)
     assert params["caller"] == "CANOES"
     assert "samplesheet_bams" not in params
+    # Standalone mode explicitly writes null for unset optional asset paths
+    assert params["refflat"] is None
+    assert params["annotsv_db"] is None
+
+
+def test_launch_script_has_no_institutional_or_home_paths():
+    txt = LAUNCH_SCRIPT.read_text(encoding="utf-8")
+    for forbidden in ("/dataG", "/spaces", "/dataB", "/opt/exp_soft", "${HOME}", "$HOME"):
+        assert forbidden not in txt, f"Found hardcoded host path token in launch.sh: {forbidden}"
+
+
+def test_launch_script_refuses_missing_reference_without_preset(tmp_path):
+    ss = tmp_path / "ss.tsv"
+    ss.write_text("SampleID\tBAM\tBAI\nS1\t/tmp/s1.bam\t/tmp/s1.bam.bai\n")
+    res = _run(["--samplesheet", str(ss), "-o", str(tmp_path / "out"), "--skip-preflight", "--validate-only"])
+    assert res.returncode != 0
+    assert "Missing required reference FASTA" in res.stderr
+
+
+def test_launch_script_extra_config_omits_unset_nulls(tmp_path):
+    ss = tmp_path / "ss.tsv"
+    ss.write_text("SampleID\tBAM\tBAI\nS1\t/tmp/s1.bam\t/tmp/s1.bam.bai\n")
+    sex = tmp_path / "sex.tsv"
+    sex.write_text("S1\tM\n")
+    cfg = tmp_path / "site.config"
+    cfg.write_text("params.ref = '/site/ref.fa'\nparams.target_bed = '/site/targets.bed'\n")
+    res = _run(
+        [
+            "--samplesheet", str(ss),
+            "--sexinfo", str(sex),
+            "-c", str(cfg),
+            "-o", str(tmp_path / "out"),
+            "--skip-preflight",
+            "--validate-only",
+        ]
+    )
+    assert res.returncode == 0, res.stderr
+    params = json.loads((tmp_path / "out" / "params-local-balanced.json").read_text())
+    for omitted in ("ref", "fasta", "targets", "target_bed", "probes_bed", "refflat", "annotsv_db"):
+        assert omitted not in params, f"Unset key '{omitted}' must be omitted when -c is supplied"
+
+
+def test_launch_script_params_file_preset_and_bind_paths(tmp_path):
+    ss = tmp_path / "ss.tsv"
+    ss.write_text("SampleID\tBAM\tBAI\nS1\t/tmp/s1.bam\t/tmp/s1.bam.bai\n")
+    sex = tmp_path / "sex.tsv"
+    sex.write_text("S1\tF\n")
+    preset = tmp_path / "site_preset.json"
+    preset.write_text(json.dumps({
+        "workflow": "diagnostic",
+        "filter_profile": "high_precision",
+        "ref": "/preset/GRCh38.fa",
+        "target_bed": "/preset/probes.bed",
+        "refflat": "/preset/refFlat.txt",
+        "sexinfo": str(sex),
+        "bind_paths": "/preset",
+    }))
+    res = _run(
+        [
+            "--params-file", str(preset),
+            "--samplesheet", str(ss),
+            "--bind-paths", "/customA,/customB",
+            "-o", str(tmp_path / "out"),
+            "--skip-preflight",
+            "--validate-only",
+        ]
+    )
+    assert res.returncode == 0, res.stderr
+    params = json.loads((tmp_path / "out" / "params-diagnostic-high_precision.json").read_text())
+    assert params["workflow"] == "diagnostic"
+    assert params["filter_profile"] == "high_precision"
+    assert params["ref"] == "/preset/GRCh38.fa"
+    assert params["target_bed"] == "/preset/probes.bed"
+    assert params["refflat"] == "/preset/refFlat.txt"
+    assert params["sexinfo"] == str(sex)
+    binds = params["bind_paths"].split(",")
+    for expected in ("/preset", "/customA", "/customB", str(REPO_ROOT)):
+        assert expected in binds
+    for forbidden in ("/spaces", "/dataG", "/dataB"):
+        assert forbidden not in binds
+

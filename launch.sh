@@ -83,29 +83,38 @@ load_modules() {
     if command -v module &>/dev/null; then
         module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 2>/dev/null || true
     fi
-    if [ -d "/opt/exp_soft/bioinf/nextflow/25.10" ] && [[ ":${PATH}:" != *":/opt/exp_soft/bioinf/nextflow/25.10:"* ]]; then
-        export PATH="/opt/exp_soft/bioinf/nextflow/25.10:${PATH}"
-    fi
 }
 
-# Defaults
+# Defaults (all input, reference, and asset paths start unset -> JSON null)
+BASE_PARAMS_FILE=""
 INPUT_DIR=""
 SAMPLESHEET_IN=""
 OUTDIR=""
 WORKFLOW="local"
 WORKFLOW_SET=false
 PROFILE="balanced"
+PROFILE_SET=false
 EXECUTOR_PROFILE=""
 SIZE_PROFILE=""
 SEXINFO_FILE=""
-REF_DIR=""
+REF_DIR="${CNV_REF_DIR:-}"
 REF_FASTA_IN=""
 TARGET_BED_IN=""
 INTERVAL_LIST_IN=""
+REFFLAT_IN=""
+CLAMMS_MAP_IN=""
+CLAMMS_SPEC_IN=""
+XHMM_CONF_IN=""
+ANNOTSV_DIR_IN=""
+CLASSIFYCNV_IN=""
 GENOME_BUILD="GRCh38"
+GENOME_BUILD_SET=false
 MERGER_MODE="truvari"
+MERGER_SET=false
 ML_PATHWAY="B"
+ML_PATHWAY_SET=false
 MIN_CALLERS="1"
+MIN_CALLERS_SET=false
 PRETRAINED_MODEL=""
 TRAIN_ML=false
 TRUTH_BED=""
@@ -118,15 +127,20 @@ PANGENOME_DIR=""
 CONTROL_SAMPLES=""
 PEDIGREE_FILE=""
 MAX_AF="0.01"
+MAX_AF_SET=false
 ICAV2_PROJECT_ID=""
 ICAV2_UPLOAD_PATH=""
 GENERATE_IGV=false
+GENERATE_IGV_SET=false
 EXEC_MODE=""
 FIPS_STRATEGY="auto"
+FIPS_SET=false
 MAX_CPUS=""
 MAX_MEMORY=""
 MAX_QUEUE_SIZE=""
+EXTRA_BIND_PATHS=""
 USE_SCRATCH=false
+USE_SCRATCH_SET=false
 USE_DENET=false
 OFFLINE_SIF_DIR=""
 EXTRA_CONFIG=""
@@ -139,10 +153,8 @@ MAX_RESTARTS="5"
 FORCE_RERUN=false
 SKIP_PREFLIGHT=false
 
-# Auto-detect default executor profile
-if [ -d "/dataG/ddd" ] && command -v sbatch &>/dev/null; then
-    DEFAULT_EXECUTOR="wits"
-elif command -v sbatch &>/dev/null && command -v apptainer &>/dev/null; then
+# Auto-detect default executor profile generically (pass -e wits for Wits HPC profile)
+if command -v sbatch &>/dev/null && command -v apptainer &>/dev/null; then
     DEFAULT_EXECUTOR="slurm,apptainer"
 elif command -v sbatch &>/dev/null && command -v singularity &>/dev/null; then
     DEFAULT_EXECUTOR="slurm,singularity"
@@ -166,20 +178,29 @@ Usage: ./launch.sh [OPTIONS]
 Core Options:
   -i, --input-dir DIR          Directory containing cohort BAM or CRAM alignment files
       --samplesheet FILE       Existing tab-separated samplesheet (SampleID, BAM/CRAM, BAI/CRAI)
+      --params-file FILE       Base preset JSON merged underneath explicit CLI overrides
+                               (e.g. params/general/*.json or a site-specific preset)
   -o, --output-dir DIR         Destination directory for configs, logs, work dir, and results
   -w, --workflow MODE          Workflow: local (default), diagnostic, full, dragen (alias: cloud),
                                full_with_dragen (alias: hybrid), pangenome_realign,
                                mosdepth_consensus, qc, evaluate
   -p, --profile PROFILE        Quality profile: balanced (default), high_precision, max_sensitivity
-  -e, --executor-profile PROF  Environment profile: wits, slurm, docker, podman, singularity,
-                               apptainer, standard (comma-separated allowed)
+  -e, --executor-profile PROF  Environment profile: slurm, docker, podman, singularity,
+                               apptainer, standard, wits (comma-separated allowed)
       --size-profile SIZE      Cohort sizing profile: small, medium, large, biobank (auto if omitted)
   -b, --build BUILD            Genome build: GRCh38 (default) or hg38
   -s, --sexinfo FILE           Sample biological sex TSV (SampleID, sex). Auto-inferred if omitted
-  -r, --ref-dir DIR            Base directory containing reference FASTA and caller resources
-      --ref-fasta FILE         Explicit reference FASTA path (overrides --ref-dir scan)
-  -t, --target-bed FILE        Explicit exome target/probes BED path
-      --interval-list FILE     Explicit Picard interval_list path (for GATK-gCNV)
+  -r, --ref-dir DIR            Opt-in base directory to scan for reference FASTA & caller assets
+                               (also reads CNV_REF_DIR; unset by default)
+      --ref-fasta FILE         Explicit reference FASTA path (default: null)
+  -t, --target-bed FILE        Explicit exome target/probes BED path (default: null)
+      --interval-list FILE     Explicit Picard interval_list path for GATK-gCNV (default: null)
+      --refflat FILE           Explicit UCSC refFlat.txt path for CNVkit (default: null)
+      --mappability FILE       Explicit CLAMMS mappability BED path (default: null)
+      --special-reg FILE       Explicit CLAMMS special regions BED path (default: null)
+      --xhmm-conf FILE         Explicit XHMM params.txt path (default: null)
+      --annotsv-db DIR         Explicit AnnotSV database directory (default: null)
+      --classifycnv-path FILE  Explicit ClassifyCNV.py path (default: null)
 
 Analysis, Pangenome, ML & Clinical Options:
       --merger MODE            Intra-sample merger: truvari (default) or survivor
@@ -210,7 +231,8 @@ HPC, Container & Checkpointing Options:
       --use-scratch            Enable node-local scratch ($TMPDIR) staging profile
       --denet                  Enable passive denet telemetry profile (-profile ...,denet)
       --offline-sif-dir DIR    Pre-pulled SIF/IMG cache directory for air-gapped HPC nodes
-  -c, --extra-config FILE      Additional Nextflow config file passed via -c
+      --bind-paths DIRS        Extra comma-separated container bind-mount directories
+  -c, --extra-config FILE      Additional Nextflow config passed via -c (unset null keys omitted)
       --partition NAME         SLURM partition for batch controller (default: batch)
       --time HH:MM:SS          SLURM walltime for batch controller (default: 72:00:00)
       --cpus N                 SLURM CPUs for batch controller (default: 8)
@@ -266,20 +288,27 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         -i|--input-dir) require_arg "$1" "$#"; INPUT_DIR="$2"; shift 2 ;;
         --samplesheet) require_arg "$1" "$#"; SAMPLESHEET_IN="$2"; shift 2 ;;
+        --params-file) require_arg "$1" "$#"; BASE_PARAMS_FILE="$2"; shift 2 ;;
         -o|--output-dir) require_arg "$1" "$#"; OUTDIR="$2"; shift 2 ;;
         -w|--workflow) require_arg "$1" "$#"; WORKFLOW="$2"; WORKFLOW_SET=true; shift 2 ;;
-        -p|--profile|--filter-profile) require_arg "$1" "$#"; PROFILE="$2"; shift 2 ;;
+        -p|--profile|--filter-profile) require_arg "$1" "$#"; PROFILE="$2"; PROFILE_SET=true; shift 2 ;;
         -e|--executor-profile) require_arg "$1" "$#"; EXECUTOR_PROFILE="$2"; shift 2 ;;
         --size-profile) require_arg "$1" "$#"; SIZE_PROFILE="$2"; shift 2 ;;
-        -b|--build) require_arg "$1" "$#"; GENOME_BUILD="$2"; shift 2 ;;
+        -b|--build) require_arg "$1" "$#"; GENOME_BUILD="$2"; GENOME_BUILD_SET=true; shift 2 ;;
         -s|--sexinfo) require_arg "$1" "$#"; SEXINFO_FILE="$2"; shift 2 ;;
         -r|--ref-dir) require_arg "$1" "$#"; REF_DIR="$2"; shift 2 ;;
         --ref-fasta) require_arg "$1" "$#"; REF_FASTA_IN="$2"; shift 2 ;;
         -t|--target-bed) require_arg "$1" "$#"; TARGET_BED_IN="$2"; shift 2 ;;
         --interval-list) require_arg "$1" "$#"; INTERVAL_LIST_IN="$2"; shift 2 ;;
-        --merger|--merger-mode) require_arg "$1" "$#"; MERGER_MODE="$2"; shift 2 ;;
-        --ml-pathway) require_arg "$1" "$#"; ML_PATHWAY="$2"; shift 2 ;;
-        --min-callers) require_arg "$1" "$#"; MIN_CALLERS="$2"; shift 2 ;;
+        --refflat) require_arg "$1" "$#"; REFFLAT_IN="$2"; shift 2 ;;
+        --mappability) require_arg "$1" "$#"; CLAMMS_MAP_IN="$2"; shift 2 ;;
+        --special-reg) require_arg "$1" "$#"; CLAMMS_SPEC_IN="$2"; shift 2 ;;
+        --xhmm-conf) require_arg "$1" "$#"; XHMM_CONF_IN="$2"; shift 2 ;;
+        --annotsv-db) require_arg "$1" "$#"; ANNOTSV_DIR_IN="$2"; shift 2 ;;
+        --classifycnv-path) require_arg "$1" "$#"; CLASSIFYCNV_IN="$2"; shift 2 ;;
+        --merger|--merger-mode) require_arg "$1" "$#"; MERGER_MODE="$2"; MERGER_SET=true; shift 2 ;;
+        --ml-pathway) require_arg "$1" "$#"; ML_PATHWAY="$2"; ML_PATHWAY_SET=true; shift 2 ;;
+        --min-callers) require_arg "$1" "$#"; MIN_CALLERS="$2"; MIN_CALLERS_SET=true; shift 2 ;;
         --pretrained-model) require_arg "$1" "$#"; PRETRAINED_MODEL="$2"; shift 2 ;;
         --train-ml) TRAIN_ML=true; shift ;;
         --truth-bed) require_arg "$1" "$#"; TRUTH_BED="$2"; shift 2 ;;
@@ -291,14 +320,15 @@ while [[ $# -gt 0 ]]; do
         --pangenome-dir) require_arg "$1" "$#"; PANGENOME_DIR="$2"; shift 2 ;;
         --control-samples) require_arg "$1" "$#"; CONTROL_SAMPLES="$2"; shift 2 ;;
         --pedigree) require_arg "$1" "$#"; PEDIGREE_FILE="$2"; shift 2 ;;
-        --max-af) require_arg "$1" "$#"; MAX_AF="$2"; shift 2 ;;
+        --max-af) require_arg "$1" "$#"; MAX_AF="$2"; MAX_AF_SET=true; shift 2 ;;
         --icav2-project-id) require_arg "$1" "$#"; ICAV2_PROJECT_ID="$2"; shift 2 ;;
         --icav2-upload-path) require_arg "$1" "$#"; ICAV2_UPLOAD_PATH="$2"; shift 2 ;;
-        --fips-strategy) require_arg "$1" "$#"; FIPS_STRATEGY="$2"; shift 2 ;;
+        --fips-strategy) require_arg "$1" "$#"; FIPS_STRATEGY="$2"; FIPS_SET=true; shift 2 ;;
         --max-cpus) require_arg "$1" "$#"; MAX_CPUS="$2"; shift 2 ;;
         --max-memory) require_arg "$1" "$#"; MAX_MEMORY="$2"; shift 2 ;;
         --max-queue-size) require_arg "$1" "$#"; MAX_QUEUE_SIZE="$2"; shift 2 ;;
-        --use-scratch) USE_SCRATCH=true; shift ;;
+        --bind-paths) require_arg "$1" "$#"; EXTRA_BIND_PATHS="$2"; shift 2 ;;
+        --use-scratch) USE_SCRATCH=true; USE_SCRATCH_SET=true; shift ;;
         --denet) USE_DENET=true; shift ;;
         --offline-sif-dir) require_arg "$1" "$#"; OFFLINE_SIF_DIR="$2"; shift 2 ;;
         -c|--extra-config) require_arg "$1" "$#"; EXTRA_CONFIG="$2"; shift 2 ;;
@@ -346,8 +376,8 @@ while [[ $# -gt 0 ]]; do
         --generate-sbatch) EXEC_MODE="generate_sbatch"; shift ;;
         --local) EXEC_MODE="local"; shift ;;
         --validate-only|--dry-run) EXEC_MODE="validate_only"; shift ;;
-        --enable-igv) GENERATE_IGV=true; shift ;;
-        --skip-igv) GENERATE_IGV=false; shift ;;
+        --enable-igv) GENERATE_IGV=true; GENERATE_IGV_SET=true; shift ;;
+        --skip-igv) GENERATE_IGV=false; GENERATE_IGV_SET=true; shift ;;
         -h|--help) print_help ;;
         *) die "Unknown option: $1. Run './launch.sh --help' for usage." ;;
     esac
@@ -399,6 +429,7 @@ v = float(sys.argv[1])
 assert 0.0 < v <= 1.0' "${MAX_AF}" 2>/dev/null || die "--max-af must be a float in (0, 1] (got '${MAX_AF}')."
 
 # Resolve and validate explicitly supplied paths against CALLER_PWD
+[ -n "${BASE_PARAMS_FILE}" ] && BASE_PARAMS_FILE="$(resolve_path "${BASE_PARAMS_FILE}")" && require_existing_file "Base params JSON" "${BASE_PARAMS_FILE}"
 [ -n "${INPUT_DIR}" ] && INPUT_DIR="$(resolve_path "${INPUT_DIR}")" && require_existing_dir "Input" "${INPUT_DIR}"
 [ -n "${SAMPLESHEET_IN}" ] && SAMPLESHEET_IN="$(resolve_path "${SAMPLESHEET_IN}")" && require_existing_file "Samplesheet" "${SAMPLESHEET_IN}"
 [ -n "${INPUT_DIR}" ] && [ -n "${SAMPLESHEET_IN}" ] && die "Specify either --input-dir or --samplesheet, not both."
@@ -408,6 +439,46 @@ assert 0.0 < v <= 1.0' "${MAX_AF}" 2>/dev/null || die "--max-af must be a float 
 [ -n "${REF_FASTA_IN}" ] && REF_FASTA_IN="$(resolve_path "${REF_FASTA_IN}")" && require_existing_file "Reference FASTA" "${REF_FASTA_IN}"
 [ -n "${TARGET_BED_IN}" ] && TARGET_BED_IN="$(resolve_path "${TARGET_BED_IN}")" && require_existing_file "Target BED" "${TARGET_BED_IN}"
 [ -n "${INTERVAL_LIST_IN}" ] && INTERVAL_LIST_IN="$(resolve_path "${INTERVAL_LIST_IN}")" && require_existing_file "Interval list" "${INTERVAL_LIST_IN}"
+[ -n "${REFFLAT_IN}" ] && REFFLAT_IN="$(resolve_path "${REFFLAT_IN}")" && require_existing_file "refFlat.txt" "${REFFLAT_IN}"
+[ -n "${CLAMMS_MAP_IN}" ] && CLAMMS_MAP_IN="$(resolve_path "${CLAMMS_MAP_IN}")" && require_existing_file "CLAMMS mappability BED" "${CLAMMS_MAP_IN}"
+[ -n "${CLAMMS_SPEC_IN}" ] && CLAMMS_SPEC_IN="$(resolve_path "${CLAMMS_SPEC_IN}")" && require_existing_file "CLAMMS special regions BED" "${CLAMMS_SPEC_IN}"
+[ -n "${XHMM_CONF_IN}" ] && XHMM_CONF_IN="$(resolve_path "${XHMM_CONF_IN}")" && require_existing_file "XHMM params file" "${XHMM_CONF_IN}"
+[ -n "${ANNOTSV_DIR_IN}" ] && ANNOTSV_DIR_IN="$(resolve_path "${ANNOTSV_DIR_IN}")" && require_existing_dir "AnnotSV DB" "${ANNOTSV_DIR_IN}"
+[ -n "${CLASSIFYCNV_IN}" ] && CLASSIFYCNV_IN="$(resolve_path "${CLASSIFYCNV_IN}")" && require_existing_file "ClassifyCNV.py" "${CLASSIFYCNV_IN}"
+[ -n "${BASE_PARAMS_FILE}" ] && {
+    python3 -c 'import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert isinstance(d, dict)' "${BASE_PARAMS_FILE}" 2>/dev/null || die "--params-file must be a valid JSON object: ${BASE_PARAMS_FILE}"
+}
+
+base_param_str() {
+    [ -n "${BASE_PARAMS_FILE}" ] || { echo ""; return 0; }
+    python3 -c 'import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+for k in sys.argv[2:]:
+    v = d.get(k)
+    if isinstance(v, str) and v.strip():
+        print(v.strip())
+        break' "${BASE_PARAMS_FILE}" "$@"
+}
+
+if [ -n "${BASE_PARAMS_FILE}" ]; then
+    if [ "${WORKFLOW_SET}" = false ]; then
+        _bp_wf="$(base_param_str workflow)"
+        [ -n "${_bp_wf}" ] && WORKFLOW="${_bp_wf}" && WORKFLOW_SET=true
+    fi
+    if [ "${PROFILE_SET}" = false ]; then
+        _bp_prof="$(base_param_str filter_profile)"
+        [ -n "${_bp_prof}" ] && PROFILE="${_bp_prof}"
+    fi
+    if [ -z "${INPUT_DIR}" ] && [ -z "${SAMPLESHEET_IN}" ]; then
+        _bp_ss="$(base_param_str samplesheet_bams samplesheet_crams)"
+        [ -n "${_bp_ss}" ] && SAMPLESHEET_IN="${_bp_ss}"
+    fi
+    if [ -z "${SEXINFO_FILE}" ]; then
+        SEXINFO_FILE="$(base_param_str sexinfo)"
+    fi
+fi
 [ -n "${PRETRAINED_MODEL}" ] && PRETRAINED_MODEL="$(resolve_path "${PRETRAINED_MODEL}")" && require_existing_file "Pretrained CatBoost model" "${PRETRAINED_MODEL}"
 [ -n "${TRUTH_BED}" ] && TRUTH_BED="$(resolve_path "${TRUTH_BED}")" && require_existing_file "Truth BED" "${TRUTH_BED}"
 [ -n "${VCF_DIR}" ] && VCF_DIR="$(resolve_path "${VCF_DIR}")" && require_existing_dir "VCF" "${VCF_DIR}"
@@ -544,11 +615,7 @@ if [ -z "${OUTDIR}" ]; then
     [ "${INTERACTIVE}" = true ] || die "Missing required --output-dir DIR in non-interactive mode."
     echo
     echo -e "${BOLD}Step 3: Results Destination${NC}"
-    if [ -d "/spaces/${USER}" ]; then
-        DEFAULT_OUT="/spaces/${USER}/cnv_${WORKFLOW}_$(date +%Y%m%d_%H%M)"
-    else
-        DEFAULT_OUT="${CALLER_PWD}/cnv_${WORKFLOW}_$(date +%Y%m%d_%H%M)"
-    fi
+    DEFAULT_OUT="${CALLER_PWD}/cnv_${WORKFLOW}_$(date +%Y%m%d_%H%M)"
     read -r -p "Output folder [Default: ${DEFAULT_OUT}]: " OUTDIR
     OUTDIR="$(resolve_path "${OUTDIR:-${DEFAULT_OUT}}")"
 fi
@@ -631,27 +698,21 @@ cands.sort()
 print(cands[0][2] if cands else "")' "${root}" "${build}"
 }
 
+HAS_EXTERNAL_DEFAULTS=false
+if [ -n "${BASE_PARAMS_FILE}" ] || [ -n "${EXTRA_CONFIG}" ]; then
+    HAS_EXTERNAL_DEFAULTS=true
+fi
+
 REF_FASTA="${REF_FASTA_IN}"
 if [ -z "${REF_FASTA}" ] && [ -n "${REF_DIR}" ]; then
     REF_FASTA="$(find_reference_fasta "${REF_DIR}" "${GENOME_BUILD}")"
 fi
-if [ -z "${REF_FASTA}" ]; then
-    if [ "${GENOME_BUILD}" = "hg38" ]; then
-        REF_FASTA="$(discover_asset \
-            "${SCRIPT_DIR}/references/fasta/Homo_sapiens_assembly38.fasta" \
-            "${SCRIPT_DIR}/references/fasta/hg38.fa" \
-            "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa")"
-    else
-        REF_FASTA="$(discover_asset \
-            "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa" \
-            "${SCRIPT_DIR}/references/fasta/Homo_sapiens_assembly38.fasta")"
-    fi
-fi
+BASE_REF_FASTA="$(base_param_str ref fasta ref_genome)"
 
-if [ "${WORKFLOW}" != "evaluate" ]; then
+if [ "${WORKFLOW}" != "evaluate" ] && [ -z "${REF_FASTA}" ] && [ -z "${BASE_REF_FASTA}" ] && [ -z "${EXTRA_CONFIG}" ]; then
     while [ -z "${REF_FASTA}" ] || [ ! -f "${REF_FASTA}" ]; do
-        warn "Reference FASTA not detected automatically. Run './bin/setup_reference_bundle.sh' to stage assets."
-        [ "${INTERACTIVE}" = true ] || die "Missing required reference FASTA. Supply --ref-fasta or --ref-dir."
+        warn "No reference FASTA supplied (all asset defaults are null). Pass --ref-fasta, --ref-dir (or CNV_REF_DIR), --params-file, or -c."
+        [ "${INTERACTIVE}" = true ] || die "Missing required reference FASTA. Supply --ref-fasta, --ref-dir, --params-file, or --extra-config."
         read -r -p "Enter path to reference FASTA: " REF_FASTA || die "Aborted waiting for reference FASTA."
         REF_FASTA="$(resolve_path "${REF_FASTA}")"
     done
@@ -674,67 +735,49 @@ if [ -n "${REF_FASTA}" ]; then
 fi
 
 TARGETS_BED="${TARGET_BED_IN}"
-if [ -z "${TARGETS_BED}" ]; then
-    TARGETS_BED="$(discover_asset \
-        "${REF_DIR:+${REF_DIR}/targets.bed}" \
-        "${REF_DIR:+${REF_DIR}/probes.bed}" \
-        "/dataG/ddd/data/resources/canoes/probes_sanger.bed" \
-        "${SCRIPT_DIR}/references/targets.bed")"
+if [ -z "${TARGETS_BED}" ] && [ -n "${REF_DIR}" ]; then
+    TARGETS_BED="$(discover_asset "${REF_DIR}/targets.bed" "${REF_DIR}/probes.bed")"
 fi
-if [ -z "${TARGETS_BED}" ] && [ "${INTERACTIVE}" = true ]; then
+BASE_TARGETS_BED="$(base_param_str target_bed targets probes_bed probes)"
+if [ -z "${TARGETS_BED}" ] && [ -z "${BASE_TARGETS_BED}" ] && [ -z "${EXTRA_CONFIG}" ] && [ "${INTERACTIVE}" = true ]; then
     read -r -p "Enter path to exome target/probes BED: " TARGETS_BED
     [ -n "${TARGETS_BED}" ] && TARGETS_BED="$(resolve_path "${TARGETS_BED}")" && require_existing_file "Target BED" "${TARGETS_BED}"
 fi
 if [ "${WORKFLOW}" = "evaluate" ] || [ "${WORKFLOW}" = "mosdepth_consensus" ] || [ "${NEEDS_CALLER_REFS}" = true ]; then
-    [ -n "${TARGETS_BED}" ] || die "Missing required target BED. Supply --target-bed FILE."
+    if [ -z "${TARGETS_BED}" ] && [ -z "${BASE_TARGETS_BED}" ] && [ -z "${EXTRA_CONFIG}" ]; then
+        die "Missing required target BED (no silent default). Supply --target-bed, --ref-dir, --params-file, or --extra-config."
+    fi
 fi
 
 INTERVAL_LIST="${INTERVAL_LIST_IN}"
-if [ -z "${INTERVAL_LIST}" ] && [ "${NEEDS_CALLER_REFS}" = true ]; then
+if [ -z "${INTERVAL_LIST}" ] && [ "${NEEDS_CALLER_REFS}" = true ] && [ -n "${TARGETS_BED}" ]; then
     TARGET_STEM="${TARGETS_BED%.bed}"
     INTERVAL_LIST="$(discover_asset \
         "${TARGET_STEM}.interval_list" \
-        "${REF_DIR:+${REF_DIR}/targets.interval_list}" \
-        "/dataG/ddd/data/resources/canoes/probes_sanger.interval_list" \
-        "${SCRIPT_DIR}/references/targets.interval_list")"
-    if [ -z "${INTERVAL_LIST}" ]; then
-        warn "No Picard .interval_list found matching ${TARGETS_BED}; falling back to BED path (GATK-gCNV may require an interval_list)."
-        INTERVAL_LIST="${TARGETS_BED}"
+        "${REF_DIR:+${REF_DIR}/targets.interval_list}")"
+    if [ -z "${INTERVAL_LIST}" ] && [ -z "$(base_param_str interval_list exome_targets)" ] && [ -z "${EXTRA_CONFIG}" ]; then
+        warn "No Picard .interval_list found matching ${TARGETS_BED}; leaving interval_list unset (supply --interval-list for GATK-gCNV)."
     fi
 fi
 
-REFFLAT_FILE=""
-CLAMMS_MAP=""
-CLAMMS_SPEC=""
-XHMM_CONF=""
-if [ "${NEEDS_CALLER_REFS}" = true ]; then
-    REFFLAT_FILE="$(discover_asset \
-        "${REF_DIR:+${REF_DIR}/refFlat.txt}" \
-        "${HOME}/refFlat.txt" \
-        "/dataG/ddd/data/resources/cnvkit/refFlat.txt" \
-        "${SCRIPT_DIR}/references/refFlat.txt")"
-    if [ -z "${REFFLAT_FILE}" ] && [ "${INTERACTIVE}" = true ]; then
-        read -r -p "Enter path to UCSC refFlat.txt for CNVkit (blank to leave unset): " REFFLAT_FILE
-        [ -n "${REFFLAT_FILE}" ] && REFFLAT_FILE="$(resolve_path "${REFFLAT_FILE}")" && require_existing_file "refFlat.txt" "${REFFLAT_FILE}"
-    fi
-    CLAMMS_MAP="$(discover_asset \
-        "${REF_DIR:+${REF_DIR}/clamms/mappability.bed}" \
-        "/dataG/ddd/data/resources/clamms/mappability.bed" \
-        "${SCRIPT_DIR}/references/clamms/mappability.bed")"
-    CLAMMS_SPEC="$(discover_asset \
-        "${REF_DIR:+${REF_DIR}/clamms/clamms_special_regions.bed}" \
-        "/dataG/ddd/data/resources/clamms/clamms_special_regions.grch38_sorted.bed" \
-        "${SCRIPT_DIR}/references/clamms/clamms_special_regions.bed")"
-    XHMM_CONF="$(discover_asset \
-        "${REF_DIR:+${REF_DIR}/xhmm/params.txt}" \
-        "/dataG/ddd/data/resources/xhmm/params.txt" \
-        "${SCRIPT_DIR}/references/xhmm/params.txt" \
-        "${SCRIPT_DIR}/params/xhmm.conf")"
+REFFLAT_FILE="${REFFLAT_IN}"
+CLAMMS_MAP="${CLAMMS_MAP_IN}"
+CLAMMS_SPEC="${CLAMMS_SPEC_IN}"
+XHMM_CONF="${XHMM_CONF_IN}"
+if [ "${NEEDS_CALLER_REFS}" = true ] && [ -n "${REF_DIR}" ]; then
+    [ -n "${REFFLAT_FILE}" ] || REFFLAT_FILE="$(discover_asset "${REF_DIR}/refFlat.txt")"
+    [ -n "${CLAMMS_MAP}" ] || CLAMMS_MAP="$(discover_asset "${REF_DIR}/clamms/mappability.bed")"
+    [ -n "${CLAMMS_SPEC}" ] || CLAMMS_SPEC="$(discover_asset "${REF_DIR}/clamms/clamms_special_regions.bed" "${REF_DIR}/clamms/clamms_special_regions.grch38_sorted.bed")"
+    [ -n "${XHMM_CONF}" ] || XHMM_CONF="$(discover_asset "${REF_DIR}/xhmm/params.txt")"
+fi
+if [ "${NEEDS_CALLER_REFS}" = true ] && [ -z "${REFFLAT_FILE}" ] && [ -z "$(base_param_str refflat)" ] && [ -z "${EXTRA_CONFIG}" ] && [ "${INTERACTIVE}" = true ]; then
+    read -r -p "Enter path to UCSC refFlat.txt for CNVkit (blank to leave null): " REFFLAT_FILE
+    [ -n "${REFFLAT_FILE}" ] && REFFLAT_FILE="$(resolve_path "${REFFLAT_FILE}")" && require_existing_file "refFlat.txt" "${REFFLAT_FILE}"
 fi
 
-ANNOTSV_DIR="$(discover_asset "${SCRIPT_DIR}/annotsv_db/AnnotSV_annotations/share/AnnotSV")"
+ANNOTSV_DIR="${ANNOTSV_DIR_IN}"
 ANNOTSV_CACHE_DIR="${OUTDIR}/annotsv_cache"
-CLASSIFYCNV_PATH="$(discover_asset "${HOME}/ClassifyCNV/ClassifyCNV.py" "${SCRIPT_DIR}/ClassifyCNV/ClassifyCNV.py")"
+CLASSIFYCNV_PATH="${CLASSIFYCNV_IN}"
 
 # Auto-discover pre-staged CatBoost calibrator sidecar matching modules/ml/modules-predict.nf
 CALIBRATOR_JSON=""
@@ -778,7 +821,7 @@ if [ "${NEEDS_SEXINFO}" = true ]; then
             echo "Auto-inferring biological sex from chrX/chrY coverage via bin/make_sexinfo.py..."
             python3 "${SCRIPT_DIR}/bin/make_sexinfo.py" \
                 --samplesheet "${SAMPLESHEET}" \
-                --ref-fasta "${REF_FASTA}" \
+                --ref-fasta "${REF_FASTA:-${BASE_REF_FASTA}}" \
                 --output "${FINAL_SEXINFO}" \
                 --default-sex "F"
             echo -e "Generated sex metadata: ${GREEN}${FINAL_SEXINFO}${NC}"
@@ -852,6 +895,20 @@ RUN_DRAGEN=false
 L_WORKFLOW="${WORKFLOW}" \
 L_RUN_OUTDIR="${RUN_OUTDIR}" \
 L_OUTDIR="${OUTDIR}" \
+L_BASE_PARAMS_FILE="${BASE_PARAMS_FILE}" \
+L_HAS_EXTRA_CONFIG=$([ -n "${EXTRA_CONFIG}" ] && echo "true" || echo "false") \
+L_EXTRA_BIND_PATHS="${EXTRA_BIND_PATHS}" \
+L_WORKFLOW="${WORKFLOW}" \
+L_WORKFLOW_SET="${WORKFLOW_SET}" \
+L_PROFILE_SET="${PROFILE_SET}" \
+L_GENOME_BUILD_SET="${GENOME_BUILD_SET}" \
+L_MERGER_SET="${MERGER_SET}" \
+L_ML_PATHWAY_SET="${ML_PATHWAY_SET}" \
+L_MIN_CALLERS_SET="${MIN_CALLERS_SET}" \
+L_MAX_AF_SET="${MAX_AF_SET}" \
+L_FIPS_SET="${FIPS_SET}" \
+L_USE_SCRATCH_SET="${USE_SCRATCH_SET}" \
+L_GENERATE_IGV_SET="${GENERATE_IGV_SET}" \
 L_SCRIPT_DIR="${SCRIPT_DIR}" \
 L_INPUT_DIR="${INPUT_DIR}" \
 L_SAMPLESHEET="${SAMPLESHEET}" \
@@ -916,98 +973,138 @@ def s_or_none(k):
 def as_bool(k):
     return env.get(k, "false").lower() == "true"
 
-# Collect deduplicated existing directories for Apptainer/Singularity bind mounts
-bind_cands = [
+# Load optional base site/preset JSON so institutional presets stay outside launch.sh
+base_file = env.get("L_BASE_PARAMS_FILE", "").strip()
+has_base = bool(base_file)
+has_extra_cfg = as_bool("L_HAS_EXTRA_CONFIG")
+cfg = {}
+if has_base:
+    with open(base_file, "r", encoding="utf-8") as bfh:
+        cfg = json.load(bfh)
+
+# Derive Apptainer/Singularity bind mounts strictly from resolved inputs, outputs, repo,
+# any preset bind_paths, and explicit --bind-paths (zero hardcoded institutional roots)
+bind_cands = []
+if isinstance(cfg.get("bind_paths"), str):
+    bind_cands.extend(p.strip() for p in cfg["bind_paths"].split(",") if p.strip())
+bind_cands.extend([
     env.get("L_INPUT_DIR", ""),
     env.get("L_OUTDIR", ""),
     env.get("L_SCRIPT_DIR", ""),
-    env.get("HOME", ""),
     env.get("L_VCF_DIR", ""),
     env.get("L_OFFLINE_SIF_DIR", ""),
+    env.get("L_ANNOTSV_DIR", ""),
     os.path.dirname(env.get("L_SAMPLESHEET", "")),
     os.path.dirname(env.get("L_REF_FASTA", "")),
     os.path.dirname(env.get("L_TARGETS_BED", "")),
+    os.path.dirname(env.get("L_INTERVAL_LIST", "")),
+    os.path.dirname(env.get("L_REFFLAT_FILE", "")),
+    os.path.dirname(env.get("L_CLAMMS_MAP", "")),
+    os.path.dirname(env.get("L_CLAMMS_SPEC", "")),
+    os.path.dirname(env.get("L_XHMM_CONF", "")),
+    os.path.dirname(env.get("L_CLASSIFYCNV_PATH", "")),
+    os.path.dirname(env.get("L_FINAL_SEXINFO", "")),
     os.path.dirname(env.get("L_PRETRAINED_MODEL", "")),
     os.path.dirname(env.get("L_CONSENSUS_BED", "")),
     os.path.dirname(env.get("L_SAMPLE_QC_PENALTIES", "")),
+    os.path.dirname(env.get("L_CONTROL_SAMPLES", "")),
+    os.path.dirname(env.get("L_PEDIGREE_FILE", "")),
     os.path.dirname(env.get("L_TRUTH_BED", "")),
     os.path.dirname(env.get("L_PG_GBZ", "")),
-    "/spaces",
-    "/dataG",
-    "/dataB",
-]
+])
+extra_binds = [p.strip() for p in env.get("L_EXTRA_BIND_PATHS", "").split(",") if p.strip()]
+bind_cands.extend(extra_binds)
 binds = []
 seen = set()
 for d in bind_cands:
-    if d and os.path.isdir(d) and d not in seen:
+    if d and d not in seen and (d in extra_binds or os.path.isdir(d) or (has_base and d in str(cfg.get("bind_paths", "")).split(","))):
         seen.add(d)
         binds.append(d)
 
+def set_opt(key, val, explicit=False):
+    """Write explicit non-None values; emit JSON null only in standalone mode (no --params-file / -c)."""
+    if val is not None:
+        cfg[key] = val
+    elif explicit:
+        cfg[key] = None
+    elif not has_base and not has_extra_cfg:
+        cfg[key] = None
+
+def set_default(key, val, was_explicit):
+    if was_explicit or not has_base or key not in cfg:
+        cfg[key] = val
+
 wf = env["L_WORKFLOW"]
-cfg = {
-    "workflow": wf,
-    "outdir": env["L_RUN_OUTDIR"],
-    "publish_dir_mode": "copy",
-    "fips_strategy": env["L_FIPS_STRATEGY"],
-    "use_scratch": as_bool("L_USE_SCRATCH"),
-    "bind_paths": ",".join(binds),
-    "genome_build": env["L_GENOME_BUILD"],
-    "build": env["L_GENOME_BUILD"],
-    "runOptions": "",
-    "ref": s_or_none("L_REF_FASTA"),
-    "fasta": s_or_none("L_REF_FASTA"),
-    "fai": s_or_none("L_REF_FAI"),
-    "dict": s_or_none("L_REF_DICT"),
-    "targets": s_or_none("L_TARGETS_BED"),
-    "target_bed": s_or_none("L_TARGETS_BED"),
-    "probes": s_or_none("L_TARGETS_BED"),
-    "probes_bed": s_or_none("L_TARGETS_BED"),
-    "standard_bed": s_or_none("L_TARGETS_BED"),
-    "exome_targets": s_or_none("L_INTERVAL_LIST"),
-    "interval_list": s_or_none("L_INTERVAL_LIST"),
-    "refflat": s_or_none("L_REFFLAT_FILE"),
-    "mappability": s_or_none("L_CLAMMS_MAP"),
-    "special_reg": s_or_none("L_CLAMMS_SPEC"),
-    "sexinfo": s_or_none("L_FINAL_SEXINFO"),
-    "xhmm_conf": s_or_none("L_XHMM_CONF"),
-    "consensus_bed": s_or_none("L_CONSENSUS_BED"),
-    "sample_qc_penalties": s_or_none("L_SAMPLE_QC_PENALTIES"),
-    "control_samples": s_or_none("L_CONTROL_SAMPLES"),
-    "pedigree": s_or_none("L_PEDIGREE_FILE"),
-    "annotsv_db": s_or_none("L_ANNOTSV_DIR"),
-    "annotsv_cache_dir": env["L_ANNOTSV_CACHE_DIR"],
-    "annotsv_version": "3.5.10",
-    "classifycnv_path": s_or_none("L_CLASSIFYCNV_PATH"),
-    "total_samples": None,
-    "max_af": float(env["L_MAX_AF"]),
-    "filter_profile": env["L_PROFILE"],
-    "merger": env["L_MERGER_MODE"],
-    "merger_mode": env["L_MERGER_MODE"],
-    "min_callers_per_sample": int(env["L_MIN_CALLERS"]),
-    "enable_probe_length_harmonisation": True,
-    "ml_pathway": env["L_ML_PATHWAY"],
-    "run_dragen": as_bool("L_RUN_DRAGEN"),
-    "enable_dragen": as_bool("L_RUN_DRAGEN"),
-    "run_svaba": wf in ("local", "diagnostic", "full", "full_with_dragen"),
-    "run_refinement": wf in ("local", "diagnostic", "full", "full_with_dragen"),
-    "generate_igv_reports": as_bool("L_GENERATE_IGV"),
-    "skip_cohort_merge": False,
-    "skip_af_filtering": False,
-    "skip_annotation": False,
-    "skip_acmg_stratification": False,
-    "skip_ml_training": as_bool("L_SKIP_ML"),
-    "enable_pangenome_realign": as_bool("L_ENABLE_PANGENOME"),
-}
+cfg["workflow"] = wf
+cfg["outdir"] = env["L_RUN_OUTDIR"]
+set_default("publish_dir_mode", "copy", False)
+set_default("fips_strategy", env["L_FIPS_STRATEGY"], as_bool("L_FIPS_SET"))
+set_default("use_scratch", as_bool("L_USE_SCRATCH"), as_bool("L_USE_SCRATCH_SET"))
+cfg["bind_paths"] = ",".join(binds)
+set_default("genome_build", env["L_GENOME_BUILD"], as_bool("L_GENOME_BUILD_SET"))
+set_default("build", env["L_GENOME_BUILD"], as_bool("L_GENOME_BUILD_SET"))
+set_default("runOptions", "", False)
+
+for k, ek in [
+    ("ref", "L_REF_FASTA"),
+    ("fasta", "L_REF_FASTA"),
+    ("fai", "L_REF_FAI"),
+    ("dict", "L_REF_DICT"),
+    ("targets", "L_TARGETS_BED"),
+    ("target_bed", "L_TARGETS_BED"),
+    ("probes", "L_TARGETS_BED"),
+    ("probes_bed", "L_TARGETS_BED"),
+    ("standard_bed", "L_TARGETS_BED"),
+    ("exome_targets", "L_INTERVAL_LIST"),
+    ("interval_list", "L_INTERVAL_LIST"),
+    ("refflat", "L_REFFLAT_FILE"),
+    ("mappability", "L_CLAMMS_MAP"),
+    ("special_reg", "L_CLAMMS_SPEC"),
+    ("sexinfo", "L_FINAL_SEXINFO"),
+    ("xhmm_conf", "L_XHMM_CONF"),
+    ("consensus_bed", "L_CONSENSUS_BED"),
+    ("sample_qc_penalties", "L_SAMPLE_QC_PENALTIES"),
+    ("control_samples", "L_CONTROL_SAMPLES"),
+    ("pedigree", "L_PEDIGREE_FILE"),
+    ("annotsv_db", "L_ANNOTSV_DIR"),
+    ("classifycnv_path", "L_CLASSIFYCNV_PATH"),
+]:
+    set_opt(k, s_or_none(ek))
+
+set_default("annotsv_cache_dir", env["L_ANNOTSV_CACHE_DIR"], False)
+set_default("annotsv_version", "3.5.10", False)
+if not has_base and not has_extra_cfg:
+    cfg["total_samples"] = None
+set_default("max_af", float(env["L_MAX_AF"]), as_bool("L_MAX_AF_SET"))
+set_default("filter_profile", env["L_PROFILE"], as_bool("L_PROFILE_SET"))
+set_default("merger", env["L_MERGER_MODE"], as_bool("L_MERGER_SET"))
+set_default("merger_mode", env["L_MERGER_MODE"], as_bool("L_MERGER_SET"))
+set_default("min_callers_per_sample", int(env["L_MIN_CALLERS"]), as_bool("L_MIN_CALLERS_SET"))
+set_default("enable_probe_length_harmonisation", True, False)
+set_default("ml_pathway", env["L_ML_PATHWAY"], as_bool("L_ML_PATHWAY_SET"))
+set_default("run_dragen", as_bool("L_RUN_DRAGEN"), as_bool("L_WORKFLOW_SET"))
+set_default("enable_dragen", as_bool("L_RUN_DRAGEN"), as_bool("L_WORKFLOW_SET"))
+set_default("run_svaba", wf in ("local", "diagnostic", "full", "full_with_dragen"), False)
+set_default("run_refinement", wf in ("local", "diagnostic", "full", "full_with_dragen"), False)
+set_default("generate_igv_reports", as_bool("L_GENERATE_IGV"), as_bool("L_GENERATE_IGV_SET"))
+set_default("skip_cohort_merge", False, False)
+set_default("skip_af_filtering", False, False)
+set_default("skip_annotation", False, False)
+set_default("skip_acmg_stratification", False, False)
+set_default("skip_ml_training", as_bool("L_SKIP_ML"), not as_bool("L_SKIP_ML"))
+set_default("enable_pangenome_realign", as_bool("L_ENABLE_PANGENOME"), as_bool("L_ENABLE_PANGENOME"))
 
 if env.get("L_SAMPLESHEET"):
     key = "samplesheet_crams" if as_bool("L_IS_CRAM") else "samplesheet_bams"
+    other = "samplesheet_bams" if key == "samplesheet_crams" else "samplesheet_crams"
     cfg[key] = env["L_SAMPLESHEET"]
+    cfg.pop(other, None)
 if wf == "qc":
     cfg["input_dir"] = env["L_INPUT_DIR"]
     cfg["output_dir"] = env["L_RUN_OUTDIR"]
-    cfg["ref_genome"] = s_or_none("L_REF_FASTA")
-    cfg["mapq_threshold"] = 20
-    cfg["threads"] = 4
+    set_opt("ref_genome", s_or_none("L_REF_FASTA"))
+    set_default("mapq_threshold", 20, False)
+    set_default("threads", 4, False)
 if wf == "evaluate":
     cfg["vcf_dir"] = env["L_VCF_DIR"]
     cfg["caller"] = env["L_EVAL_CALLER"]
@@ -1085,18 +1182,15 @@ fi
 
 write_sbatch_script() {
     local out_script="$1"
-    local default_cache="${HOME}/.apptainer/cache"
-    [ -d "/spaces/${USER}" ] && default_cache="/spaces/${USER}/nxf_cache"
     local nice_line=""
     [ -n "${SLURM_NICE}" ] && nice_line="#SBATCH --nice=${SLURM_NICE}"
-    local q_script_dir q_outdir q_run_outdir q_params q_profile q_workflow q_cache q_extra_cfg q_force
+    local q_script_dir q_outdir q_run_outdir q_params q_profile q_workflow q_extra_cfg q_force
     q_script_dir="$(sh_quote "${SCRIPT_DIR}")"
     q_outdir="$(sh_quote "${OUTDIR}")"
     q_run_outdir="$(sh_quote "${RUN_OUTDIR}")"
     q_params="$(sh_quote "${PARAMS_FILE}")"
     q_profile="$(sh_quote "${NXF_PROFILE}")"
     q_workflow="$(sh_quote "${WORKFLOW}")"
-    q_cache="$(sh_quote "${default_cache}")"
     q_extra_cfg="$(sh_quote "${EXTRA_CONFIG}")"
     q_force=$([ "${FORCE_RERUN}" = true ] && echo "1" || echo "0")
 
@@ -1145,15 +1239,14 @@ export PAGER=cat
 if command -v module &>/dev/null; then
     module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 2>/dev/null || true
 fi
-if [ -d "/opt/exp_soft/bioinf/nextflow/25.10" ]; then
-    export PATH="/opt/exp_soft/bioinf/nextflow/25.10:\${PATH}"
-fi
 command -v nextflow &>/dev/null || { echo "ERROR: nextflow not found in PATH." >&2; exit 127; }
 
 export NXF_HOME="\${OUTDIR}/.nxf_home"
 export NXF_OPTS="\${NXF_OPTS:--Xms4g -Xmx20g -Djdk.lang.Process.launchMechanism=VFORK}"
-export NXF_APPTAINER_CACHEDIR="\${NXF_APPTAINER_CACHEDIR:-\${NXF_SINGULARITY_CACHEDIR:-${q_cache}}}"
-export NXF_SINGULARITY_CACHEDIR="\${NXF_SINGULARITY_CACHEDIR:-\${NXF_APPTAINER_CACHEDIR}}"
+if [ -n "\${NXF_APPTAINER_CACHEDIR:-\${NXF_SINGULARITY_CACHEDIR:-}}" ]; then
+    export NXF_APPTAINER_CACHEDIR="\${NXF_APPTAINER_CACHEDIR:-\${NXF_SINGULARITY_CACHEDIR}}"
+    export NXF_SINGULARITY_CACHEDIR="\${NXF_SINGULARITY_CACHEDIR:-\${NXF_APPTAINER_CACHEDIR}}"
+fi
 export NXF_ANSI_LOG=false
 
 cd "\${OUTDIR}"
