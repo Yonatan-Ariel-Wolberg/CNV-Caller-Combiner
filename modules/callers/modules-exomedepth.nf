@@ -28,7 +28,7 @@ nextflow.enable.dsl=2
  * 1. Target Preparation (PREPARE_EXOMEDEPTH_TARGETS):
  *    Formats capture BED into standard 4-column format (chrom, start, end, interval_id).
  * 2. BAM Batching (BATCH_BAMS_EXOMEDEPTH):
- *    Splits alignment lists into batches (params.exomedepth_batch_size = 50) to optimize multicov execution.
+ *    Splits alignment lists into batches (params.exomedepth_batch_size = 8) to optimize multicov execution.
  * 3. Count Generation & Matrix Assembly (GEN_EXOMEDEPTH_COUNTS & AGGREGATE_EXOMEDEPTH_COUNTS):
  *    Generates interval counts and concatenates them into a unified cohort count matrix.
  * 4. Dynamic Calling (CALL_EXOMEDEPTH_R):
@@ -48,7 +48,8 @@ include { BGZIP_SORT_INDEX_VCF } from '../common/bgzip-sort-index.nf'
 params.ref                        = ''
 params.probes                     = ''
 params.fai                        = ''
-params.exomedepth_batch_size      = 50    // BAMs per bedtools multicov batch
+params.exomedepth_batch_size      = 8     // BAMs per bedtools multicov batch (denet-calibrated to eliminate ~5h stragglers)
+params.exomedepth_per_sample_counts = false // Opt-in per-sample count extraction (eliminates batch-shift cache misses across runs)
 params.exomedepth_bf_min          = null  // Null defers to quality-filters.nf active --filter_profile (5.0/10.0/30.0)
 params.exomedepth_min_bf          = null  // Legacy alias; superseded by exomedepth_bf_min
 params.exomedepth_min_correlation = 0.97  // Minimum correlation for reference set selection
@@ -100,9 +101,9 @@ process BATCH_BAMS_EXOMEDEPTH {
     """
     LC_ALL=C sort ${bam_list} | split -l ${batch_size} \\
         --numeric-suffixes=000 --suffix-length=3 --additional-suffix=.list - bam_batch_
-    # Guard N % batch_size == 1 singleton tail: fold a 1-sample remainder into the previous batch
+    # Guard N % batch_size == 1 singleton tail (when batch_size > 1): fold a 1-sample remainder into the previous batch
     batches=( bam_batch_*.list )
-    if [ "\${#batches[@]}" -ge 2 ]; then
+    if [ "${batch_size}" -gt 1 ] && [ "\${#batches[@]}" -ge 2 ]; then
         last="\${batches[\${#batches[@]}-1]}"
         prev="\${batches[\${#batches[@]}-2]}"
         if [ "\$(wc -l < "\${last}")" -eq 1 ]; then
@@ -149,6 +150,25 @@ process GEN_EXOMEDEPTH_COUNTS {
 
     ## Count reads across target intervals using bedtools multicov
     bedtools multicov -bams "\${bams[@]}" -bed ${targets_bed} -q 20 > ${batch_id}_exomedepth_reads.txt
+    """
+}
+
+// Per-sample ExomeDepth count extraction (eliminates 20-BAM straggler walltime & batch-shift -resume cache misses)
+process GEN_EXOMEDEPTH_COUNTS_PER_SAMPLE {
+    tag { "${sample_id}" }
+    label 'bedtools'
+
+    input:
+    tuple val(sample_id), path(bam), path(bai)
+    path targets_bed
+
+    output:
+    tuple val(sample_id), path("${sample_id}_exomedepth_reads.txt"), path("${sample_id}_sample_list.txt"), emit: sample_counts
+
+    script:
+    """
+    printf '%s\\n' "${sample_id}" > ${sample_id}_sample_list.txt
+    bedtools multicov -bams "${bam}" -bed ${targets_bed} -q 20 > ${sample_id}_exomedepth_reads.txt
     """
 }
 
@@ -199,7 +219,22 @@ process MERGE_EXOMEDEPTH_COUNTS {
         i=\$((i + 1))
     done < reads_order.txt
 
-    paste coords.txt "\${count_files[@]}" >> exomedepth_cohort_counts.txt
+    if [ "\${#count_files[@]}" -le 200 ]; then
+        paste coords.txt "\${count_files[@]}" >> exomedepth_cohort_counts.txt
+    else
+        cp coords.txt merged_acc.tmp
+        chunk_size=200
+        total="\${#count_files[@]}"
+        offset=0
+        while [ "\$offset" -lt "\$total" ]; do
+            chunk=( "\${count_files[@]:offset:chunk_size}" )
+            paste merged_acc.tmp "\${chunk[@]}" > merged_next.tmp
+            mv merged_next.tmp merged_acc.tmp
+            offset=\$((offset + chunk_size))
+        done
+        cat merged_acc.tmp >> exomedepth_cohort_counts.txt
+        rm -f merged_acc.tmp
+    fi
     rm -f coords.txt counts_*.tmp reads_order.txt slist_order.txt
     """
 }
@@ -208,8 +243,6 @@ process MERGE_EXOMEDEPTH_COUNTS {
 process RUN_EXOMEDEPTH {
     tag { "${sample_id}" }
     label 'exomedepth'
-    memory '8 GB'
-    cpus 2
     publishDir "${outdir}/out_EXOMEDEPTH/raw_calls", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
@@ -271,6 +304,44 @@ process CONVERT_EXOMEDEPTH_TO_VCF {
     """
 }
 
+// Fused ExomeDepth CSV-to-VCF + INFO/TOOL standardisation + coordinate sort + bgzip/tabix
+// (eliminates 1 BGZIP_SORT_INDEX_VCF SLURM micro-job per sample)
+process CONVERT_AND_INDEX_EXOMEDEPTH_VCF {
+    tag { "${sample_id}" }
+    label 'pysam'
+    publishDir "${outdir}/out_EXOMEDEPTH/vcfs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
+
+    input:
+    tuple val(sample_id), path(csv_file)
+    path fai_file
+    path sexinfo_file
+
+    output:
+    path("*.raw.exomedepth.cnv.vcf.gz"),     emit: sorted_vcf
+    path("*.raw.exomedepth.cnv.vcf.gz.tbi"), emit: sorted_vcf_index
+
+    script:
+    def min_bf      = (params.get('exomedepth_bf_min', null) != null) ? params.exomedepth_bf_min : (params.get('exomedepth_min_bf', null) != null ? params.exomedepth_min_bf : 10.0)
+    def sexinfo_opt = (sexinfo_file.name != 'NO_SEXINFO_FILE') ? "--sexinfo ${sexinfo_file}" : ""
+    def clean_sid   = sample_id.toString().replaceAll(/(?i)\.md$/, '')
+    """
+    exomedepth_csv_to_vcf.py \\
+        --input_file ${csv_file} \\
+        --sample_id ${sample_id} \\
+        --output_dir . \\
+        --fai_file ${fai_file} \\
+        --min_bf ${min_bf} \\
+        ${sexinfo_opt}
+
+    python3 ${projectDir}/bin/standardise_vcf_pysam.py \\
+        --input-vcf "${sample_id}_EXOMEDEPTH_output.vcf" \\
+        --output-vcf-gz "${clean_sid}.raw.exomedepth.cnv.vcf.gz" \\
+        --tool EXOMEDEPTH \\
+        --sample-id "${clean_sid}"
+    rm -f "${sample_id}_EXOMEDEPTH_output.vcf"
+    """
+}
+
 // ================================================================================
 //  EXOMEDEPTH SUB-WORKFLOW
 // ================================================================================
@@ -285,18 +356,37 @@ workflow EXOMEDEPTH {
     // Step 1: Format target BED to 4-column BED
     PREPARE_EXOMEDEPTH_TARGETS(probes_bed_ch)
 
-    // Step 2: Split BAM list into manageable batches
-    BATCH_BAMS_EXOMEDEPTH(bam_list_ch)
-    bam_batches_ch = BATCH_BAMS_EXOMEDEPTH.out.bam_batches
-        .flatten()
-        .map { f -> tuple(f.simpleName, f) }
+    // Step 2-3: Compute read coverage (opt-in per-sample OR right-sized batched bedtools multicov)
+    if (params.get('exomedepth_per_sample_counts', false)) {
+        per_sample_bams_ch = bam_list_ch
+            .splitText()
+            .map { line -> line.trim() }
+            .filter { it.length() > 0 }
+            .map { line ->
+                def parts = line.split('\t')
+                def sid   = (parts.size() >= 2 && parts[1]) ? parts[0].trim() : file(parts[0].trim()).name.replaceAll(/\.(bam|cram)$/, '').replaceAll(/\.md$/, '')
+                def bpath = (parts.size() >= 2 && parts[1]) ? parts[1].trim() : parts[0].trim()
+                def bam_f = file(bpath)
+                def bai_cands = [ "${bpath}.bai", bpath.replaceAll(/\.bam$/, '.bai'), "${bpath}.crai", bpath.replaceAll(/\.cram$/, '.crai') ]
+                def bai_found = bai_cands.collect { file(it) }.find { it.exists() }
+                tuple(sid, bam_f, bai_found ?: [])
+            }
+        GEN_EXOMEDEPTH_COUNTS_PER_SAMPLE(per_sample_bams_ch, PREPARE_EXOMEDEPTH_TARGETS.out.targets_bed)
+        sorted_batches_ch = GEN_EXOMEDEPTH_COUNTS_PER_SAMPLE.out.sample_counts
+            .toSortedList { a, b -> a[0] <=> b[0] }
+    } else {
+        // Split BAM list into manageable batches
+        BATCH_BAMS_EXOMEDEPTH(bam_list_ch)
+        bam_batches_ch = BATCH_BAMS_EXOMEDEPTH.out.bam_batches
+            .flatten()
+            .map { f -> tuple(f.simpleName, f) }
 
-    // Step 3: Compute read coverage per batch across targets
-    GEN_EXOMEDEPTH_COUNTS(bam_batches_ch, PREPARE_EXOMEDEPTH_TARGETS.out.targets_bed)
+        GEN_EXOMEDEPTH_COUNTS(bam_batches_ch, PREPARE_EXOMEDEPTH_TARGETS.out.targets_bed)
 
-    // Step 4: Merge batch counts deterministically (single sorted collection avoids async race)
-    sorted_batches_ch = GEN_EXOMEDEPTH_COUNTS.out.batch_counts
-        .toSortedList { a, b -> a[0] <=> b[0] }
+        // Merge batch counts deterministically (single sorted collection avoids async race)
+        sorted_batches_ch = GEN_EXOMEDEPTH_COUNTS.out.batch_counts
+            .toSortedList { a, b -> a[0] <=> b[0] }
+    }
     reads_collected_ch = sorted_batches_ch.map { list -> list.collect { it[1] } }
     slist_collected_ch = sorted_batches_ch.map { list -> list.collect { it[2] } }
 
@@ -319,21 +409,31 @@ workflow EXOMEDEPTH {
         : file('NO_SEXINFO_FILE')
     RUN_EXOMEDEPTH(sample_matrix_ch, ref_samples_path, sexinfo_path)
 
-    // Step 7: Convert CSV calls to per-sample VCF
-    CONVERT_EXOMEDEPTH_TO_VCF(
-        RUN_EXOMEDEPTH.out.sample_cnvs,
-        fai_ch,
-        sexinfo_path
-    )
-
-    // Step 8: Compress, coordinate-sort, and index VCFs with TOOL=EXOMEDEPTH
-    BGZIP_SORT_INDEX_VCF(
-        CONVERT_EXOMEDEPTH_TO_VCF.out.vcf,
-        'EXOMEDEPTH',
-        'out_EXOMEDEPTH'
-    )
+    // Step 7-8: Convert CSV calls to standardised, sorted, bgzipped, tabix-indexed per-sample VCF
+    if (params.get('fuse_microtasks', true)) {
+        CONVERT_AND_INDEX_EXOMEDEPTH_VCF(
+            RUN_EXOMEDEPTH.out.sample_cnvs,
+            fai_ch,
+            sexinfo_path
+        )
+        ch_sorted_vcf       = CONVERT_AND_INDEX_EXOMEDEPTH_VCF.out.sorted_vcf
+        ch_sorted_vcf_index = CONVERT_AND_INDEX_EXOMEDEPTH_VCF.out.sorted_vcf_index
+    } else {
+        CONVERT_EXOMEDEPTH_TO_VCF(
+            RUN_EXOMEDEPTH.out.sample_cnvs,
+            fai_ch,
+            sexinfo_path
+        )
+        BGZIP_SORT_INDEX_VCF(
+            CONVERT_EXOMEDEPTH_TO_VCF.out.vcf,
+            'EXOMEDEPTH',
+            'out_EXOMEDEPTH'
+        )
+        ch_sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
+        ch_sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
+    }
 
     emit:
-    sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
-    sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
+    sorted_vcf       = ch_sorted_vcf
+    sorted_vcf_index = ch_sorted_vcf_index
 }

@@ -5,5 +5,5 @@
   "ref": "ref.fa",
   "fai": "ref.fa.fai",
   "probes": "probes.bed",
-  "canoes_batch_size": 100
+  "canoes_batch_size": 25
 }

@@ -280,6 +280,56 @@ process EXPORT_RESULTS {
     """
 }
 
+// Fused CNVkit VCF/BED export + INFO/TOOL standardisation + coordinate sort + bgzip/tabix
+// (eliminates 1 BGZIP_SORT_INDEX_VCF SLURM micro-job per sample inside the existing cnvkit image)
+process EXPORT_AND_INDEX_CNVKIT_RESULTS {
+    tag "$sample_id"
+    label 'cnvkit'
+    publishDir "${outdir}/out_CNVKIT/vcfs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
+
+    input:
+    tuple val(sample_id), path(cnr), path(cns), path(call_cns)
+    path fasta_fai
+    path sexinfo_file
+
+    output:
+    path("*.raw.cnvkit.cnv.vcf.gz"),     emit: sorted_vcf
+    path("*.raw.cnvkit.cnv.vcf.gz.tbi"), emit: sorted_vcf_index
+    path("${sample_id}_calls.bed"),      emit: bed
+
+    script:
+    def clean_sid = sample_id.toString().replaceAll(/(?i)\.md$/, '')
+    """
+    sex_flag=""
+    if [ "${sexinfo_file.name}" != "NO_SEXINFO_FILE" ] && [ -f "${sexinfo_file}" ]; then
+        raw_sex=\$(awk -v sid="${sample_id}" '
+            {
+                gsub(/\\r\$/, "");
+                if (\$0 ~ /^[[:space:]]*#/ || NF < 2) next;
+                if (\$1 == sid) { print toupper(\$2); exit }
+            }' "${sexinfo_file}")
+        case "\$raw_sex" in
+            M|MALE|1|XY)   sex_flag="--sample-sex male" ;;
+            F|FEMALE|2|XX) sex_flag="--sample-sex female" ;;
+        esac
+    fi
+
+    cnvkit.py export vcf "${call_cns}" -i "${sample_id}" \$sex_flag -o temp.vcf
+    cnvkit.py export bed "${call_cns}" -i "${sample_id}" -o "${sample_id}_calls.bed"
+
+    awk '{printf("##contig=<ID=%s,length=%s>\\n", \$1, \$2)}' "${fasta_fai}" > contigs.hdr
+    sed -e '/##fileformat/r contigs.hdr' temp.vcf > "${sample_id}_CNVKIT_output.vcf"
+    rm -f temp.vcf contigs.hdr
+
+    python3 ${projectDir}/bin/standardise_vcf_pysam.py \\
+        --input-vcf "${sample_id}_CNVKIT_output.vcf" \\
+        --output-vcf-gz "${clean_sid}.raw.cnvkit.cnv.vcf.gz" \\
+        --tool CNVkit \\
+        --sample-id "${clean_sid}"
+    rm -f "${sample_id}_CNVKIT_output.vcf"
+    """
+}
+
 // =====================================================================================
 // SUB-WORKFLOW TO CHAIN THE PROCESSES TOGETHER
 // =====================================================================================
@@ -376,15 +426,23 @@ workflow CNVKIT {
             ? Channel.value(file("${fasta_ch}.fai"))
             : fasta_ch.map { f -> file("${f}.fai") })
 
-    EXPORT_RESULTS(CALL_CNV.out.results, fasta_fai_ch, sexinfo_path)
-
-    // Step 7: Compress, sort, index, and annotate each VCF with TOOL=CNVkit (quality filtering is handled centrally in quality-filters.nf)
-    BGZIP_SORT_INDEX_VCF(EXPORT_RESULTS.out.vcf, 'CNVkit', 'out_CNVKIT')
+    if (params.get('fuse_microtasks', true)) {
+        EXPORT_AND_INDEX_CNVKIT_RESULTS(CALL_CNV.out.results, fasta_fai_ch, sexinfo_path)
+        ch_sorted_vcf       = EXPORT_AND_INDEX_CNVKIT_RESULTS.out.sorted_vcf
+        ch_sorted_vcf_index = EXPORT_AND_INDEX_CNVKIT_RESULTS.out.sorted_vcf_index
+        ch_bed              = EXPORT_AND_INDEX_CNVKIT_RESULTS.out.bed
+    } else {
+        EXPORT_RESULTS(CALL_CNV.out.results, fasta_fai_ch, sexinfo_path)
+        BGZIP_SORT_INDEX_VCF(EXPORT_RESULTS.out.vcf, 'CNVkit', 'out_CNVKIT')
+        ch_sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
+        ch_sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
+        ch_bed              = EXPORT_RESULTS.out.bed
+    }
 
     emit:
     target_cov       = COVERAGE.out.target_cov
     cnr              = CALL_CNV.out.cnr
-    sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
-    sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
-    bed              = EXPORT_RESULTS.out.bed
+    sorted_vcf       = ch_sorted_vcf
+    sorted_vcf_index = ch_sorted_vcf_index
+    bed              = ch_bed
 }

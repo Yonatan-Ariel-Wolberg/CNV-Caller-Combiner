@@ -3,11 +3,11 @@
 Tests for batch-size configuration of CANOES and XHMM modules.
 
 Validates that:
-  1. The CANOES module default batch size is 100 (not 200), matching the
-     medium-profile value and README documentation.
+  1. The CANOES module default batch size is 25 (denet-calibrated to prevent
+     6h bedtools multicov straggler timeouts), matching the medium-profile value.
   2. The XHMM module default batch size is 50, matching the medium-profile
      value and README documentation.
-  3. nextflow.config declares global defaults of 100 / 50 for these params,
+  3. nextflow.config declares global defaults of 25 / 50 for these params,
      ensuring a sensible value is always available even when no cohort-size
      profile is selected.
   4. The cohort-size profiles in nextflow.config set the documented
@@ -38,8 +38,8 @@ class TestModuleDefaults:
     """The module-level params.X = value fallbacks must match the documented
     medium-profile defaults."""
 
-    def test_canoes_module_default_is_100(self):
-        """params.canoes_batch_size in modules-canoes.nf must default to 100."""
+    def test_canoes_module_default_is_25(self):
+        """params.canoes_batch_size in modules-canoes.nf must default to 25."""
         with open(CANOES_MODULE) as f:
             content = f.read()
         # Match: params.canoes_batch_size = <NUMBER>
@@ -47,8 +47,8 @@ class TestModuleDefaults:
         assert match is not None, \
             "params.canoes_batch_size not found in modules-canoes.nf"
         value = int(match.group(1))
-        assert value == 100, (
-            f"Expected params.canoes_batch_size = 100 in modules-canoes.nf "
+        assert value == 25, (
+            f"Expected params.canoes_batch_size = 25 in modules-canoes.nf "
             f"(medium-profile default), got {value}"
         )
 
@@ -78,8 +78,8 @@ class TestNextflowConfigGlobalDefaults:
         with open(NEXTFLOW_CONFIG) as f:
             return f.read()
 
-    def test_global_canoes_batch_size_is_100(self):
-        """Global params block should declare canoes_batch_size = 100."""
+    def test_global_canoes_batch_size_is_25(self):
+        """Global params block should declare canoes_batch_size = 25."""
         content = self._load_config()
         # The global params block appears before the 'profiles {' block.
         global_section = content.split('profiles {')[0]
@@ -87,8 +87,8 @@ class TestNextflowConfigGlobalDefaults:
         assert match is not None, \
             "canoes_batch_size not found in the global params block of nextflow.config"
         value = int(match.group(1))
-        assert value == 100, (
-            f"Global canoes_batch_size should be 100 (medium default), got {value}"
+        assert value == 25, (
+            f"Global canoes_batch_size should be 25 (medium default), got {value}"
         )
 
     def test_global_xhmm_batch_size_is_50(self):
@@ -166,7 +166,7 @@ class TestNextflowConfigProfiles:
 
     def test_small_profile_canoes_batch_size(self):
         block = self._profile_block(self._load_config(), 'small')
-        assert self._param_value(block, 'canoes_batch_size') == 50
+        assert self._param_value(block, 'canoes_batch_size') == 15
 
     def test_small_profile_xhmm_batch_size(self):
         block = self._profile_block(self._load_config(), 'small')
@@ -176,7 +176,7 @@ class TestNextflowConfigProfiles:
 
     def test_medium_profile_canoes_batch_size(self):
         block = self._profile_block(self._load_config(), 'medium')
-        assert self._param_value(block, 'canoes_batch_size') == 100
+        assert self._param_value(block, 'canoes_batch_size') == 25
 
     def test_medium_profile_xhmm_batch_size(self):
         block = self._profile_block(self._load_config(), 'medium')
@@ -186,7 +186,7 @@ class TestNextflowConfigProfiles:
 
     def test_large_profile_canoes_batch_size(self):
         block = self._profile_block(self._load_config(), 'large')
-        assert self._param_value(block, 'canoes_batch_size') == 200
+        assert self._param_value(block, 'canoes_batch_size') == 50
 
     def test_large_profile_xhmm_batch_size(self):
         block = self._profile_block(self._load_config(), 'large')
@@ -227,8 +227,8 @@ class TestParamsJsonFiles:
             data = json.load(f)
         assert 'canoes_batch_size' in data, \
             "params-canoes.json is missing canoes_batch_size"
-        assert data['canoes_batch_size'] == 100, (
-            f"params-canoes.json: expected canoes_batch_size=100, "
+        assert data['canoes_batch_size'] == 25, (
+            f"params-canoes.json: expected canoes_batch_size=25, "
             f"got {data['canoes_batch_size']}"
         )
 

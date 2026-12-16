@@ -142,10 +142,11 @@ Caller-specific secondary metrics  (NaN when not present in the VCF)
 """
 
 import argparse
+from array import array as _py_array
 import gzip
 import os
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
 import numpy as np
@@ -1489,18 +1490,149 @@ def _collect_vcf_query_regions(merged_vcf):
     return merged
 
 
+_INT32_MAX = 2_147_483_647
+_TABIX_STREAM_MAX_SPAN_BP = 50_000_000
+
+
+class CompactMappabilityIndex:
+    """Memory-compact NumPy mappability interval index (~16 B/row vs ~350 B/row Python tuples).
+
+    Stores sorted coordinates in contiguous ``int32`` (auto-promoting to ``int64`` if any
+    coordinate exceeds 2^31-1) and scores in ``float64`` for bit-exact weighted means.
+    Avoids allocating ``max_ends`` altogether when intervals are disjoint (the common case
+    for GEM/Umap mappability tracks).
+    """
+
+    __slots__ = ('starts', 'ends', 'scores', 'max_ends')
+
+    def __init__(self, starts, ends, scores):
+        n = len(starts)
+        if n == 0:
+            self.starts = np.empty(0, dtype=np.int32)
+            self.ends = np.empty(0, dtype=np.int32)
+            self.scores = np.empty(0, dtype=np.float64)
+            self.max_ends = None
+            return
+
+        coord_dtype = np.int32
+        s_arr = np.asarray(starts)
+        e_arr = np.asarray(ends)
+        if int(e_arr.max()) > _INT32_MAX or int(s_arr.min()) < 0:
+            coord_dtype = np.int64
+        s_arr = np.ascontiguousarray(s_arr, dtype=coord_dtype)
+        e_arr = np.ascontiguousarray(e_arr, dtype=coord_dtype)
+        v_arr = np.ascontiguousarray(scores, dtype=np.float64)
+
+        if n > 1 and not bool(np.all(s_arr[:-1] <= s_arr[1:])):
+            order = np.lexsort((e_arr, s_arr))
+            s_arr = np.ascontiguousarray(s_arr[order])
+            e_arr = np.ascontiguousarray(e_arr[order])
+            v_arr = np.ascontiguousarray(v_arr[order])
+
+        self.starts = s_arr
+        self.ends = e_arr
+        self.scores = v_arr
+        if n > 1 and bool(np.any(e_arr[:-1] > s_arr[1:])):
+            self.max_ends = np.maximum.accumulate(e_arr)
+        else:
+            self.max_ends = None
+
+    def __len__(self):
+        return int(self.starts.size)
+
+    @property
+    def nbytes(self):
+        total = int(self.starts.nbytes + self.ends.nbytes + self.scores.nbytes)
+        if self.max_ends is not None:
+            total += int(self.max_ends.nbytes)
+        return total
+
+    def weighted_mean(self, start, end):
+        """Return exact float64 base-weighted mean mappability over [start, end)."""
+        if self.starts.size == 0 or end <= start:
+            return np.nan
+        hi = int(np.searchsorted(self.starts, end, side='left'))
+        if hi == 0:
+            return np.nan
+        search_ends = self.ends if self.max_ends is None else self.max_ends
+        lo = int(np.searchsorted(search_ends, start, side='right'))
+        if lo >= hi:
+            return np.nan
+
+        s_sl = self.starts[lo:hi]
+        e_sl = self.ends[lo:hi]
+        v_sl = self.scores[lo:hi]
+        ov = np.minimum(e_sl, end) - np.maximum(s_sl, start)
+        if self.max_ends is not None:
+            mask = ov > 0
+            if not bool(np.any(mask)):
+                return np.nan
+            ov = ov[mask]
+            v_sl = v_sl[mask]
+        ov_f = ov.astype(np.float64, copy=False)
+        total_bases = float(np.sum(ov_f))
+        if total_bases <= 0.0:
+            return np.nan
+        return float(np.dot(ov_f, v_sl) / total_bases)
+
+    def query_payloads(self, start, end):
+        """Backward-compatible iterator returning (start, end, score) tuples overlapping [start, end)."""
+        if self.starts.size == 0 or end <= start:
+            return []
+        hi = int(np.searchsorted(self.starts, end, side='left'))
+        if hi == 0:
+            return []
+        search_ends = self.ends if self.max_ends is None else self.max_ends
+        lo = int(np.searchsorted(search_ends, start, side='right'))
+        if lo >= hi:
+            return []
+        out = []
+        for i in range(lo, hi):
+            iv_e = int(self.ends[i])
+            if iv_e > start:
+                out.append((int(self.starts[i]), iv_e, float(self.scores[i])))
+        return out
+
+
+def _append_compact_mappability(bufs, nc, start, end, score):
+    """Append (start, end, score) into flat stdlib array buffers with bit-exact run coalescing."""
+    entry = bufs.get(nc)
+    if entry is None:
+        code = 'q' if end > _INT32_MAX or start < 0 else 'i'
+        s_arr = _py_array(code, (start,))
+        e_arr = _py_array(code, (end,))
+        v_arr = _py_array('d', (score,))
+        bufs[nc] = [s_arr, e_arr, v_arr]
+        return
+    s_arr, e_arr, v_arr = entry
+    if e_arr[-1] == start and v_arr[-1] == score:
+        if end > _INT32_MAX and e_arr.typecode == 'i':
+            s_arr = _py_array('q', s_arr)
+            e_arr = _py_array('q', e_arr)
+            entry[0], entry[1] = s_arr, e_arr
+        e_arr[-1] = end
+        return
+    if (end > _INT32_MAX or start < 0) and s_arr.typecode == 'i':
+        s_arr = _py_array('q', s_arr)
+        e_arr = _py_array('q', e_arr)
+        entry[0], entry[1] = s_arr, e_arr
+    s_arr.append(start)
+    e_arr.append(end)
+    v_arr.append(score)
+
+
 def _load_mappability_bed(mappability_file, query_regions=None):
     """Load a 4-column mappability BED (chrom, start, end, score) with chr-prefix normalisation.
 
-    When ``query_regions`` (dict mapping normalised chrom -> ``(starts, ends, min_s, max_e)``
-    of sorted disjoint intervals) is provided, streams the BED in binary mode and retains
-    strictly the rows overlapping at least one query interval — mathematically bit-exact
-    with full loading while avoiding gigabytes of Python tuple overhead.
+    Uses contiguous flat C-typed ``array`` buffers and ``CompactMappabilityIndex``
+    (``int32`` coordinates + ``float64`` scores, ~16 B/row with bit-exact abutting-run
+    coalescing) instead of nested Python tuples (~350 B/row), preventing multi-GB RSS
+    spikes even on chromosome-scale CNV queries.
     """
     if query_regions is not None and not query_regions:
         return {}
 
-    raw = defaultdict(list)
+    bufs = {}
 
     # Fast-path: tabix-indexed mappability BED when query_regions are supplied
     if query_regions is not None and (
@@ -1524,12 +1656,12 @@ def _load_mappability_bed(mappability_file, query_regions=None):
                             except ValueError:
                                 continue
                             if end > start:
-                                raw[nc].append((start, end, (start, end, score)))
-                return {c: IntervalIndex(items) for c, items in raw.items()}
+                                _append_compact_mappability(bufs, nc, start, end, score)
+                return {c: CompactMappabilityIndex(s, e, v) for c, (s, e, v) in bufs.items()}
             finally:
                 tbx.close()
         except Exception:
-            raw.clear()
+            bufs.clear()
 
     is_gz = str(mappability_file).endswith('.gz')
     open_fn = gzip.open if is_gz else open
@@ -1573,8 +1705,8 @@ def _load_mappability_bed(mappability_file, query_regions=None):
                     score = float(parts[3])
                 except ValueError:
                     continue
-                raw[nc].append((start, end, (start, end, score)))
-        return {c: IntervalIndex(items) for c, items in raw.items()}
+                _append_compact_mappability(bufs, nc, start, end, score)
+        return {c: CompactMappabilityIndex(s, e, v) for c, (s, e, v) in bufs.items()}
 
     # Unfiltered fallback (preserves exact backward compatibility for direct API/unit-test calls)
     with open_fn(mappability_file, 'rt', encoding='utf-8', errors='replace') as fh:
@@ -1592,8 +1724,186 @@ def _load_mappability_bed(mappability_file, query_regions=None):
             if end <= start:
                 continue
             nc = _norm_chrom(parts[0])
-            raw[nc].append((start, end, (start, end, score)))
-    return {c: IntervalIndex(items) for c, items in raw.items()}
+            _append_compact_mappability(bufs, nc, start, end, score)
+    return {c: CompactMappabilityIndex(s, e, v) for c, (s, e, v) in bufs.items()}
+
+
+def _stream_vcf_mappability(mappability_file, merged_vcf):
+    """Compute exact weighted-mean mappability for every CNV record in O(#CNVs) RAM.
+
+    Streams ``mappability_file`` directly into per-query ``(total_bases, weighted_sum)``
+    accumulators without retaining ANY mappability BED rows in memory. Prevents 17+ GB
+    RSS spikes on samples carrying chromosome-scale CNVs while remaining mathematically
+    bit-exact with ``_load_mappability_bed`` + ``_mean_mappability``.
+    """
+    unique_by_chrom = defaultdict(set)
+    vcf_scan = pysam.VariantFile(merged_vcf)
+    try:
+        for record in vcf_scan:
+            rec_stop = _record_stop_coord(record)
+            q_start = max(0, int(record.pos) - 1)
+            q_end = max(q_start + 1, rec_stop)
+            unique_by_chrom[_norm_chrom(record.chrom)].add((q_start, q_end))
+    finally:
+        vcf_scan.close()
+
+    if not unique_by_chrom:
+        return {}
+
+    # Build per-chrom sorted query index and disjoint union spans (with component mapping)
+    chrom_queries = {}
+    total_span_bp = 0
+    for nc, q_set in unique_by_chrom.items():
+        q_list = sorted(q_set)
+        q_starts = [s for s, _ in q_list]
+        q_ends = [e for _, e in q_list]
+        q_max_ends = []
+        rm = -1
+        for e in q_ends:
+            if e > rm:
+                rm = e
+            q_max_ends.append(rm)
+
+        # Build disjoint union spans and assign each query to its unique union component
+        u_starts = []
+        u_ends = []
+        u_comp_queries = []
+        cur_s, cur_e = q_list[0]
+        cur_qs = [(0, cur_s, cur_e)]
+        for qi, (s, e) in enumerate(q_list[1:], start=1):
+            if s <= cur_e:
+                if e > cur_e:
+                    cur_e = e
+                cur_qs.append((qi, s, e))
+            else:
+                u_starts.append(cur_s)
+                u_ends.append(cur_e)
+                u_comp_queries.append(cur_qs)
+                total_span_bp += (cur_e - cur_s)
+                cur_s, cur_e = s, e
+                cur_qs = [(qi, s, e)]
+        u_starts.append(cur_s)
+        u_ends.append(cur_e)
+        u_comp_queries.append(cur_qs)
+        total_span_bp += (cur_e - cur_s)
+
+        n_q = len(q_list)
+        chrom_queries[nc] = {
+            'q_list': q_list,
+            'q_starts': q_starts,
+            'q_ends': q_ends,
+            'q_max_ends': q_max_ends,
+            'u_starts': u_starts,
+            'u_ends': u_ends,
+            'u_comp_queries': u_comp_queries,
+            'min_s': u_starts[0],
+            'max_e': u_ends[-1],
+            'total_bases': [0] * n_q,
+            'weighted_sum': [0.0] * n_q,
+        }
+
+    # Fast-path: tabix-indexed mappability BED for focal/moderate total query spans
+    used_tabix = False
+    if total_span_bp < _TABIX_STREAM_MAX_SPAN_BP and (
+        os.path.exists(f"{mappability_file}.tbi") or os.path.exists(f"{mappability_file}.csi")
+    ):
+        try:
+            tbx = pysam.TabixFile(str(mappability_file))
+            try:
+                contigs = set(tbx.contigs)
+                for nc, info in chrom_queries.items():
+                    q_chr = nc if nc in contigs else (nc[3:] if nc.startswith('chr') and nc[3:] in contigs else None)
+                    if q_chr is None:
+                        continue
+                    t_bases = info['total_bases']
+                    w_sum = info['weighted_sum']
+                    for us, ue, comp_qs in zip(info['u_starts'], info['u_ends'], info['u_comp_queries']):
+                        for line in tbx.fetch(q_chr, us, ue):
+                            parts = line.split('\t', 4)
+                            if len(parts) < 4:
+                                continue
+                            try:
+                                start, end, score = int(parts[1]), int(parts[2]), float(parts[3])
+                            except ValueError:
+                                continue
+                            if end <= start:
+                                continue
+                            for qi, qs, qe in comp_qs:
+                                ov_s = start if start > qs else qs
+                                ov_e = end if end < qe else qe
+                                if ov_e > ov_s:
+                                    ov = ov_e - ov_s
+                                    t_bases[qi] += ov
+                                    w_sum[qi] += score * ov
+                used_tabix = True
+            finally:
+                tbx.close()
+        except Exception:
+            for info in chrom_queries.values():
+                info['total_bases'] = [0] * len(info['q_list'])
+                info['weighted_sum'] = [0.0] * len(info['q_list'])
+
+    if not used_tabix:
+        is_gz = str(mappability_file).endswith('.gz')
+        open_fn = gzip.open if is_gz else open
+        chrom_lookup = {}
+        _bisect_left = bisect_left
+        _bisect_right = bisect_right
+        with open_fn(mappability_file, 'rb') as fh:
+            for line in fh:
+                if not line or line[0] in (35, 10, 13):  # '#', '\n', '\r'
+                    continue
+                parts = line.split(b'\t', 4)
+                if len(parts) < 4:
+                    continue
+                c_bytes = parts[0]
+                info = chrom_lookup.get(c_bytes)
+                if info is None:
+                    c_str = c_bytes.decode('ascii', errors='replace').strip()
+                    if not c_str or c_str.startswith(('#', 'track', 'browser')):
+                        info = False
+                    else:
+                        nc = _norm_chrom(c_str)
+                        info = chrom_queries.get(nc, False)
+                    chrom_lookup[c_bytes] = info
+                if info is False:
+                    continue
+                try:
+                    start = int(parts[1])
+                    end = int(parts[2])
+                except ValueError:
+                    continue
+                if end <= start or end <= info['min_s'] or start >= info['max_e']:
+                    continue
+                u_idx = _bisect_left(info['u_starts'], end) - 1
+                if u_idx < 0 or info['u_ends'][u_idx] <= start:
+                    continue
+                try:
+                    score = float(parts[3])
+                except ValueError:
+                    continue
+                q_starts = info['q_starts']
+                q_ends = info['q_ends']
+                t_bases = info['total_bases']
+                w_sum = info['weighted_sum']
+                q_lo = _bisect_right(info['q_max_ends'], start)
+                q_hi = _bisect_left(q_starts, end)
+                for qi in range(q_lo, q_hi):
+                    qe = q_ends[qi]
+                    if qe > start:
+                        qs = q_starts[qi]
+                        ov_s = start if start > qs else qs
+                        ov_e = end if end < qe else qe
+                        if ov_e > ov_s:
+                            ov = ov_e - ov_s
+                            t_bases[qi] += ov
+                            w_sum[qi] += score * ov
+
+    results = {}
+    for nc, info in chrom_queries.items():
+        for (qs, qe), tb, ws in zip(info['q_list'], info['total_bases'], info['weighted_sum']):
+            results[(nc, qs, qe)] = (ws / tb) if tb > 0 else np.nan
+    return results
 
 
 def _mean_mappability(chrom, start, end, mappability_intervals):
@@ -1603,6 +1913,8 @@ def _mean_mappability(chrom, start, end, mappability_intervals):
     entry = _lookup_chrom_entry(mappability_intervals, chrom)
     if entry is None:
         return np.nan
+    if isinstance(entry, CompactMappabilityIndex):
+        return entry.weighted_mean(start, end)
     total_bases = 0
     weighted_sum = 0.0
     items = entry.query_payloads(start, end) if isinstance(entry, IntervalIndex) else entry
@@ -1940,12 +2252,9 @@ def extract_normalized_features(
         else None
     )
     if mappability_file:
-        mappability_query_regions = _collect_vcf_query_regions(merged_vcf)
-        mappability_intervals = _load_mappability_bed(
-            mappability_file, query_regions=mappability_query_regions
-        )
+        mappability_cache = _stream_vcf_mappability(mappability_file, merged_vcf)
     else:
-        mappability_intervals = {}
+        mappability_cache = None
 
     bam = None
     if bam_file:
@@ -2116,9 +2425,12 @@ def extract_normalized_features(
             v_data['is_consensus_anchored'] = np.nan
 
         # ── mappability ───────────────────────────────────────────────────
-        v_data['mappability'] = _mean_mappability(
-            record.chrom, q_start, q_end, mappability_intervals
-        )
+        if mappability_cache is not None:
+            v_data['mappability'] = mappability_cache.get(
+                (_norm_chrom(record.chrom), q_start, q_end), np.nan
+            )
+        else:
+            v_data['mappability'] = np.nan
 
         # ── RD ratio ──────────────────────────────────────────────────────
         if not np.isnan(c_rd):

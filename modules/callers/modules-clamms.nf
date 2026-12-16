@@ -123,6 +123,28 @@ process NORMALIZE_DOC {
     """
 }
 
+// Fused per-sample depth extraction + CLAMMS coverage normalisation (cuts 1 SLURM job hop per sample)
+process SAMTOOLS_AND_NORMALIZE_DOC {
+    tag "${sample_id}"
+    label 'clamms_bedtools'
+
+    input:
+    tuple val(sample_id), path(bam), path(bai)
+    path windows
+
+    output:
+    tuple val(sample_id), path("${sample_id}.norm.cov.bed"), emit: norm_coverage
+
+    script:
+    """
+    #!/bin/bash
+    set -euo pipefail
+    samtools bedcov -Q 30 ${windows} ${bam} | awk '{ printf "%s\\t%d\\t%d\\t%.6g\\n", \$1, \$2, \$3, \$NF/(\$3-\$2); }' > ${sample_id}.coverage.bed
+    \$CLAMMS_DIR/normalize_coverage ${sample_id}.coverage.bed ${windows} | sed 's/^chr//' > ${sample_id}.norm.cov.bed
+    rm -f ${sample_id}.coverage.bed
+    """
+}
+
 // Process to create PCA input data
 process CREATE_PCA_DATA {
     tag "PCA_Data"
@@ -316,6 +338,68 @@ process CALL_CNVS {
     """
 }
 
+// Fused per-sample CLAMMS model fitting + sex-aware CNV calling (cuts 1 SLURM job hop per sample)
+process TRAIN_AND_CALL_CNVS {
+    tag "${sample_id}"
+    label 'clamms_bedtools'
+    publishDir "${outdir}/out_CLAMMS/calls", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
+
+    input:
+    tuple val(sample_id), path(ref_panel_file), path(norm_cov)
+    path windows
+    path norm_covs
+
+    output:
+    tuple val(sample_id), path("${sample_id}.cnv.bed"), emit: cnvs
+
+    script:
+    """
+    #!/bin/bash
+    set -euo pipefail
+    sed 's/^chr//' ${windows} > windows.new.bed
+    \$CLAMMS_DIR/fit_models ${ref_panel_file} windows.new.bed > ${sample_id}.models.bed
+
+    raw_sex=\$(awk -v sid="${sample_id}" '
+        {
+            gsub(/\\r\$/, "");
+            if (\$0 ~ /^[[:space:]]*#/ || NF < 2) next;
+            if (\$1 == sid) { print toupper(\$2); exit }
+        }' "${sexinfo}")
+
+    case "\$raw_sex" in
+        M|MALE|1|XY)   sex="M" ;;
+        F|FEMALE|2|XX) sex="F" ;;
+        *)             sex="U" ;;
+    esac
+
+    set +e
+    if [ "\$sex" = "M" ] || [ "\$sex" = "F" ]; then
+        \$CLAMMS_DIR/call_cnv ${norm_cov} ${sample_id}.models.bed --sex "\$sex" > raw.cnv.bed 2> clamms.stderr
+        rc=\$?
+    else
+        echo "[CLAMMS WARNING] Sample ${sample_id} has indeterminate/missing sex ('\$raw_sex'); calling autosomes with --sex F and excluding chrX/chrY." >&2
+        \$CLAMMS_DIR/call_cnv ${norm_cov} ${sample_id}.models.bed --sex F 2> clamms.stderr \\
+            | awk 'BEGIN{FS=OFS="\\t"} \$1 != "X" && \$1 != "Y" && \$1 != "chrX" && \$1 != "chrY"' > raw.cnv.bed
+        rc=\${PIPESTATUS[0]}
+    fi
+    set -e
+    cat clamms.stderr >&2
+    if [ "\$rc" -ne 0 ]; then
+        if grep -qi "more than 4096 CNVs detected" clamms.stderr; then
+            echo "[CLAMMS OUTLIER GUARD] Sample ${sample_id} hit CLAMMS hard-coded MAX_CNVS=4096 abort (reference-panel mismatch / catastrophic noise); emitting empty BED so downstream VCF generation and cohort execution proceed cleanly." >&2
+            : > raw.cnv.bed
+        else
+            rm -f clamms.stderr
+            exit "\$rc"
+        fi
+    fi
+    rm -f clamms.stderr windows.new.bed ${sample_id}.models.bed
+
+    awk -v sid="${sample_id}" 'BEGIN{FS=OFS="\\t"} NF >= 5 { \$5 = sid; print }' raw.cnv.bed > ${sample_id}.cnv.bed
+    rm -f raw.cnv.bed
+    """
+}
+
 // Process to combine all sample CNV BED files into a unified cohort BED
 // (Quality score filtering is handled centrally in quality-filters.nf)
 process COMBINE_CLAMMS_CNVS {
@@ -358,6 +442,63 @@ process CONVERT_CLAMMS_TO_VCF {
     """
 }
 
+// Fused cohort BED-to-VCF conversion + INFO/TOOL tagging + coordinate sorting + bgzip/tabix indexing
+// (eliminates N per-sample BGZIP_SORT_INDEX_VCF SLURM micro-jobs using tools already bundled in clamms_bedtools)
+process CONVERT_AND_INDEX_CLAMMS_VCFS {
+    tag "BED_TO_INDEXED_VCFS"
+    label 'clamms_bedtools'
+    publishDir "${outdir}/out_CLAMMS/vcfs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
+
+    input:
+    path input_file
+    path sample_file
+    path fai_file
+
+    output:
+    path("*.raw.clamms.cnv.vcf.gz"),     emit: sorted_vcf
+    path("*.raw.clamms.cnv.vcf.gz.tbi"), emit: sorted_vcf_index
+
+    script:
+    """
+    #!/bin/bash
+    set -euo pipefail
+    clamms_bed_to_vcf.py --input_file ${input_file} --sample_file ${sample_file} --output_dir . --fai_file ${fai_file}
+
+    printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
+    shopt -s nullglob
+    for vcf_file in *_CLAMMS_output.vcf; do
+        sample_name=\$(basename "\$vcf_file" | sed -E 's/_CLAMMS_output\\.vcf\$//; s/\\.md\$//')
+        sorted_gz="\${sample_name}.raw.clamms.cnv.vcf.gz"
+
+        n_samples=\$(bcftools query -l "\$vcf_file" 2>/dev/null | wc -l || echo 0)
+        if [ "\${n_samples}" -eq 1 ]; then
+            echo "\${sample_name}" > sample_id.txt
+            bcftools reheader -s sample_id.txt "\$vcf_file" -o reheadered.vcf
+        else
+            bcftools view "\$vcf_file" -O v -o reheadered.vcf
+        fi
+
+        awk -v tool="CLAMMS" 'BEGIN{OFS="\\t"; has_hdr=0}
+            /^##INFO=<ID=TOOL,/ { has_hdr=1; print; next }
+            /^##/ { print; next }
+            /^#CHROM/ {
+                if (!has_hdr) print "##INFO=<ID=TOOL,Number=1,Type=String,Description=\\"Calling tool\\">";
+                print; next
+            }
+            {
+                if (\$8 == "." || \$8 == "") \$8 = "TOOL=" tool;
+                else if (\$8 !~ /(^|;)TOOL=/) \$8 = \$8 ";TOOL=" tool;
+                print;
+            }' reheadered.vcf > annotated.vcf
+
+        bcftools sort annotated.vcf -o "\${sorted_gz}" -O z
+        tabix -f -p vcf "\${sorted_gz}"
+        rm -f "\$vcf_file" reheadered.vcf annotated.vcf sample_id.txt
+    done
+    rm -f extra_header.txt
+    """
+}
+
 // =====================================================================================
 // SUB-WORKFLOW TO CHAIN THE PROCESSES TOGETHER
 // =====================================================================================
@@ -372,14 +513,18 @@ workflow CLAMMS {
     // Step 1: Generate analysis windows
     GENERATE_WINDOWS()
 
-    // Step 2: Calculate depth of coverage per sample
-    SAMTOOLS_DOC(bam_ch, GENERATE_WINDOWS.out.windows)
-
-    // Step 3: Normalize depth of coverage per sample
-    NORMALIZE_DOC(SAMTOOLS_DOC.out.coverage, GENERATE_WINDOWS.out.windows)
+    // Step 2-3: Calculate & normalize depth of coverage per sample (fused when params.fuse_microtasks = true)
+    if (params.get('fuse_microtasks', true)) {
+        SAMTOOLS_AND_NORMALIZE_DOC(bam_ch, GENERATE_WINDOWS.out.windows)
+        per_sample_norm_cov_ch = SAMTOOLS_AND_NORMALIZE_DOC.out.norm_coverage
+    } else {
+        SAMTOOLS_DOC(bam_ch, GENERATE_WINDOWS.out.windows)
+        NORMALIZE_DOC(SAMTOOLS_DOC.out.coverage, GENERATE_WINDOWS.out.windows)
+        per_sample_norm_cov_ch = NORMALIZE_DOC.out.norm_coverage
+    }
 
     // Step 4: Collect normalized coverages deterministically and create PCA data
-    norm_coverage_ch = NORMALIZE_DOC.out.norm_coverage
+    norm_coverage_ch = per_sample_norm_cov_ch
         .map { sample_id, norm_cov -> norm_cov }
         .ifEmpty { error "CLAMMS: no normalized coverage files were produced. Check upstream BAM/sample inputs." }
         .toSortedList { a, b -> a.name <=> b.name }
@@ -408,41 +553,60 @@ workflow CLAMMS {
         ref_samples_path
     )
 
-    // Step 8: Train models per sample using its reference panel file
+    // Step 8-9: Train models & call CNVs per sample (fused when params.fuse_microtasks = true)
     ref_panel_per_sample_ch = CREATE_CUSTOM_REF_PANEL.out.ref_panel
         .flatten()
         .map { file -> tuple(file.name.replace('.ref.panel.files.txt', ''), file) }
 
-    TRAIN_MODELS(
-        ref_panel_per_sample_ch,
-        GENERATE_WINDOWS.out.windows,
-        norm_coverage_ch
-    )
-
-    // Step 9: Call CNVs per sample by joining models with normalized coverage
-    call_cnv_input_ch = TRAIN_MODELS.out.sample_models
-        .join(NORMALIZE_DOC.out.norm_coverage, by: 0, failOnMismatch: true)
-
-    CALL_CNVS(call_cnv_input_ch)
+    if (params.get('fuse_microtasks', true)) {
+        train_call_in_ch = ref_panel_per_sample_ch
+            .join(per_sample_norm_cov_ch, by: 0, failOnMismatch: true)
+        TRAIN_AND_CALL_CNVS(
+            train_call_in_ch,
+            GENERATE_WINDOWS.out.windows,
+            norm_coverage_ch
+        )
+        per_sample_cnvs_ch = TRAIN_AND_CALL_CNVS.out.cnvs
+    } else {
+        TRAIN_MODELS(
+            ref_panel_per_sample_ch,
+            GENERATE_WINDOWS.out.windows,
+            norm_coverage_ch
+        )
+        call_cnv_input_ch = TRAIN_MODELS.out.sample_models
+            .join(per_sample_norm_cov_ch, by: 0, failOnMismatch: true)
+        CALL_CNVS(call_cnv_input_ch)
+        per_sample_cnvs_ch = CALL_CNVS.out.cnvs
+    }
 
     // Step 10: Collect all per-sample CNV BED calls deterministically into unified cohort BED
     // (Quality score filtering is handled centrally in quality-filters.nf)
-    clamms_cnvs_ch = CALL_CNVS.out.cnvs.map { sample_id, cnv_file -> cnv_file }
+    clamms_cnvs_ch = per_sample_cnvs_ch.map { sample_id, cnv_file -> cnv_file }
         .ifEmpty { error "CLAMMS: no CNV calls were produced. Check workflow inputs and model training outputs." }
         .toSortedList { a, b -> a.name <=> b.name }
     COMBINE_CLAMMS_CNVS(clamms_cnvs_ch)
 
-    // Step 11: Convert raw combined BED to VCF
-    CONVERT_CLAMMS_TO_VCF(
-        COMBINE_CLAMMS_CNVS.out.all_cnvs,
-        sample_file_ch,
-        fai_ch
-    )
-
-    // Step 12: Sort, compress, and index the VCF
-    BGZIP_SORT_INDEX_VCF(CONVERT_CLAMMS_TO_VCF.out.vcfs.flatten(), 'CLAMMS', 'out_CLAMMS')
+    // Step 11-12: Convert raw combined BED to sorted, bgzipped, tabix-indexed VCFs
+    if (params.get('fuse_microtasks', true)) {
+        CONVERT_AND_INDEX_CLAMMS_VCFS(
+            COMBINE_CLAMMS_CNVS.out.all_cnvs,
+            sample_file_ch,
+            fai_ch
+        )
+        ch_sorted_vcf       = CONVERT_AND_INDEX_CLAMMS_VCFS.out.sorted_vcf.flatten()
+        ch_sorted_vcf_index = CONVERT_AND_INDEX_CLAMMS_VCFS.out.sorted_vcf_index.flatten()
+    } else {
+        CONVERT_CLAMMS_TO_VCF(
+            COMBINE_CLAMMS_CNVS.out.all_cnvs,
+            sample_file_ch,
+            fai_ch
+        )
+        BGZIP_SORT_INDEX_VCF(CONVERT_CLAMMS_TO_VCF.out.vcfs.flatten(), 'CLAMMS', 'out_CLAMMS')
+        ch_sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
+        ch_sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
+    }
 
     emit:
-    sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
-    sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
+    sorted_vcf       = ch_sorted_vcf
+    sorted_vcf_index = ch_sorted_vcf_index
 }

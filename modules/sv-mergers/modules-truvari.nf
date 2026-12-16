@@ -185,6 +185,58 @@ process COLLAPSE_VCFS {
     """
 }
 
+// Fused single-container per-sample merge + Truvari intra-sample collapse + provenance annotation
+// (eliminates 1 MERGE_VCFS SLURM micro-job hop per sample via pure-pysam merge inside the truvari image)
+process TRUVARI_MERGE_AND_COLLAPSE {
+    tag "${sample_id}"
+    label 'truvari'
+    publishDir "${outdir}/out_TRUVARI/${sample_id}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
+
+    input:
+    tuple val(sample_id), path(vcfs)
+
+    output:
+    tuple val(sample_id), path("${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"), emit: merged_vcf
+    tuple val(sample_id), path("${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz.tbi"), emit: merged_tbi
+    tuple val(sample_id), path("${sample_id}_truvari_collapsed.vcf"), emit: collapsed_vcf
+    path("${sample_id}_truvari_merged.vcf")
+
+    script:
+    def sizemax = params.get('truvari_sizemax', 50000000)
+    def refdist = params.get('truvari_refdist', 100000)
+    """
+    set -euo pipefail
+    python3 ${projectDir}/bin/merge_sample_vcfs_pysam.py \\
+        --sample-id "${sample_id}" \\
+        --output "merged_${sample_id}.vcf.gz" \\
+        ${vcfs}
+
+    truvari collapse \\
+        --intra \\
+        --debug \\
+        --keep maxqual \\
+        --refdist ${refdist} \\
+        --pctseq 0 \\
+        --pctsize 0.5 \\
+        --pctovl 0.5 \\
+        --sizemin 50 \\
+        --sizemax ${sizemax} \\
+        --fast-cluster \\
+        -i "merged_${sample_id}.vcf.gz" \\
+        -o "${sample_id}_truvari_merged.vcf" \\
+        -c "${sample_id}_truvari_collapsed.vcf"
+
+    python3 ${projectDir}/bin/annotate_intra_merged_vcf.py \\
+        --input-vcf "${sample_id}_truvari_merged.vcf" \\
+        --output-vcf "${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz" \\
+        --sample-id "${sample_id}" \\
+        --collapsed-vcf "${sample_id}_truvari_collapsed.vcf" \\
+        --merger-mode truvari
+
+    rm -f "merged_${sample_id}.vcf.gz" "merged_${sample_id}.vcf.gz.tbi"
+    """
+}
+
 // =====================================================================================
 // SUB-WORKFLOW TO CHAIN THE PROCESSES TOGETHER
 // =====================================================================================
@@ -195,11 +247,21 @@ workflow TRUVARI {
 
     main:
         grouped_vcfs.ifEmpty { error "TRUVARI received no VCF groups. Check that callers have produced VCF output." }
-        MERGE_VCFS(grouped_vcfs)
-        COLLAPSE_VCFS(MERGE_VCFS.out.merged_data)
+        if (params.get('fuse_microtasks', true)) {
+            TRUVARI_MERGE_AND_COLLAPSE(grouped_vcfs)
+            ch_merged_vcf    = TRUVARI_MERGE_AND_COLLAPSE.out.merged_vcf
+            ch_merged_tbi    = TRUVARI_MERGE_AND_COLLAPSE.out.merged_tbi
+            ch_collapsed_vcf = TRUVARI_MERGE_AND_COLLAPSE.out.collapsed_vcf
+        } else {
+            MERGE_VCFS(grouped_vcfs)
+            COLLAPSE_VCFS(MERGE_VCFS.out.merged_data)
+            ch_merged_vcf    = COLLAPSE_VCFS.out.merged_vcf
+            ch_merged_tbi    = COLLAPSE_VCFS.out.merged_tbi
+            ch_collapsed_vcf = COLLAPSE_VCFS.out.collapsed_vcf
+        }
 
     emit:
-        merged_vcf = COLLAPSE_VCFS.out.merged_vcf
-        merged_tbi = COLLAPSE_VCFS.out.merged_tbi
-        collapsed_vcf = COLLAPSE_VCFS.out.collapsed_vcf
+        merged_vcf    = ch_merged_vcf
+        merged_tbi    = ch_merged_tbi
+        collapsed_vcf = ch_collapsed_vcf
 }

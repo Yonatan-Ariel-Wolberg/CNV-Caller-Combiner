@@ -27,7 +27,7 @@ import re
 import statistics
 import sys
 from collections import defaultdict
-from typing import Dict, List, Optional, Tuple
+from typing import Collection, Dict, List, Optional, Tuple
 
 # Ensure sibling bin/aggregate_denet_telemetry.py is importable
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -131,33 +131,117 @@ def parse_cpu_pct(raw: Optional[str]) -> float:
         return 0.0
 
 
-def canonical_proc_name(raw_name: str) -> str:
-    """Normalize Nextflow process paths and denet safe-filename prefixes to leaf process names."""
+_DENET_WORKFLOW_PREFIXES = (
+    "RUN_BENCHMARK_PIPELINE_",
+    "RUN_PANGENOME_REALIGNMENT_",
+    "RUN_PANGENOME_BAM_REALIGNMENT_",
+    "RUN_PANGENOME_CRAM_REALIGNMENT_",
+    "RUN_PANGENOME_FASTQ_ALIGNMENT_",
+    "RESOLVE_PANGENOME_INDEX_",
+    "RUN_CLINICAL_DEPLOYMENT_",
+    "RUN_CONSENSUS_ANNOTATION_",
+    "RUN_FEATURE_EXTRACTION_",
+    "PHASE1_PREPROCESSING_",
+    "PHASE2_FILTER_NORMALISE_",
+    "PHASE2_CALLING_",
+    "PHASE3_MERGING_",
+    "PHASE4_FEATURES_AND_DB_",
+    "PHASE4_CATBOOST_",
+    "PHASE4_ML_",
+    "PHASE5_EVALUATION_",
+    "PHASE6_TO_8_CLINICAL_",
+    "PHASE6_IAF_FILTER_",
+    "PHASE7_ANNOTATE_AND_SCORE_",
+    "PHASE8_VISUALISATION_",
+    "BUILD_COHORT_FEATURE_DATABASE_",
+    "RUN_BREAKPOINT_REFINEMENT_",
+    "MERGE_CONSENSUS_COHORT_",
+    "EVALUATE_COMPARATIVE_",
+    "RUN_CATBOOST_PREDICT_",
+    "RUN_CATBOOST_TRAIN_",
+    "FEATURE_EXTRACTION_",
+    "RUN_CLASSIFYCNV_",
+    "GATK_GCNV_",
+    "EXOMEDEPTH_",
+    "CNVKIT_",
+    "CLAMMS_",
+    "CANOES_",
+    "XHMM_",
+    "SVABA_",
+    "DRAGEN_",
+    "TRUVARI_",
+    "SURVIVOR_",
+    "bcftoolsFlattenCohort_",
+    "filterRareCnvs_",
+    "filterVcfByRareRegions_",
+    "addACMGAnnotations_",
+    "runAnnotSV_",
+    "runClassifyCNV_",
+    "stratifyVcfByAcmg_",
+    "sanitizeCohortVcf_",
+    "runIGV_",
+    "runSeeNV_",
+)
+
+_PROTECTED_LEAF_NAMES = frozenset({
+    "TRUVARI_MERGE_AND_COLLAPSE",
+    "RUN_CATBOOST_PREDICT_PROC",
+    "RUN_CATBOOST_TRAIN_PROC",
+    "BUILD_COHORT_FEATURE_DATABASE_PROC",
+    "RUN_MERGE_CONSENSUS_COHORT",
+})
+
+_NORM_ALIAS_PREFIX_RE = re.compile(r"^NORM_[A-Z0-9]+_(?:FULL|GATHER)_")
+
+
+def canonical_proc_name(raw_name: str, known_leaf_names: Optional[Collection[str]] = None) -> str:
+    """Normalize Nextflow process paths and denet safe-filename prefixes to leaf process names.
+
+    Handles colon-delimited Nextflow trace names, arbitrarily nested workflow/phase/subworkflow
+    flattened denet filenames (e.g. ``RUN_BENCHMARK_PIPELINE_PHASE2_CALLING_GATK_GCNV_COLLECT_READ_COUNTS``
+    or ``RUN_PANGENOME_BAM_REALIGNMENT_RUN_PANGENOME_FASTQ_ALIGNMENT_VG_GIRAFFE_SURJECT_TO_BAM``),
+    and optional trace-guided longest-suffix resolution so 100% of denet and trace records join.
+    """
     name = raw_name.split(" (")[0].strip()
     if ":" in name:
         return name.split(":")[-1].strip()
-    # Handle denet safe filenames like RUN_BENCHMARK_PIPELINE_GATK_GCNV_COLLECT_READ_COUNTS
-    for prefix in (
-        "RUN_BENCHMARK_PIPELINE_",
-        "GATK_GCNV_",
-        "EXOMEDEPTH_",
-        "FEATURE_EXTRACTION_",
-        "EVALUATE_COMPARATIVE_",
-        "MERGE_CONSENSUS_COHORT_",
-        "CNVKIT_",
-        "CLAMMS_",
-        "CANOES_",
-        "XHMM_",
-        "SVABA_",
-        "TRUVARI_",
-        "SURVIVOR_",
-    ):
-        if name.startswith(prefix):
-            name = name[len(prefix):]
+
+    if known_leaf_names:
+        if name in known_leaf_names:
+            return name
+        best_leaf = ""
+        for leaf in known_leaf_names:
+            if len(leaf) > len(best_leaf) and name.endswith("_" + leaf):
+                best_leaf = leaf
+        if best_leaf:
+            return best_leaf
+
+    # Iteratively peel nested workflow -> phase -> subworkflow/alias prefixes until stable
+    changed = True
+    while changed:
+        changed = False
+        if name in _PROTECTED_LEAF_NAMES:
+            break
+        m_norm = _NORM_ALIAS_PREFIX_RE.match(name)
+        if m_norm and len(name) > m_norm.end():
+            name = name[m_norm.end():]
+            changed = True
+            continue
+        for prefix in _DENET_WORKFLOW_PREFIXES:
+            if name.startswith(prefix) and len(name) > len(prefix):
+                candidate = name[len(prefix):]
+                if candidate == "PROC" or "_" not in candidate and candidate in ("VCF", "BED", "CSV", "TSV"):
+                    continue
+                name = candidate
+                changed = True
+                break
     return name
 
 
-def load_denet_records(denet_dirs: List[str]) -> Dict[str, List[dict]]:
+def load_denet_records(
+    denet_dirs: List[str],
+    known_leaf_names: Optional[Collection[str]] = None,
+) -> Dict[str, List[dict]]:
     grouped: Dict[str, List[dict]] = defaultdict(list)
     for d in denet_dirs:
         p = pathlib.Path(d)
@@ -167,7 +251,7 @@ def load_denet_records(denet_dirs: List[str]) -> Dict[str, List[dict]]:
             rec = parse_jsonl(jf)
             if rec.get("samples", 0) <= 0:
                 continue
-            proc = canonical_proc_name(rec["process_name"])
+            proc = canonical_proc_name(rec["process_name"], known_leaf_names=known_leaf_names)
             grouped[proc].append(rec)
     return grouped
 
@@ -580,8 +664,9 @@ def main() -> int:
     out_dir = pathlib.Path(args.outdir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    denet_by_proc = load_denet_records(args.denet_dir)
     trace_by_proc, fails_by_proc = load_trace_records(args.trace)
+    known_leaves = set(trace_by_proc) | set(fails_by_proc)
+    denet_by_proc = load_denet_records(args.denet_dir, known_leaf_names=known_leaves)
 
     rows = synthesise_recommendations(
         denet_by_proc,

@@ -6,27 +6,27 @@ include { BGZIP_SORT_INDEX_SV_TUPLE_VCF } from '../common/bgzip-sort-index.nf'
 /**
  * SVABA Structural Variant Caller Module
  *
- * 1. SLICE_BAM_FOR_SVABA: Strips BED headers, pads exome targets (+/-1000 bp clamped to
- *    reference contig lengths), sorts, merges adjacent intervals (<= 1000 bp), and runs a
- *    two-pass mate-preserving BAM slice that retains off-target discordant/split mate windows
- *    so local assembly preserves breakpoint spanning read pairs while keeping I/O compact.
- * 2. RUN_SVABA_ASSEMBLY: Runs SvABA local de novo string-graph assembly in single-sample
+ * 1. PREPARE_SVABA_TARGETS: Deterministic cohort-singleton process that strips BED headers, pads
+ *    exome targets (+/-1000 bp clamped to reference contig lengths), sorts, and merges adjacent
+ *    intervals (<= 1000 bp) once per run. Avoids non-deterministic `.first()` cache-busting on
+ *    per-sample SLICE_BAM_FOR_SVABA outputs during Nextflow `-resume`.
+ * 2. SLICE_BAM_FOR_SVABA: Runs a two-pass mate-preserving BAM slice using the singleton merged
+ *    target BED, retaining off-target discordant/split mate windows so local assembly preserves
+ *    breakpoint-spanning read pairs while keeping I/O compact.
+ * 3. RUN_SVABA_ASSEMBLY: Runs SvABA local de novo string-graph assembly in single-sample
  *    germline mode (-t only; no invalid --germline flag), ensuring all 5 BWA index files exist
  *    and emitting a valid VCFv4.2 header-only file when 0 SVs are detected.
- * 3. Standardizes output with BGZIP_SORT_INDEX_SV_TUPLE_VCF to produce (*.svaba.sv.vcf.gz).
+ * 4. Standardizes output with BGZIP_SORT_INDEX_SV_TUPLE_VCF to produce (*.svaba.sv.vcf.gz).
  */
-process SLICE_BAM_FOR_SVABA {
-    tag "$sample_id"
+process PREPARE_SVABA_TARGETS {
+    tag "targets"
     label 'samtools'
 
     input:
-    tuple val(sample_id), path(bam), path(bai)
-    path fasta
     path fasta_fai
     path target_bed
 
     output:
-    tuple val(sample_id), path("${sample_id}.svaba_target.bam"), path("${sample_id}.svaba_target.bam.bai"), emit: sliced_bam
     path "targets_merged.bed", emit: merged_bed
 
     script:
@@ -34,7 +34,7 @@ process SLICE_BAM_FOR_SVABA {
     #!/bin/bash
     set -euo pipefail
 
-    # 1. Strip headers/comments, pad each target +/-1000 bp clamped to contig bounds, sort, and merge (<= 1000 bp)
+    # Strip headers/comments, pad each target +/-1000 bp clamped to contig bounds, sort, and merge (<= 1000 bp)
     awk 'BEGIN { FS=OFS="\\t" }
     NR == FNR {
         clen[\$1] = \$2 + 0;
@@ -56,10 +56,30 @@ process SLICE_BAM_FOR_SVABA {
             \$1 == chr && \$2 <= end + 1000 { if (\$3 > end) end = \$3; next }
             { print chr, start, end; chr=\$1; start=\$2; end=\$3 }
             END { if (NR > 0) print chr, start, end }' > targets_merged.bed
+    """
+}
 
-    # 2. Pass 1: identify off-target discordant mate and split-read (SA:Z) mate windows anchored in targets
+process SLICE_BAM_FOR_SVABA {
+    tag "$sample_id"
+    label 'samtools'
+
+    input:
+    tuple val(sample_id), path(bam), path(bai)
+    path fasta
+    path fasta_fai
+    path merged_target_bed
+
+    output:
+    tuple val(sample_id), path("${sample_id}.svaba_target.bam"), path("${sample_id}.svaba_target.bam.bai"), emit: sliced_bam
+
+    script:
+    """
+    #!/bin/bash
+    set -euo pipefail
+
+    # 1. Pass 1: identify off-target discordant mate and split-read (SA:Z) mate windows anchored in targets
     echo "[INFO] Extracting discordant/split mate windows for SvABA on sample ${sample_id}..."
-    samtools view -@ ${task.cpus} -T "${fasta}" -L targets_merged.bed "${bam}" \\
+    samtools view -@ ${task.cpus} -T "${fasta}" -L "${merged_target_bed}" "${bam}" \\
         | awk -v fai="${fasta_fai}" 'BEGIN {
             FS=OFS="\\t";
             while ((getline line < fai) > 0) {
@@ -100,8 +120,8 @@ process SLICE_BAM_FOR_SVABA {
             }
         }' > mate_windows.bed
 
-    # 3. Union padded targets + off-target mate windows and merge adjacent intervals
-    cat targets_merged.bed mate_windows.bed \\
+    # 2. Union padded targets + off-target mate windows and merge adjacent intervals
+    cat "${merged_target_bed}" mate_windows.bed \\
         | LC_ALL=C sort -k1,1 -k2,2n -k3,3n \\
         | awk 'BEGIN { FS=OFS="\\t" }
             NR == 1 { chr=\$1; start=\$2; end=\$3; next }
@@ -109,7 +129,7 @@ process SLICE_BAM_FOR_SVABA {
             { print chr, start, end; chr=\$1; start=\$2; end=\$3 }
             END { if (NR > 0) print chr, start, end }' > targets_with_mates.bed
 
-    # 4. Pass 2: extract mate-complete compact target BAM and index
+    # 3. Pass 2: extract mate-complete compact target BAM and index
     echo "[INFO] Slicing mate-preserving BAM/CRAM for SvABA target assembly on sample ${sample_id}..."
     samtools view -@ ${task.cpus} -b -T "${fasta}" -L targets_with_mates.bed "${bam}" -o "${sample_id}.svaba_target.bam"
     samtools index -@ ${task.cpus} -b "${sample_id}.svaba_target.bam"
@@ -220,8 +240,10 @@ workflow SVABA {
     target_bed
 
     main:
-    SLICE_BAM_FOR_SVABA(bams_ch, fasta, fasta_fai, target_bed)
-    RUN_SVABA_ASSEMBLY(SLICE_BAM_FOR_SVABA.out.sliced_bam, fasta, fasta_fai, SLICE_BAM_FOR_SVABA.out.merged_bed.first())
+    PREPARE_SVABA_TARGETS(fasta_fai, target_bed)
+    merged_bed_val = PREPARE_SVABA_TARGETS.out.merged_bed.first()
+    SLICE_BAM_FOR_SVABA(bams_ch, fasta, fasta_fai, merged_bed_val)
+    RUN_SVABA_ASSEMBLY(SLICE_BAM_FOR_SVABA.out.sliced_bam, fasta, fasta_fai, merged_bed_val)
     BGZIP_SORT_INDEX_SV_TUPLE_VCF(RUN_SVABA_ASSEMBLY.out.raw_sv_vcf, 'SvABA', 'out_SVABA')
 
     emit:

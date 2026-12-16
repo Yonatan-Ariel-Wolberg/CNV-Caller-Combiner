@@ -362,7 +362,22 @@
         "use_scratch": {
           "type": "boolean",
           "default": false,
-          "description": "Stage I/O-intensive alignment, assembly, and gCNV tasks on node-local scratch ($TMPDIR)."
+          "description": "Stage I/O-intensive alignment, assembly, pangenome, bedtools, and gCNV tasks on node-local scratch ($TMPDIR)."
+        },
+        "fuse_microtasks": {
+          "type": "boolean",
+          "default": true,
+          "description": "Fuse same-container intra-caller and Truvari micro-tasks (CLAMMS DOC/normalize, train/call, VCF standardisation, Truvari merge+collapse) to cut SLURM QOS overhead."
+        },
+        "canoes_per_sample_counts": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run single-pass per-sample CANOES read count extraction across all autosomes instead of cohort-batched multicov (eliminates batch-shift -resume cache misses)."
+        },
+        "exomedepth_per_sample_counts": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run per-sample ExomeDepth read count extraction instead of cohort-batched multicov (eliminates 5h stragglers and batch-shift -resume cache misses)."
         },
         "publish_dir_mode": {
           "type": "string",

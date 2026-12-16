@@ -30,7 +30,7 @@ nextflow.enable.dsl=2
  * 1. Target GC Annotation (CALC_GC_CANOES):
  *    Uses GATK AnnotateIntervals to compute exact GC percentages per probe, sharded by chromosome (chr1..chr22).
  * 2. BAM Batching (BATCH_BAMS):
- *    Splits cohort BAM alignments into batches (params.canoes_batch_size = 100) to prevent OS open file
+ *    Splits cohort BAM alignments into batches (params.canoes_batch_size = 25) to prevent OS open file
  *    descriptor limits (ulimit -n) and memory exhaustion during parallel multicov operations.
  * 3. Read Counting (GEN_READ_COUNTS_CANOES):
  *    Performs bedtools multicov across capture intervals for each BAM batch per chromosome.
@@ -51,10 +51,11 @@ include { BGZIP_SORT_INDEX_VCF } from '../common/bgzip-sort-index.nf'
 // ================================================================================
 
 // Define parameters for the workflow
-params.ref               = ''
-params.probes            = ''
-params.canoes_batch_size        = 100  // BAMs per bedtools multicov job; reduce if hitting memory limits
-params.canoes_max_calls_per_chr = 50   // Per-sample, per-chromosome call ceiling before shunting to CNVs_fail.csv (<=0 disables)
+params.ref                      = ''
+params.probes                   = ''
+params.canoes_batch_size        = 25    // BAMs per bedtools multicov job (denet-calibrated to eliminate 6h straggler timeouts)
+params.canoes_per_sample_counts = false // Opt-in single-pass per-sample count extraction (eliminates batch-shift cache misses across runs)
+params.canoes_max_calls_per_chr = 50    // Per-sample, per-chromosome call ceiling before shunting to CNVs_fail.csv (<=0 disables)
 
 ref    = file(params.ref    ?: 'NO_FILE', type: 'file')
 probes = file(params.probes ?: 'NO_FILE', type: 'file')
@@ -151,9 +152,9 @@ process BATCH_BAMS {
     """
     LC_ALL=C sort ${bam_list} | split -l ${batch_size} \\
         --numeric-suffixes=000 --suffix-length=3 --additional-suffix=.list - bam_batch_
-    # Guard N % batch_size == 1 singleton tail: fold a 1-sample remainder into the previous batch
+    # Guard N % batch_size == 1 singleton tail (when batch_size > 1): fold a 1-sample remainder into the previous batch
     batches=( bam_batch_*.list )
-    if [ "\${#batches[@]}" -ge 2 ]; then
+    if [ "${batch_size}" -gt 1 ] && [ "\${#batches[@]}" -ge 2 ]; then
         last="\${batches[\${#batches[@]}-1]}"
         prev="\${batches[\${#batches[@]}-2]}"
         if [ "\$(wc -l < "\${last}")" -eq 1 ]; then
@@ -215,6 +216,55 @@ process GEN_READ_COUNTS {
     """
 }
 
+// Single-pass per-sample read count extraction across all autosomes (1 BAM scan instead of 22;
+// cache-invariant across sibling/sample swaps when params.canoes_per_sample_counts = true)
+process GEN_READ_COUNTS_PER_SAMPLE {
+    tag { "${sample_id}" }
+    label 'bedtools'
+
+    input:
+    tuple val(sample_id), path(bam), path(bai)
+    val chrom_list
+
+    output:
+    path("*_${sample_id}_canoes_reads.txt"), emit: reads_files
+    path("*_${sample_id}_sample_list"),      emit: sample_lists
+
+    script:
+    def chroms_csv = chrom_list.join(',')
+    """
+    #!/bin/bash
+    set -euo pipefail
+
+    ## Build merged per-chromosome probe BED identically to CALC_GC_CANOES across all target autosomes
+    IFS=',' read -r -a CHROMS <<< "${chroms_csv}"
+    : > all_autosome_probes.bed
+    for c in "\${CHROMS[@]}"; do
+        awk -v c="\$c" 'BEGIN{FS=OFS="\\t"}
+            !/^#/ && !/^track/ && !/^browser/ && \$1 == c && \$2 ~ /^[0-9]+\$/ && \$3 ~ /^[0-9]+\$/ && (\$3 + 0) > (\$2 + 0) {
+                print \$1, \$2 + 0, \$3 + 0
+            }' "${probes}" \\
+            | LC_ALL=C sort -k1,1 -k2,2n -k3,3n \\
+            | awk 'BEGIN{FS=OFS="\\t"}
+                NR == 1 { chr=\$1; s=\$2; e=\$3; next }
+                \$1 == chr && \$2 < e { if (\$3 > e) e = \$3; next }
+                { print chr, s, e; chr=\$1; s=\$2; e=\$3 }
+                END { if (NR > 0) print chr, s, e }' > "\${c}_probes_sanger.bed"
+        cat "\${c}_probes_sanger.bed" >> all_autosome_probes.bed
+    done
+
+    ## Single-pass BAM read counting across all autosomes
+    bedtools multicov -bams "${bam}" -bed all_autosome_probes.bed -q 20 > all_counts.txt
+
+    ## Partition single-pass counts deterministically back into per-chromosome count matrices
+    for c in "\${CHROMS[@]}"; do
+        awk -v c="\$c" 'BEGIN{FS=OFS="\\t"} \$1 == c { print }' all_counts.txt > "\${c}_${sample_id}_canoes_reads.txt"
+        printf '%s\\n' "${sample_id}" > "\${c}_${sample_id}_sample_list"
+    done
+    rm -f all_autosome_probes.bed all_counts.txt *_probes_sanger.bed
+    """
+}
+
 // Process to merge per-batch read count matrices into a single per-chromosome matrix
 process MERGE_READ_COUNTS {
     tag { "${chr}" }
@@ -252,7 +302,21 @@ process MERGE_READ_COUNTS {
         i=\$((i + 1))
     done < reads_order.txt
 
-    paste coords.txt "\${count_files[@]}" > ${chr}_canoes_reads.txt
+    if [ "\${#count_files[@]}" -le 200 ]; then
+        paste coords.txt "\${count_files[@]}" > ${chr}_canoes_reads.txt
+    else
+        cp coords.txt merged_acc.tmp
+        chunk_size=200
+        total="\${#count_files[@]}"
+        offset=0
+        while [ "\$offset" -lt "\$total" ]; do
+            chunk=( "\${count_files[@]:offset:chunk_size}" )
+            paste merged_acc.tmp "\${chunk[@]}" > merged_next.tmp
+            mv merged_next.tmp merged_acc.tmp
+            offset=\$((offset + chunk_size))
+        done
+        mv merged_acc.tmp ${chr}_canoes_reads.txt
+    fi
     rm -f coords.txt counts_*.tmp reads_order.txt slist_order.txt
     """
 }
@@ -261,7 +325,6 @@ process MERGE_READ_COUNTS {
 process RUN_CANOES {
     tag { "${chr}" }
     label 'canoes'
-    memory '5 GB'
     publishDir "${outdir}/out_CANOES/${chr}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
     
     input:
@@ -352,6 +415,45 @@ process CONVERT_CANOES_TO_VCF {
     """
 }
 
+// Fused cohort CANOES CSV-to-VCF + INFO/TOOL standardisation + coordinate sort + bgzip/tabix
+// (eliminates N per-sample BGZIP_SORT_INDEX_VCF SLURM micro-jobs)
+process CONVERT_AND_INDEX_CANOES_VCFS {
+    tag { "CSV_TO_INDEXED_VCFS" }
+    label 'pysam'
+    publishDir "${outdir}/out_CANOES/vcfs", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
+
+    input:
+    path(filtered_csv)
+    path(sample_list)
+    path(fai)
+
+    output:
+    path("*.raw.canoes.cnv.vcf.gz"),     emit: sorted_vcf
+    path("*.raw.canoes.cnv.vcf.gz.tbi"), emit: sorted_vcf_index
+
+    script:
+    """
+    #!/bin/bash
+    set -euo pipefail
+    canoes_csv_to_vcf.py \\
+        --input_file ${filtered_csv} \\
+        --sample_file ${sample_list} \\
+        --output_dir . \\
+        --fai_file ${fai}
+
+    shopt -s nullglob
+    for vcf_file in *_CANOES_output.vcf; do
+        clean_sid=\$(basename "\$vcf_file" | sed -E 's/_CANOES_output\\.vcf\$//; s/\\.md\$//')
+        python3 ${projectDir}/bin/standardise_vcf_pysam.py \\
+            --input-vcf "\$vcf_file" \\
+            --output-vcf-gz "\${clean_sid}.raw.canoes.cnv.vcf.gz" \\
+            --tool CANOES \\
+            --sample-id "\${clean_sid}"
+        rm -f "\$vcf_file"
+    done
+    """
+}
+
 // =====================================================================================
 // SUB-WORKFLOW TO CHAIN THE PROCESSES TOGETHER
 // =====================================================================================
@@ -367,19 +469,56 @@ workflow CANOES {
     // Step 1: Calculate GC content per chromosome
     CALC_GC_CANOES(chroms_ch)
 
-    // Step 2: Split the BAM list into batches to limit per-job BAM count
-    BATCH_BAMS(bam_list_ch)
-    bam_batches_ch = BATCH_BAMS.out.bam_batches
-        .flatten()
-        .map { f -> tuple(f.simpleName, f) }  // (batch_id e.g. "bam_batch_000", batch_file)
+    // Step 2-3: Generate read counts (opt-in per-sample single-pass OR batched bedtools multicov)
+    if (params.get('canoes_per_sample_counts', false)) {
+        per_sample_bams_ch = bam_list_ch
+            .splitText()
+            .map { line -> line.trim() }
+            .filter { it.length() > 0 }
+            .map { line ->
+                def parts = line.split('\t')
+                def sid   = (parts.size() >= 2 && parts[1]) ? parts[0].trim() : file(parts[0].trim()).name.replaceAll(/\.(bam|cram)$/, '').replaceAll(/\.md$/, '')
+                def bpath = (parts.size() >= 2 && parts[1]) ? parts[1].trim() : parts[0].trim()
+                def bam_f = file(bpath)
+                def bai_cands = [ "${bpath}.bai", bpath.replaceAll(/\.bam$/, '.bai'), "${bpath}.crai", bpath.replaceAll(/\.cram$/, '.crai') ]
+                def bai_found = bai_cands.collect { file(it) }.find { it.exists() }
+                tuple(sid, bam_f, bai_found ?: [])
+            }
 
-    // Step 3: Generate read counts per batch per chromosome
-    GEN_READ_COUNTS(bam_batches_ch, chroms_ch)
+        chrom_list_val = chroms_ch.collect()
+        GEN_READ_COUNTS_PER_SAMPLE(per_sample_bams_ch, chrom_list_val)
 
-    // Step 4: Merge per-batch count matrices by chromosome
-    merged_reads_ch = GEN_READ_COUNTS.out.chr_reads_cov
-        .groupTuple(by: 0)  // group by chr: (chr, [reads_files...], [sample_lists...])
+        per_chr_reads_ch = GEN_READ_COUNTS_PER_SAMPLE.out.reads_files
+            .flatten()
+            .map { f ->
+                def m = (f.name =~ /^([^_]+)_(.+)_canoes_reads\.txt$/)
+                tuple(m[0][1], m[0][2], f)
+            }
+        per_chr_slist_ch = GEN_READ_COUNTS_PER_SAMPLE.out.sample_lists
+            .flatten()
+            .map { f ->
+                def m = (f.name =~ /^([^_]+)_(.+)_sample_list$/)
+                tuple(m[0][1], m[0][2], f)
+            }
+        merged_reads_ch = per_chr_reads_ch
+            .join(per_chr_slist_ch, by: [0, 1])
+            .map { chr, sid, rfile, sfile -> tuple(chr, rfile, sfile) }
+            .groupTuple(by: 0)
+    } else {
+        // Split the BAM list into batches to limit per-job BAM count
+        BATCH_BAMS(bam_list_ch)
+        bam_batches_ch = BATCH_BAMS.out.bam_batches
+            .flatten()
+            .map { f -> tuple(f.simpleName, f) }  // (batch_id e.g. "bam_batch_000", batch_file)
 
+        GEN_READ_COUNTS(bam_batches_ch, chroms_ch)
+
+        // Merge per-batch count matrices by chromosome
+        merged_reads_ch = GEN_READ_COUNTS.out.chr_reads_cov
+            .groupTuple(by: 0)  // group by chr: (chr, [reads_files...], [sample_lists...])
+    }
+
+    // Step 4: Merge per-batch or per-sample count matrices by chromosome
     MERGE_READ_COUNTS(merged_reads_ch)
 
     MERGE_READ_COUNTS.out.chr_reads_cov
@@ -405,19 +544,29 @@ workflow CANOES {
 
     COMBINE_CANOES_CNVS(all_cnvs_ch)
 
-    // Step 7: Reuse sample list from the first MERGE_READ_COUNTS output
+    // Step 7-8: Convert CANOES CSV to standardised, sorted, bgzipped, tabix-indexed VCFs
     sample_list_ch = forked_reads.sample_list.first()
 
-    CONVERT_CANOES_TO_VCF(
-        COMBINE_CANOES_CNVS.out.all_cnvs,
-        sample_list_ch,
-        fai_ch
-    )
-
-    // Step 8: Compress, sort, index, and annotate each VCF with TOOL=CANOES
-    BGZIP_SORT_INDEX_VCF(CONVERT_CANOES_TO_VCF.out.vcfs.flatten(), 'CANOES', 'out_CANOES')
+    if (params.get('fuse_microtasks', true)) {
+        CONVERT_AND_INDEX_CANOES_VCFS(
+            COMBINE_CANOES_CNVS.out.all_cnvs,
+            sample_list_ch,
+            fai_ch
+        )
+        ch_sorted_vcf       = CONVERT_AND_INDEX_CANOES_VCFS.out.sorted_vcf.flatten()
+        ch_sorted_vcf_index = CONVERT_AND_INDEX_CANOES_VCFS.out.sorted_vcf_index.flatten()
+    } else {
+        CONVERT_CANOES_TO_VCF(
+            COMBINE_CANOES_CNVS.out.all_cnvs,
+            sample_list_ch,
+            fai_ch
+        )
+        BGZIP_SORT_INDEX_VCF(CONVERT_CANOES_TO_VCF.out.vcfs.flatten(), 'CANOES', 'out_CANOES')
+        ch_sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
+        ch_sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
+    }
 
     emit:
-    sorted_vcf       = BGZIP_SORT_INDEX_VCF.out.sorted_vcf
-    sorted_vcf_index = BGZIP_SORT_INDEX_VCF.out.sorted_vcf_index
+    sorted_vcf       = ch_sorted_vcf
+    sorted_vcf_index = ch_sorted_vcf_index
 }

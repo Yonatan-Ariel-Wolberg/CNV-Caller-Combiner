@@ -38,13 +38,16 @@ PRIMARY_PAIRED=$(samtools view -c -@ "${THREADS}" -f 0x1 -F 0x900 -T "${REF_FAST
 EXPECTED_PAIRS=$(( PRIMARY_PAIRED / 2 ))
 echo "  Audited: CRAM contains ${PRIMARY_PAIRED} primary paired reads (~${EXPECTED_PAIRS} pairs)."
 
-# Collate by name to ensure pairing without massive memory sort; count singletons explicitly
-TMP_PREFIX="tmp_collate_$$_${RANDOM}"
+# Collate by name on local scratch ($TMPDIR) to avoid shared-FS I/O churn; apportion threads cleanly across pipe
+TMP_PREFIX="${TMPDIR:-.}/tmp_collate_$$_${RANDOM}"
 SINGLETON_TMP="$(mktemp -p "${TMPDIR:-.}" "cram2fq_singletons_$$_XXXXXX")"
 trap 'rm -f "${SINGLETON_TMP}" "${TMP_PREFIX}"*.bam "${TMP_PREFIX}"*.cram 2>/dev/null || true' EXIT
 
-samtools collate -u -O -@ "${THREADS}" --reference "${REF_FASTA}" "${IN_CRAM}" "${TMP_PREFIX}" | \
-samtools fastq -@ "${THREADS}" --reference "${REF_FASTA}" \
+T_COLLATE=$(( THREADS > 2 ? THREADS / 2 : 1 ))
+T_FASTQ=$(( THREADS > T_COLLATE ? THREADS - T_COLLATE : 1 ))
+
+samtools collate -u -O -@ "${T_COLLATE}" --reference "${REF_FASTA}" "${IN_CRAM}" "${TMP_PREFIX}" | \
+samtools fastq -@ "${T_FASTQ}" --reference "${REF_FASTA}" \
     -1 "${OUT_R1}" \
     -2 "${OUT_R2}" \
     -0 /dev/null \
