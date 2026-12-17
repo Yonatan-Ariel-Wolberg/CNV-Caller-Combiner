@@ -163,3 +163,5 @@ sbatch/run_ddd_africa_*.sbatch
 !tests/fixtures/smoke_test/sexinfo.tsv
 !tests/fixtures/smoke_test/vcfs/
 !tests/fixtures/smoke_test/vcfs/*.vcf
+# Local institutional AnnotSV database symlink
+annotsv_db

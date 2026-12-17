@@ -77,7 +77,7 @@ def find_overlapped_probe_indices(probes_by_chrom, intervals):
     return overlapped
 
 def main():
-    probes_bed = "/dataG/ddd/data/resources/canoes/probes_sanger.bed"
+    probes_bed = "/path/to/references/ddd/data/resources/canoes/probes_sanger.bed"
     results_dir = "./results"
     
     print("Loading probes...")
@@ -89,7 +89,7 @@ def main():
         probes_by_chrom[chrom] = (sorted_probes, [p[1] for p in sorted_probes])
         
     # Load first 10 samples from the sample list file
-    sample_list_path = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/sample.list"
+    sample_list_path = "/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/sample.list"
     samples = []
     if os.path.exists(sample_list_path):
         with open(sample_list_path, 'r') as fh:
@@ -161,7 +161,7 @@ def main():
     print(markdown_table)
     
     # Save the output to a markdown report
-    output_report = "/spaces/ywolberg/cnv_caller_combiner_results_20260819/breakdown_report.md"
+    output_report = "/path/to/workspace/cnv_caller_combiner_results_20260819/breakdown_report.md"
     os.makedirs(os.path.dirname(output_report), exist_ok=True)
     
     with open(output_report, 'w') as f:

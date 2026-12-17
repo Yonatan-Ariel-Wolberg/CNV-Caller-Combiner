@@ -24,12 +24,14 @@ import argparse
 import sqlite3
 import pandas as pd
 
+# Default path to the master combinatorial benchmark SQLite database.
 DEFAULT_DB = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "data",
     "cnv_benchmark_manifest.sqlite",
 )
 
+# Whitelist of allowed target tables so dynamically interpolated table names stay safe.
 ALLOWED_TABLES = frozenset({"manifest", "evaluation_grid"})
 
 
@@ -38,6 +40,8 @@ def _escape_like(val):
     return str(val).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 def main():
+    """Parse CLI filter flags, execute a read-only SQLite query, and print or export matching rows."""
+    # Define structured filter options for both manifest and stratified evaluation_grid tables.
     parser = argparse.ArgumentParser(description="Query CNV Benchmark Combinatorial Database")
     parser.add_argument("--db", default=DEFAULT_DB, help="Path to SQLite database")
     parser.add_argument("--grid", action="store_true", help="Query the 83,808-row 'evaluation_grid' table instead of 'manifest'")
@@ -57,20 +61,25 @@ def main():
 
     args = parser.parse_args()
 
+    # Abort early if the requested SQLite database file does not exist on disk.
     if not os.path.exists(args.db):
         print(f"Error: Database not found at {args.db}", file=sys.stderr)
         sys.exit(1)
 
     conn = sqlite3.connect(args.db)
     try:
+        # Enforce read-only mode at the SQLite connection level even for arbitrary --sql queries.
         conn.execute("PRAGMA query_only = ON")
+        # Auto-select evaluation_grid whenever grid-only filters (--cnv-type or --size) are supplied.
         table_name = "evaluation_grid" if args.grid or args.cnv_type or args.size else "manifest"
         if table_name not in ALLOWED_TABLES:
             raise ValueError(f"Unsupported table name: {table_name}")
 
         if args.sql:
+            # Execute user-supplied raw SQL under PRAGMA query_only protection.
             df = pd.read_sql_query(args.sql, conn)
         else:
+            # Build a fully parameterised WHERE clause to prevent SQL injection from CLI arguments.
             conditions = []
             params = []
             if args.suite:
@@ -91,6 +100,7 @@ def main():
             if args.min_k is not None:
                 conditions.append("Min_K = ?")
                 params.append(int(args.min_k))
+            # Escape LIKE wildcards before performing substring matching on caller names.
             if args.caller:
                 conditions.append("Callers LIKE ? ESCAPE '\\'")
                 params.append(f"%{_escape_like(args.caller)}%")
@@ -100,17 +110,21 @@ def main():
             if args.cnv_type:
                 conditions.append("CNV_Type = ?")
                 params.append(args.cnv_type)
+            # Use prefix matching on Size_Stratum so short labels like 'Small' match 'Small (<10 kb)'.
             if args.size:
                 conditions.append("Size_Stratum LIKE ? ESCAPE '\\'")
                 params.append(f"{_escape_like(args.size)}%")
 
+            # Assemble and execute the bounded SELECT statement.
             where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
             query = f"SELECT * FROM {table_name}{where_clause} LIMIT ?"
             params.append(max(0, int(args.limit)))
             df = pd.read_sql_query(query, conn, params=tuple(params))
     finally:
+        # Always close the SQLite handle cleanly even if a query error is raised.
         conn.close()
 
+    # Export to TSV/CSV when --out is given; otherwise render a full-width terminal table.
     if args.out:
         sep = "\t" if args.out.endswith(".tsv") else ","
         df.to_csv(args.out, sep=sep, index=False)

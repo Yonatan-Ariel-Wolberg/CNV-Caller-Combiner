@@ -268,7 +268,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Track 15-stage dual-resolution workflow attrition with invariant verification."
     )
-    parser.add_argument("--results-dir", default="/spaces/ywolberg/qc-gated-cnv-combiner/control/balanced_truvari")
+    parser.add_argument("--results-dir", default="/path/to/workspace/qc-gated-cnv-combiner/control/balanced_truvari")
     parser.add_argument("--output-md", default=None, help="Path to write markdown table")
     parser.add_argument("--output-json", default=None, help="Path to write JSON data")
     args = parser.parse_args()

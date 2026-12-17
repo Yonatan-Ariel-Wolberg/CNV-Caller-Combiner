@@ -14,12 +14,12 @@ nextflow.enable.dsl=2
  *                unifies per-sample features with the Stage 9 cohort VCF into DuckDB/SQLite/Parquet.
  *   - Stage 12 : CatBoost Classifier Training (GroupKFold CV when `--truth_labels` is provided).
  *   - Stage 13 : CatBoost in silico Validation & Inference (`RUN_CATBOOST_PREDICT`, supporting
- *                both Pathway B [ML -> IAF] and Pathway A [IAF -> ML], plus frozen diagnostic
+ *                both Pathway CatBoost [ML -> IAF] and Pathway IAF [IAF -> ML], plus frozen diagnostic
  *                models via `--catboost_pretrained_model`).
  *
  * Exports:
  *   - PHASE4_FEATURES_AND_DB : Stages 10-11 (reused identically by continuous and standalone modes).
- *   - PHASE4_CATBOOST        : Stages 12-13 (reused identically by Pathway B, Pathway A, and `--workflow predict`).
+ *   - PHASE4_CATBOOST        : Stages 12-13 (reused identically by Pathway CatBoost, Pathway IAF, and `--workflow predict`).
  * =================================================================================================
  */
 
@@ -28,6 +28,13 @@ include { FEATURE_EXTRACTION }            from '../modules/ml/modules-feature-ex
 include { BUILD_COHORT_FEATURE_DATABASE } from '../modules/ml/modules-cohort-database.nf'
 include { RUN_CATBOOST_PREDICT }          from '../modules/ml/modules-predict.nf'
 
+/**
+ * Part 1, Phase 4 feature-engineering subworkflow (Stages 10-11).
+ * Assembles per-sample biophysical, coverage, alignment, and caller-concordance inputs
+ * for post-Stage-8 refined CNV calls, extracts the multidimensional feature TSVs, and
+ * builds the unified cohort feature database (DuckDB / SQLite / Parquet) when cohort
+ * merging is active.
+ */
 workflow PHASE4_FEATURES_AND_DB {
     take:
         ch_refined_intrasample  // [ sample_id, refined_vcf ]
@@ -39,6 +46,7 @@ workflow PHASE4_FEATURES_AND_DB {
         merger_mode             // 'truvari' | 'survivor'
 
     main:
+        // Resolve optional cohort-wide auxiliary tracks (global BAM fallback, FASTA, targets, mappability)
         def bam_f      = params.get('bam_file', false) ? file(params.bam_file) : []
         def fasta_path = WorkflowUtils.resolveParam(params, 'ref')
         def fasta_f    = fasta_path ? file(fasta_path) : []
@@ -47,10 +55,12 @@ workflow PHASE4_FEATURES_AND_DB {
         def map_path   = params.get('mappability', params.get('mappability_file', false))
         def map_f      = map_path ? file(map_path) : []
 
+        // Project samplesheet alignments to [sample_id, bam] for left-outer join with merged VCFs
         def ch_persample_bam = ch_samplesheet_bams.map { id, bam, bai -> [id, bam] }
         def feature_inputs_ch
 
         if (merger_mode == 'truvari') {
+            // Truvari mode: join collapsed member VCFs (MatchId provenance) + optional coverage & BAM tracks
             feature_inputs_ch = ch_refined_intrasample
                 .join(ch_collapsed_vcf, remainder: true)
                 .join(grouped_vcfs)
@@ -70,6 +80,7 @@ workflow PHASE4_FEATURES_AND_DB {
                      sample_bam, fasta_f, bed_f, map_f, cov_file]
                 }
         } else {
+            // SURVIVOR mode: collapsed_vcf slot is empty; SUPP_VEC provenance is read from the union VCF
             feature_inputs_ch = ch_refined_intrasample
                 .join(grouped_vcfs)
                 .join(ch_coverage_cnn, remainder: true)
@@ -93,6 +104,7 @@ workflow PHASE4_FEATURES_AND_DB {
 
         // Stage 11: Cohort-Level Feature Database Construction (DuckDB / SQLite / Parquet)
         if (!params.get('skip_cohort_merge', false)) {
+            // Stage reference FASTA and probe BED alongside all per-sample feature tables
             def ch_ref_fasta_db = WorkflowUtils.resolveParam(params, 'ref') ? file(WorkflowUtils.resolveParam(params, 'ref')) : []
             def ch_target_bed_db = WorkflowUtils.resolveParam(params, 'probes_bed') ? file(WorkflowUtils.resolveParam(params, 'probes_bed')) : []
             BUILD_COHORT_FEATURE_DATABASE(
@@ -107,18 +119,26 @@ workflow PHASE4_FEATURES_AND_DB {
         features_tsv = FEATURE_EXTRACTION.out.features_tsv
 }
 
+/**
+ * Part 1, Phase 4 CatBoost training and in silico validation subworkflow (Stages 12-13).
+ * Trains a GroupKFold cross-validated CatBoost classifier when truth labels/BED are supplied,
+ * or executes frozen-model diagnostic inference when `--catboost_pretrained_model` is provided,
+ * filtering false positives across the supplied cohort or per-sample VCF callsets.
+ */
 workflow PHASE4_CATBOOST {
     take:
         features_tsv_list   // collected list of *_features.tsv files
         vcfs_for_ml         // collected list of cohort or per-sample VCFs to score
 
     main:
+        // Determine whether supervised training or pretrained inference inputs are configured
         def has_truth_labels  = WorkflowUtils.isParamSet(params, 'truth_labels')
         def has_truth_bed     = WorkflowUtils.isParamSet(params, 'truth_bed')
         def truth_source_path = has_truth_labels ? params.truth_labels : (has_truth_bed ? params.truth_bed : null)
         def has_pretrained_cb = WorkflowUtils.isParamSet(params, 'catboost_pretrained_model')
         def run_catboost      = !params.skip_ml_training && (truth_source_path != null || has_pretrained_cb)
 
+        // Default to empty output channels when ML triage is bypassed
         ch_predicted = Channel.empty()
         ch_model     = Channel.empty()
         ch_scored    = Channel.empty()
@@ -127,11 +147,13 @@ workflow PHASE4_CATBOOST {
         if (!run_catboost) {
             log.info "[Phase 4 | Stages 12-13] Skipping CatBoost classifier (skip_ml_training=${params.skip_ml_training}, truth_labels=${has_truth_labels}, truth_bed=${has_truth_bed}, catboost_pretrained_model=${has_pretrained_cb})."
         } else {
+            // Stage optional truth labels, probe BED, and sample-ID crosswalk map into CatBoost runner
             def ch_truth  = Channel.value(truth_source_path ? file(truth_source_path) : [])
             def probes_p  = WorkflowUtils.resolveParam(params, 'probes_bed')
             def ch_probes = Channel.value(probes_p ? file(probes_p) : [])
             def map_f     = (params.get('map_file', false) && file(params.map_file).exists()) ? file(params.map_file) : []
 
+            // Execute CatBoost GroupKFold training / OOF validation or zero-shot pretrained scoring
             RUN_CATBOOST_PREDICT(
                 features_tsv_list,
                 vcfs_for_ml,

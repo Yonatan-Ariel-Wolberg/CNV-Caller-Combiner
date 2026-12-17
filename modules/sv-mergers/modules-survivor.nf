@@ -36,6 +36,13 @@ outdir = file(params.outdir, type: 'dir')
 // PROCESSES FOR SURVIVOR
 // =====================================================================================
 
+/**
+ * Merges per-caller CNV VCFs for a single sample using `SURVIVOR merge` in both union mode
+ * (k >= 1) and consensus intersection mode (k >= 2). Copies inputs into local working files,
+ * drops uncalled/reference records, and normalises haploid genotypes to copy-number-consistent
+ * diploid genotypes (`0/1` vs `1/1`) so staged symlinks are never mutated in-place.
+ * Emits: `raw_union_vcf`, `raw_intersection_vcf`, and pass-through `input_vcfs`.
+ */
 process RUN_SURVIVOR_MERGE {
     tag "${sample_id}"
     label 'survivor'
@@ -50,20 +57,24 @@ process RUN_SURVIVOR_MERGE {
     tuple val(sample_id), path(vcfs), emit: input_vcfs
 
     script:
+    // Resolve maximum breakpoint distance (bp) and minimum SV span (bp) from pipeline parameters
     def max_dist    = params.get('survivor_intra_distance', params.get('survivor_max_dist', 1000))
     def min_sv_size = params.get('survivor_min_sv_size', 50)
     """
     set -euo pipefail
+    # Build an explicit file manifest of normalised uncompressed per-caller VCFs for SURVIVOR
     list_file="${sample_id}_vcfs.list"
     rm -f "\$list_file"
     idx=0
 
     # Write normalised inputs to fresh local files (norm_*) so staged symlinks are NEVER mutated in-place
     for vcf in ${vcfs}; do
+        # Skip index sidecars staged alongside BGZF-compressed VCFs
         [[ "\$vcf" == *.tbi || "\$vcf" == *.csi ]] && continue
         idx=\$((idx + 1))
         fname=\$(basename "\$vcf" .gz)
         norm_out="norm_\${idx}_\${fname}"
+        # Decompress .gz inputs because SURVIVOR expects plain-text VCFs
         if [[ "\$vcf" == *.gz ]]; then
             gunzip -c "\$vcf" > "\${norm_out}.raw"
         else
@@ -136,12 +147,19 @@ process RUN_SURVIVOR_MERGE {
     """
 }
 
+/**
+ * Decorates raw SURVIVOR union and intersection VCFs with caller provenance (`FORMAT/TOOLS`,
+ * `FORMAT/CONCORDANCE`, normalised and raw per-caller quality scores), compresses to BGZF,
+ * and tabix-indexes both deliverables via `bin/annotate_intra_merged_vcf.py`.
+ * Emits: `union_vcf`, `union_tbi`, `intersection_vcf`, `intersection_tbi`, and raw SURVIVOR VCFs.
+ */
 process BGZIP_INDEX_SURVIVOR {
     tag "${sample_id}"
     label 'pysam'
     publishDir "${outdir}/out_SURVIVOR/${sample_id}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
+    // Sample ID paired with raw union VCF, raw intersection VCF, and original per-caller VCFs
     tuple val(sample_id), path(raw_union_vcf), path(raw_intersection_vcf), path(vcfs)
 
     output:
@@ -153,9 +171,11 @@ process BGZIP_INDEX_SURVIVOR {
     path("${sample_id}_survivor_intersection.vcf")
 
     script:
+    // Use the same breakpoint tolerance used during SURVIVOR merging when matching partner calls
     def max_dist = params.get('survivor_intra_distance', params.get('survivor_max_dist', 1000))
     """
     set -euo pipefail
+    # Build a comma-separated list of per-caller VCF inputs (excluding tabix/CSI indices)
     tool_vcfs_str=""
     for v in ${vcfs}; do
         [[ "\$v" == *.tbi || "\$v" == *.csi ]] && continue
@@ -168,6 +188,7 @@ process BGZIP_INDEX_SURVIVOR {
 
     # annotate_intra_merged_vcf.py pre-loads per-caller VCFs sequentially in memory
     # (zero .tbi dependency) and matches partners by SVTYPE + reciprocal overlap / proximity.
+    # Annotate, BGZF-compress, and index the k >= 1 union VCF
     python3 ${projectDir}/bin/annotate_intra_merged_vcf.py \\
         --input-vcf "${raw_union_vcf}" \\
         --output-vcf "${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz" \\
@@ -176,10 +197,12 @@ process BGZIP_INDEX_SURVIVOR {
         --merger-mode survivor \\
         --max-dist ${max_dist}
 
+    # Ensure the raw union VCF is present under its expected publish name
     if [ "${raw_union_vcf}" != "${sample_id}_survivor_union.vcf" ]; then
         cp "${raw_union_vcf}" "${sample_id}_survivor_union.vcf"
     fi
 
+    # Annotate, BGZF-compress, and index the k >= 2 consensus intersection VCF
     python3 ${projectDir}/bin/annotate_intra_merged_vcf.py \\
         --input-vcf "${raw_intersection_vcf}" \\
         --output-vcf "${sample_id}.intra-sample-merged-intersection.quality-normalised.quality-filtered.raw.cnv.vcf.gz" \\
@@ -188,6 +211,7 @@ process BGZIP_INDEX_SURVIVOR {
         --merger-mode survivor \\
         --max-dist ${max_dist}
 
+    # Ensure the raw intersection VCF is present under its expected publish name
     if [ "${raw_intersection_vcf}" != "${sample_id}_survivor_intersection.vcf" ]; then
         cp "${raw_intersection_vcf}" "${sample_id}_survivor_intersection.vcf"
     fi
@@ -198,13 +222,19 @@ process BGZIP_INDEX_SURVIVOR {
 // SUB-WORKFLOW TO CHAIN THE PROCESSES TOGETHER
 // =====================================================================================
 
+/**
+ * Intra-sample SURVIVOR subworkflow: merges per-sample caller VCFs into union and
+ * intersection callsets, then joins and annotates them with caller provenance and indices.
+ */
 workflow SURVIVOR {
     take:
         grouped_vcfs
 
     main:
+        // Fail loudly if upstream callers emitted zero sample VCF groups
         grouped_vcfs.ifEmpty { error "SURVIVOR received no VCF groups. Check that callers have produced VCF output." }
         RUN_SURVIVOR_MERGE(grouped_vcfs)
+        // Re-pair each sample's union VCF, intersection VCF, and source caller VCFs before annotation
         def paired_survivor = RUN_SURVIVOR_MERGE.out.raw_union_vcf
             .join(RUN_SURVIVOR_MERGE.out.raw_intersection_vcf)
             .join(RUN_SURVIVOR_MERGE.out.input_vcfs)

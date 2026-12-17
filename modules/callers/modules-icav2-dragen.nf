@@ -47,6 +47,11 @@ outdir = file(params.outdir, type: 'dir')
 
 // Inspired by a workflow by Reagan Cannell @ https://github.com/SBIMB/ica-elwazi/tree/main/nextflow_workflows/cram_input_dragen_ica_workflow
 
+/**
+ * Step 1: Idempotently stage each sample's CRAM/BAM and index file into the ICAv2 cloud project.
+ * Checks for existing complete cloud objects, deletes PARTIAL/DELETED remnants, retries transient
+ * network failures, and validates canonical `fil.<alnum>` object IDs before emitting manifest lines.
+ */
 process UPLOAD_CRAM_FILES {
     debug true
     tag "$sampleId"
@@ -74,22 +79,27 @@ process UPLOAD_CRAM_FILES {
     #!/bin/bash
     set -euo pipefail
 
+    # Stagger concurrent cloud uploads with 0-14 s jitter to prevent ICAv2 API rate-limit bursts
     sleep \$((RANDOM % 15))
     : > data_upload.txt
 
+    # Strip any CLI warning banners preceding the JSON response body
     clean_json() { sed -n '/^{/,\$p'; }
 
+    # Reuse an existing healthy ICAv2 file ID or perform a timeout-guarded fresh upload
     get_or_upload_file() {
         local fpath=\$1
         local folder=\$2
         local pid=\$3
         local fname=\$(basename "\$fpath")
 
+        # Query exact filename match inside the target ICAv2 staging folder
         local list_raw=\$(icav2 projectdata list --project-id "\$pid" --parent-folder "\$folder" --file-name "\$fname" --match-mode EXACT -o json 2>&1 || true)
         local existing_id=\$(echo "\$list_raw" | clean_json | jq -r --arg n "\$fname" '.items[]? | select((.details.name // .name) == \$n) | .id // empty' 2>/dev/null | head -n 1 | tr -d '\\r[:space:]' || true)
         local existing_status=\$(echo "\$list_raw" | clean_json | jq -r --arg n "\$fname" '.items[]? | select((.details.name // .name) == \$n) | (.details.status // .status // empty)' 2>/dev/null | head -n 1 | tr -d '\\r[:space:]' || true)
 
         if [[ "\$existing_id" =~ ^fil\\.[a-zA-Z0-9]+\$ ]]; then
+            # Purge partial/deleted cloud artifacts; otherwise confirm object availability and reuse ID
             if [ "\$existing_status" = "PARTIAL" ] || [ "\$existing_status" = "DELETED" ]; then
                 echo "[DRAGEN UPLOAD] Removing incomplete/deleted existing object \$existing_id (status=\$existing_status) for \$fname" >&2
                 icav2 projectdata delete "\$existing_id" --project-id "\$pid" >/dev/null 2>&1 || true
@@ -104,6 +114,7 @@ process UPLOAD_CRAM_FILES {
             fi
         fi
 
+        # Dereference staged symlink and upload under a 1-hour walltime guard
         local real_fpath=\$(realpath "\$fpath")
         local rc=0
         local upload_raw
@@ -113,6 +124,7 @@ process UPLOAD_CRAM_FILES {
             return 1
         fi
 
+        # Parse newly created ICAv2 file ID from JSON (with regex fallback) and enforce strict format
         local new_id=\$(echo "\$upload_raw" | clean_json | jq -r '.id // empty' 2>/dev/null | tr -d '\\r[:space:]' || true)
         if [ -z "\$new_id" ] || [ "\$new_id" = "null" ]; then
             new_id=\$(echo "\$upload_raw" | grep -oE 'fil\\.[a-zA-Z0-9]+' | head -n 1 | tr -d '\\r[:space:]' || true)
@@ -126,6 +138,7 @@ process UPLOAD_CRAM_FILES {
         echo "\$new_id"
     }
 
+    # Upload both primary alignment and companion index file, then record ICAv2 IDs
     CRAM_ID=\$(get_or_upload_file "${cram_file}" "${uploadPath}" "${projectId}")
     CRAI_ID=\$(get_or_upload_file "${crai_file}" "${uploadPath}" "${projectId}")
 
@@ -140,6 +153,10 @@ process UPLOAD_CRAM_FILES {
     """
 }
 
+/**
+ * Step 2: Append static pre-staged ICAv2 reference asset IDs (DRAGEN multigenome hash table,
+ * capture target BED, and CRAM reference FASTA) to the aggregated upload manifest.
+ */
 process GET_STATIC_FILES {
     debug true
     tag "Validating Static Files"
@@ -162,6 +179,7 @@ process GET_STATIC_FILES {
     """
     #!/bin/bash
     set -euo pipefail
+    # Append immutable cloud reference, target BED, and CRAM FASTA file IDs to manifest
     cat ${dataFile} > data_static.txt
     echo "${refCode}:${refId}" >> data_static.txt
     echo "${bedCode}:${bedId}" >> data_static.txt
@@ -169,6 +187,10 @@ process GET_STATIC_FILES {
     """
 }
 
+/**
+ * Step 3: Poll ICAv2 projectdata status using unpaginated listing (`--max-items 0`) until
+ * every uploaded CRAM/CRAI object ID transitions to AVAILABLE, failing fast on FAILED/DELETED.
+ */
 process CHECK_FILE_STATUS {
     debug true
     tag "Checking Folder Status"
@@ -246,6 +268,10 @@ process CHECK_FILE_STATUS {
     """
 }
 
+/**
+ * Step 4: Submit the ICAv2 DRAGEN Germline Enrichment v4.4.6 batch analysis with in-run Panel
+ * of Normals (>= 5 samples), GC-bias correction, CNV + Manta-derived SV calling, and QC reporting.
+ */
 process START_ANALYSIS_BATCH {
     debug true
     tag "Launch Batch Analysis"
@@ -285,6 +311,7 @@ process START_ANALYSIS_BATCH {
     fi
     echo "Sample count: \$sample_count (minimum 5 satisfied for in-run panel of normals)"
 
+    # Parse static reference asset IDs and deduplicated CSV lists of uploaded CRAM/CRAI IDs
     ref_id=\$(grep '^${refCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
     bed_id=\$(grep '^${bedCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
     cram_ref_id=\$(grep '^${cramRefCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
@@ -294,6 +321,7 @@ process START_ANALYSIS_BATCH {
 
     user_ref="${userRefPrefix}-batch"
 
+    # Launch DRAGEN v4.4.6 FPGA batch with in-run PoN, GC correction, CNV, and SV calling enabled
     rc=0
     analysis_response_raw=\$(icav2 projectpipelines start nextflow ${pipelineId} \\
         --project-id ${projectId} \\
@@ -326,6 +354,7 @@ process START_ANALYSIS_BATCH {
         exit 1
     fi
 
+    # Extract cloud analysis UUID and persist metadata for downstream polling and cleanup
     analysis_id=\$(echo "\$analysis_response_raw" | clean_json | jq -r ".id // empty" 2>/dev/null | tr -d '\\r[:space:]' || true)
 
     if [ -z "\${analysis_id}" ] || [ "\${analysis_id}" = "null" ]; then
@@ -339,6 +368,10 @@ process START_ANALYSIS_BATCH {
     """
 }
 
+/**
+ * Step 5: Poll ICAv2 cloud analysis state until SUCCEEDED, tolerating transient API errors
+ * while terminating non-zero on FAILED, FAILED_FINAL, ABORTED, TIMED_OUT, or polling timeout.
+ */
 process CHECK_ANALYSIS_STATUS {
     debug true
     tag "Monitor Analysis"
@@ -362,12 +395,14 @@ process CHECK_ANALYSIS_STATUS {
 
     clean_json() { sed -n '/^{/,\$p'; }
 
+    # Recover submitted ICAv2 analysis UUID from the launch manifest
     analysis_id=\$(grep '^analysisId:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
     if [ -z "\${analysis_id}" ]; then
         echo "[DRAGEN ERROR] Missing analysisId in ${dataFile}." >&2
         exit 1
     fi
 
+    # Poll cloud job status at configured interval up to analysisStatusCheckLimit attempts
     check_count=0
     while true; do
         ((check_count+=1))
@@ -379,6 +414,7 @@ process CHECK_ANALYSIS_STATUS {
             status=\$(echo "\${status_raw}" | clean_json | jq -r ".status // empty" 2>/dev/null | tr -d '\\r[:space:]' || true)
         fi
 
+        # Distinguish transient REST glitches from terminal SUCCEEDED or failure states
         if [ -z "\${status}" ]; then
             echo "[DRAGEN WARNING] Transient API error polling analysis \${analysis_id} (attempt \${check_count}/${limit}, rc=\${rc}). Retrying..." >&2
         elif [ "\${status}" = "SUCCEEDED" ]; then
@@ -402,6 +438,10 @@ process CHECK_ANALYSIS_STATUS {
     """
 }
 
+/**
+ * Step 6: Download completed DRAGEN outputs into an analysis-scoped workdir, optionally mirror
+ * raw outputs to `localDownloadPath`, and stage CNV and SV VCFs cleanly via Nextflow channels.
+ */
 process DOWNLOAD_ANALYSIS_OUTPUT {
     debug true
     tag "Download Output"
@@ -426,6 +466,7 @@ process DOWNLOAD_ANALYSIS_OUTPUT {
 
     clean_json() { sed -n '/^{/,\$p'; }
 
+    # Guard against downloading outputs from any non-SUCCEEDED analysis manifest
     status=\$(grep '^analysisStatus:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
     analysis_id=\$(grep '^analysisId:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
 
@@ -434,6 +475,7 @@ process DOWNLOAD_ANALYSIS_OUTPUT {
         exit 1
     fi
 
+    # Resolve root ICAv2 output folder ID for the completed DRAGEN run
     output_raw=\$(icav2 projectanalyses output "\${analysis_id}" --project-id "${projectId}" -o json 2>&1)
     folder_id=\$(echo "\${output_raw}" | clean_json | jq -r ".items[0].data[0].dataId // empty" 2>/dev/null | tr -d '\\r[:space:]' || true)
 
@@ -469,6 +511,7 @@ process DOWNLOAD_ANALYSIS_OUTPUT {
         sv_count=\$((sv_count + 1))
     done < <(find "\${run_dl_dir}" -type f -name "*.sv.vcf.gz" ! -name "*.cnv.vcf.gz" | LC_ALL=C sort)
 
+    # Assert at least one CNV callset was downloaded before flagging cloud storage for cleanup
     if [ "\$cnv_count" -eq 0 ]; then
         echo "[DRAGEN ERROR] Downloaded output folder \${folder_id} contained 0 *.cnv.vcf.gz files." >&2
         exit 1
@@ -480,6 +523,10 @@ process DOWNLOAD_ANALYSIS_OUTPUT {
     """
 }
 
+/**
+ * Step 7: Best-effort cloud cleanup deleting staged CRAM/CRAI objects and the cloud output
+ * folder from ICAv2 after local retrieval succeeds (`errorStrategy 'ignore'`).
+ */
 process DELETE_DATA {
     debug true
     tag "Cleanup"
@@ -499,6 +546,7 @@ process DELETE_DATA {
     def craiCode = params.cramIndexAnalysisDataCode
     """
     #!/bin/bash
+    # Purge transient ICAv2 uploads and output folder only when download completed cleanly
     delete_flag=\$(grep '^deleteData:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]')
     if [ "\$delete_flag" = "true" ]; then
         for id in \$(grep '^${cramCode}:' ${dataFile} | cut -f2- -d: | tr -d '\\r[:space:]'); do
@@ -519,6 +567,12 @@ process DELETE_DATA {
 // SUB-WORKFLOW TO CHAIN THE PROCESSES TOGETHER
 // =====================================================================================
 
+/**
+ * End-to-end Illumina ICAv2 DRAGEN Germline Enrichment v4.4.6 cloud subworkflow.
+ * Enforces a synchronous >= 5 sample PoN barrier prior to cloud upload, orchestrates upload,
+ * availability polling, FPGA batch calling, status monitoring, run-scoped download, cloud
+ * cleanup, and centralized BGZF/tabix/INFO-TOOL standardisation for both CNV and SV callsets.
+ */
 workflow DRAGEN {
     take:
     cram_ch  // channel: tuple(sampleId, [cram_file, crai_file])

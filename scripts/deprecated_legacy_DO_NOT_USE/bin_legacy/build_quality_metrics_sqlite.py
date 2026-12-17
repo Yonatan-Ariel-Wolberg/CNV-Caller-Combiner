@@ -3,9 +3,9 @@
 build_quality_metrics_sqlite.py
 
 Builds two dedicated SQLite databases for individual CNV and SV caller quality metrics:
-  1. /home/ywolberg/CNV-Caller-Combiner/data/cnv_caller_quality_metrics.sqlite
+  1. /path/to/CNV-Caller-Combiner/data/cnv_caller_quality_metrics.sqlite
      Callers: CANOES, CLAMMS, CNVkit, ExomeDepth, GATK-gCNV, XHMM, DRAGEN Germline CNV
-  2. /home/ywolberg/CNV-Caller-Combiner/data/sv_caller_quality_metrics.sqlite
+  2. /path/to/CNV-Caller-Combiner/data/sv_caller_quality_metrics.sqlite
      Callers: SvABA, DRAGEN Germline SV
 
 Strict Anonymization Guarantee:
@@ -22,16 +22,16 @@ import re
 import pandas as pd
 import numpy as np
 
-CNV_DB_PATH = "/home/ywolberg/CNV-Caller-Combiner/data/cnv_caller_quality_metrics.sqlite"
-SV_DB_PATH = "/home/ywolberg/CNV-Caller-Combiner/data/sv_caller_quality_metrics.sqlite"
+CNV_DB_PATH = "/path/to/CNV-Caller-Combiner/data/cnv_caller_quality_metrics.sqlite"
+SV_DB_PATH = "/path/to/CNV-Caller-Combiner/data/sv_caller_quality_metrics.sqlite"
 
-CALLSET_BASE = "/spaces/ywolberg/qc-gated-cnv-combiner/control/balanced_truvari"
+CALLSET_BASE = "/path/to/workspace/qc-gated-cnv-combiner/control/balanced_truvari"
 COMP_DIR = os.path.join(CALLSET_BASE, "evaluate-results/comparative")
 QA_BASE = os.path.join(CALLSET_BASE, "callset_quality_assessments")
 
-DRAGEN_CNV_CSV = "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/results_e2e_comparison/Control/cohort_merged/DDD_Cohort_Rare_CNVs.csv"
+DRAGEN_CNV_CSV = "/path/to/external_dragen_eval/ddd-test/100x-ddduk-run/filter-merge-freq/results_e2e_comparison/Control/cohort_merged/DDD_Cohort_Rare_CNVs.csv"
 SVABA_DIR = os.path.join(CALLSET_BASE, "out_SVABA")
-DRAGEN_SV_DIR = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/control/dragen_germline_enrichment_v4-4-6_ddd-uk-batch-3264cf37-6594-4c0c-b283-6beecac654cf"
+DRAGEN_SV_DIR = "/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/control/dragen_germline_enrichment_v4-4-6_ddd-uk-batch-EXAMPLE_BATCH_UUID"
 
 
 def build_deterministic_sample_map():

@@ -1,0 +1,67 @@
+# ==============================================================================
+# Apptainer/Singularity Definition File: strvctvre.def
+# Description: Self-contained StrVCTVRE v1.10 (Sharo et al., AJHG 2022) + pysam
+#              container for population-frequency-agnostic exonic SV scoring.
+# Build:
+#   apptainer build --fakeroot ywolberg-cnv-caller-combiner-strvctvre-1.10.img \
+#       containers/strvctvre.def
+# ==============================================================================
+
+Bootstrap: docker
+From: mambaorg/micromamba:1.5.8
+
+%labels
+    Author Yonatan Ariel Wolberg
+    Version 1.10
+    StrVCTVRE_Commit d84b33a8bfed33873c105b534c25f0f5f9ce8ecc
+    Description Self-contained StrVCTVRE v1.10 + pysam + bedtools for CNV-Caller-Combiner
+
+%environment
+    export PATH="/opt/conda/bin:/usr/local/bin:/opt/StrVCTVRE:${PATH}"
+    export LANG=C.UTF-8
+    export LC_ALL=C.UTF-8
+    export PYTHONUNBUFFERED=1
+    export PYTHONDONTWRITEBYTECODE=1
+    export STRVCTVRE_HOME="/opt/StrVCTVRE"
+
+%post
+    set -eu
+    export MAMBA_ROOT_PREFIX=/opt/conda
+    export PATH="/opt/conda/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
+    apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl git procps \
+    && rm -rf /var/lib/apt/lists/*
+
+    micromamba install -y -n base -c conda-forge -c bioconda \
+        python=3.8 \
+        numpy=1.21.6 \
+        pandas=1.3.5 \
+        scipy=1.7.3 \
+        scikit-learn=1.0.2 \
+        joblib=1.1.1 \
+        bedtools=2.30.0 \
+        pybedtools=0.9.0 \
+        cyvcf2 \
+        pybigwig \
+        pysam
+    micromamba clean --all --yes
+    chmod -R a+rX /opt/conda
+
+    git clone https://github.com/andrewSharo/StrVCTVRE.git /opt/StrVCTVRE
+    cd /opt/StrVCTVRE
+    git checkout --detach d84b33a8bfed33873c105b534c25f0f5f9ce8ecc
+    rm -rf /opt/StrVCTVRE/.git
+    chmod -R a+rX /opt/StrVCTVRE
+
+    printf '#!/bin/sh\nexec /opt/conda/bin/python3 /opt/StrVCTVRE/StrVCTVRE.py "$@"\n' > /usr/local/bin/strvctvre
+    chmod 0755 /usr/local/bin/strvctvre
+    mkdir -p /work
+    chmod 0755 /work
+
+%test
+    export PATH="/opt/conda/bin:/usr/local/bin:/opt/StrVCTVRE:${PATH}"
+    python3 -c "import numpy, pandas, scipy, sklearn, joblib, pybedtools, cyvcf2, pyBigWig, pysam; joblib.load('/opt/StrVCTVRE/data/rfTrainedAllChromsPy3.joblib'); print('StrVCTVRE RF model & runtime verified!')"
+    strvctvre -h >/dev/null
+
+%runscript
+    exec /usr/local/bin/strvctvre "$@"

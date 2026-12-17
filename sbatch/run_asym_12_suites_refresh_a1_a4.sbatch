@@ -18,8 +18,8 @@
 # =============================================================================
 
 #SBATCH --job-name=asym-refresh-a1-a4
-#SBATCH --output=/spaces/ywolberg/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.out
-#SBATCH --error=/spaces/ywolberg/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.err
+#SBATCH --output=/path/to/workspace/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.out
+#SBATCH --error=/path/to/workspace/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.err
 #SBATCH --partition=batch
 #SBATCH --time=72:00:00
 #SBATCH --cpus-per-task=4
@@ -57,8 +57,8 @@ fi
 # -----------------------------------------------------------------------------
 # Base Directories & Cache Setup (Shared with 7880737 for -resume Cache Reuse)
 # -----------------------------------------------------------------------------
-BASE_OUTDIR="/spaces/ywolberg/asymmetric-penalised-12-suites-90samples"
-WORKDIR="/spaces/ywolberg/asymmetric-penalised-12-suites-90samples/work"
+BASE_OUTDIR="/path/to/workspace/asymmetric-penalised-12-suites-90samples"
+WORKDIR="/path/to/workspace/asymmetric-penalised-12-suites-90samples/work"
 CACHE_DIR="${HOME}/.apptainer/cache"
 ARCHIVE_DIR="${BASE_OUTDIR}/archive_pre_waves_abc_7802387_$(date +%Y%m%d_%H%M%S)"
 
@@ -73,26 +73,26 @@ export NXF_ANSI_LOG=false
 # HPC Environment Modules & Virtual Environment
 # -----------------------------------------------------------------------------
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
-if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
-    source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+if [ -f "${CNV_VENV_DIR:-$PWD/test_env}/bin/activate" ]; then
+    source ${CNV_VENV_DIR:-$PWD/test_env}/bin/activate
 fi
 
-cd /home/ywolberg/CNV-Caller-Combiner
+cd /path/to/CNV-Caller-Combiner
 
 # Clean orphaned Nextflow LevelDB locks & stale Apptainer pull locks/partials safely (self-job aware; never clobbers sibling runs)
-python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --include-cache --cache-dir "${CACHE_DIR}" || true
+python3 /path/to/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --include-cache --cache-dir "${CACHE_DIR}" || true
 # Atomically sync any verified SIF images present in mirror /spaces/$USER/nxf_cache into ${CACHE_DIR}
 if [ -d "/spaces/${USER}/nxf_cache" ]; then
-    python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py cache-sync --src "/spaces/${USER}/nxf_cache" --dst "${CACHE_DIR}" || true
+    python3 /path/to/CNV-Caller-Combiner/bin/nxf_lock_manager.py cache-sync --src "/spaces/${USER}/nxf_cache" --dst "${CACHE_DIR}" || true
 fi
 
 # -----------------------------------------------------------------------------
 # Input Samplesheet & Asymmetric Reference Configuration (All 90 Exomes)
 # -----------------------------------------------------------------------------
-BAM_SAMPLESHEET="/spaces/ywolberg/2-test-cnv-caller-combiner/samplesheet_bams.tsv"
-PENALTIES_TSV="/home/ywolberg/CNV-Caller-Combiner/data/sample_qc_penalties.tsv"
-CERTIFIED_SAMPLES="/home/ywolberg/CNV-Caller-Combiner/data/certified_reference_samples.txt"
-CONSENSUS_BED="/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
+BAM_SAMPLESHEET="/path/to/workspace/2-test-cnv-caller-combiner/samplesheet_bams.tsv"
+PENALTIES_TSV="/path/to/CNV-Caller-Combiner/data/sample_qc_penalties.tsv"
+CERTIFIED_SAMPLES="/path/to/CNV-Caller-Combiner/data/certified_reference_samples.txt"
+CONSENSUS_BED="/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
 
 if [ ! -f "${PENALTIES_TSV}" ] || [ ! -f "${CERTIFIED_SAMPLES}" ]; then
     echo "ERROR: Missing penalties or certified reference samples file." >&2
@@ -155,7 +155,7 @@ refresh_suite() {
     echo " Output: ${suite_path}"
     echo " Start: $(date)"
     echo "=========================================================================="
-    python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --include-cache --cache-dir "${CACHE_DIR}" || true
+    python3 /path/to/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --include-cache --cache-dir "${CACHE_DIR}" || true
 
     nextflow run cnv-caller-combiner.nf \
       -profile "wits,medium,${profile}" \
@@ -174,18 +174,18 @@ refresh_suite() {
       -resume
 
     # Re-render empirical quality and performance reports
-    if [ -f "/home/ywolberg/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py" ]; then
-        python3 /home/ywolberg/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py \
+    if [ -f "/path/to/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py" ]; then
+        python3 /path/to/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py \
           --results-dir "${suite_path}" || true
     fi
 
     # Live-ingest refreshed empirical metrics into SQLite manifest
-    if [ -f "/home/ywolberg/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py" ]; then
-        python3 /home/ywolberg/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py \
+    if [ -f "/path/to/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py" ]; then
+        python3 /path/to/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py \
           --suite-dir "${suite_path}" \
           --suite-code "${phase_name%%:*}" \
           --qc-mode "Cohort QC Penalised" \
-          --db "/home/ywolberg/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite" || true
+          --db "/path/to/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite" || true
     fi
 
     # Mark suite as refreshed under post-Waves-A-C codebase

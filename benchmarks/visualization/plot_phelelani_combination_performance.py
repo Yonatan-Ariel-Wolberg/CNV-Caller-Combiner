@@ -16,15 +16,18 @@
 #   Supports quick validation comparisons.
 # =============================================================================
 
+"""Plot 3-panel Sensitivity, Precision, and F2-Score comparisons for published caller combinations."""
+
 import os
 import pandas as pd
+# Select the headless Agg backend before importing pyplot so HPC compute nodes render cleanly.
 import matplotlib
 matplotlib.use('Agg') # Headless run
 import matplotlib.pyplot as plt
 import seaborn as sns
 import numpy as np
 
-# Set standard plotting style config
+# Configure publication-ready Seaborn theme and readable axis typography across all panels.
 sns.set_theme(style="whitegrid")
 plt.rcParams.update({
     'font.size': 11,
@@ -40,14 +43,16 @@ def main():
     Loads combination metrics from the validation run, formats metric columns,
     and plots bar charts comparing Union and Intersection performance metrics.
     """
+    # Verify that the precomputed caller-combination metrics CSV exists before loading.
     csv_path = "results_e2e_comparison/phelelani_caller_combinations_metrics.csv"
     if not os.path.exists(csv_path):
         print(f"Error: CSV file not found at {csv_path}")
         return
 
+    # Load benchmark metrics comparing Union and Intersection caller-combination rules.
     df = pd.read_csv(csv_path)
     
-    # Convert sensitivity and precision to percentages for plotting
+    # Convert sensitivity and precision proportions into 0-100 percentage scales for display.
     df["Sensitivity_Pct"] = df["Sensitivity"] * 100
     df["Precision_Pct"] = df["Precision"] * 100
     
@@ -57,9 +62,10 @@ def main():
     ylabels = ["Sensitivity (%)", "Precision (%)", "F2-Score"]
     titles = ["A. Sensitivity (Recall)", "B. Precision (PPV)", "C. F2-Score"]
     
-    # Establish a color scheme matching Union vs Intersection logics
+    # Establish a high-contrast colour scheme distinguishing Union vs Intersection logic.
     colors = {"Union": "#D56C5B", "Intersection": "#4682B4"}
     
+    # Render grouped vertical bar charts for each metric panel with legible x-axis labels.
     for idx, metric in enumerate(metrics):
         ax = axes[idx]
         sns.barplot(
@@ -72,6 +78,7 @@ def main():
             edgecolor="black",
             linewidth=1
         )
+        # Apply consistent panel titles, bold axis labels, subtle dashed gridlines, and legend styling.
         ax.set_title(titles[idx], fontweight="bold", pad=12)
         ax.set_ylabel(ylabels[idx], fontweight="bold")
         ax.set_xlabel("Caller Combination", fontweight="bold")
@@ -79,11 +86,12 @@ def main():
         ax.grid(True, linestyle="--", alpha=0.7)
         ax.legend(title="Combination Logic")
         
-        # Annotate bars with numeric labels
+        # Annotate every bar edge with its exact formatted percentage or F2-Score value.
         for container in ax.containers:
             fmt = "%.3f" if metric == "F_beta" else "%.1f%%"
             ax.bar_label(container, fmt=fmt, label_type='edge', padding=3, fontsize=9, weight="semibold")
             
+    # Finalise subplot spacing and export a 300-DPI PNG artefact for report inclusion.
     plt.tight_layout()
     output_png = "results_e2e_comparison/phelelani_caller_combinations_performance.png"
     plt.savefig(output_png, dpi=300)

@@ -39,14 +39,14 @@ fi
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7
 
 # Python Environment Activation (needed for evaluation scripts inside e2e)
-source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+source ${CNV_VENV_DIR:-$PWD/test_env}/bin/activate
 
 export NXF_ANSI_LOG=false
 
 # Clean stale locks in the work directory if any
-find /home/ywolberg/cnv-caller-combiner-results/first-test/work/ -name "LOCK" -delete 2>/dev/null || true
+find /path/to/home/cnv-caller-combiner-results/first-test/work/ -name "LOCK" -delete 2>/dev/null || true
 
-cd /home/ywolberg/CNV-Caller-Combiner
+cd /path/to/CNV-Caller-Combiner
 
 # =====================================================================
 # 1. Run the consensus workflows (with AnnotSV 3.5.10 auto-download)
@@ -55,48 +55,48 @@ echo "Running SURVIVOR Control consensus..."
 nextflow run cnv-caller-combiner.nf \
   -profile medium \
   --workflow survivor \
-  --canoes_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/canoes \
-  --clamms_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/clamms \
-  --xhmm_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/xhmm \
-  --cnvkit_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/cnvkit \
-  --gcnv_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/gcnv \
-  --outdir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_survivor_control \
+  --canoes_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/canoes \
+  --clamms_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/clamms \
+  --xhmm_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/xhmm \
+  --cnvkit_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/cnvkit \
+  --gcnv_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/gcnv \
+  --outdir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_survivor_control \
   -resume
 
 echo "Running Truvari Control consensus..."
 nextflow run cnv-caller-combiner.nf \
   -profile medium \
   --workflow truvari \
-  --canoes_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/canoes \
-  --clamms_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/clamms \
-  --xhmm_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/xhmm \
-  --cnvkit_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/cnvkit \
-  --gcnv_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/gcnv \
-  --outdir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_truvari_control \
+  --canoes_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/canoes \
+  --clamms_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/clamms \
+  --xhmm_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/xhmm \
+  --cnvkit_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/cnvkit \
+  --gcnv_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Control/gcnv \
+  --outdir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_truvari_control \
   -resume
 
 echo "Running SURVIVOR Mosdepth consensus..."
 nextflow run cnv-caller-combiner.nf \
   -profile medium \
   --workflow survivor \
-  --canoes_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/canoes \
-  --clamms_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/clamms \
-  --xhmm_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/xhmm \
-  --cnvkit_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/cnvkit \
-  --gcnv_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/gcnv \
-  --outdir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_survivor_mosdepth \
+  --canoes_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/canoes \
+  --clamms_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/clamms \
+  --xhmm_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/xhmm \
+  --cnvkit_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/cnvkit \
+  --gcnv_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/gcnv \
+  --outdir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_survivor_mosdepth \
   -resume
 
 echo "Running Truvari Mosdepth consensus..."
 nextflow run cnv-caller-combiner.nf \
   -profile medium \
   --workflow truvari \
-  --canoes_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/canoes \
-  --clamms_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/clamms \
-  --xhmm_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/xhmm \
-  --cnvkit_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/cnvkit \
-  --gcnv_dir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/gcnv \
-  --outdir /home/ywolberg/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_truvari_mosdepth \
+  --canoes_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/canoes \
+  --clamms_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/clamms \
+  --xhmm_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/xhmm \
+  --cnvkit_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/cnvkit \
+  --gcnv_dir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_inputs/Mosdepth/gcnv \
+  --outdir /path/to/home/cnv-caller-combiner-results/first-test/CNV-Caller-Combiner-results/consensus_truvari_mosdepth \
   -resume
 
 # =====================================================================

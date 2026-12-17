@@ -42,12 +42,14 @@ nextflow.enable.dsl=2
 include { BGZIP_SORT_INDEX_TUPLE_VCF as BGZIP_SORT_INDEX_VCF } from '../common/bgzip-sort-index.nf'
 outdir = file(params.outdir, type: 'dir')
 
-// Helper: compute safe Java heap (-Xmx) from SLURM/Nextflow task.memory with headroom
+// Helper: compute safe Java heap (-Xmx) at 80% of SLURM/Nextflow task.memory so native
+// Python/Theano ADVI arrays inside the GATK container retain 20% cgroup memory headroom.
 def gatk_mem_gb(task_mem, int default_gb) {
     return task_mem ? Math.max(2, (task_mem.toGiga() * 0.80).toInteger()) : default_gb
 }
 
-// Process to generate ploidy priors (supports both UCSC chrX/chrY and Ensembl X/Y, strictly positive priors)
+// Stage 1a: Build strictly positive Dirichlet contig ploidy priors (CN0..CN3) from the reference .fai.
+// Supports both UCSC (chrX/chrY) and Ensembl (X/Y) naming so Bayesian ploidy never hits log(0) singularities.
 process GENERATE_PLOIDY_PRIORS {
     tag "Ploidy_Priors"
     label 'gatk'
@@ -61,6 +63,7 @@ process GENERATE_PLOIDY_PRIORS {
 
     script:
     """
+    # Emit strictly positive CN0..CN3 prior probabilities for autosomes (CN2=0.97), X (CN1/2=0.49), and Y (CN0/1=0.495)
     awk -v OFS="\\t" '
     BEGIN {
         print "CONTIG_NAME", "PLOIDY_PRIOR_0", "PLOIDY_PRIOR_1", "PLOIDY_PRIOR_2", "PLOIDY_PRIOR_3";
@@ -78,7 +81,7 @@ process GENERATE_PLOIDY_PRIORS {
     """
 }
 
-// Process to preprocess intervals
+// Stage 1b: Pad capture targets and merge overlapping bins into a canonical GATK interval_list
 process PREPROCESS_INTERVALS {
     tag "Preprocess_Intervals"
     label 'gatk'
@@ -96,6 +99,7 @@ process PREPROCESS_INTERVALS {
     script:
     def mem = gatk_mem_gb(task.memory, 4)
     """
+    # Apply symmetric target padding and bin-length rules (bin-length=0 preserves exonic targets intact)
     gatk --java-options "-Xmx${mem}g" PreprocessIntervals \\
         -R ${fasta} \\
         -L ${targets} \\
@@ -106,7 +110,7 @@ process PREPROCESS_INTERVALS {
     """
 }
 
-// Process to annotate intervals
+// Stage 1c: Annotate preprocessed intervals with GC-content covariates for hierarchical bias modelling
 process ANNOTATE_INTERVALS {
     tag "Annotate_Intervals"
     label 'gatk'
@@ -123,12 +127,13 @@ process ANNOTATE_INTERVALS {
     script:
     def mem = gatk_mem_gb(task.memory, 4)
     """
+    # Compute explicit per-interval GC fraction table consumed by FilterIntervals and GermlineCNVCaller
     gatk --java-options "-Xmx${mem}g" AnnotateIntervals \\
         -L ${intervals} -R ${fasta} -imr OVERLAPPING_ONLY -O annotated.tsv
     """
 }
 
-// Process to collect read counts (safely handles both BAM/.bai and CRAM/.crai without mutating upstream symlinks)
+// Stage 1d: Collect per-sample interval read counts into HDF5 format (BAM/.bai and CRAM/.crai safe)
 process COLLECT_READ_COUNTS {
     tag "$sample_id"
     label 'gatk'
@@ -146,6 +151,7 @@ process COLLECT_READ_COUNTS {
     script:
     def mem = gatk_mem_gb(task.memory, 4)
     """
+    # Determine expected HTSJDK sibling index path (.crai for CRAM, .bai for BAM)
     real_idx=\$(readlink -f "${index}" 2>/dev/null || echo "${index}")
     case "${reads}" in
         *.cram) idx_target="${reads}.crai" ;;
@@ -161,6 +167,7 @@ process COLLECT_READ_COUNTS {
     fi
     touch "\$idx_target"
 
+    # Extract compressed HDF5 per-interval read counts across all preprocessed capture regions
     gatk --java-options "-Xmx${mem}g -Djava.io.tmpdir=\$PWD" \\
         CollectReadCounts \\
         -L ${intervals} -R ${fasta} -I ${reads} \\
@@ -169,7 +176,7 @@ process COLLECT_READ_COUNTS {
     """
 }
 
-// Process to filter intervals
+// Stage 2a (COHORT): Filter extreme-GC, zero-count, and hyper-variable intervals across reference controls
 process FILTER_INTERVALS {
     tag "Filter_Intervals"
     label 'gatk'
@@ -188,6 +195,7 @@ process FILTER_INTERVALS {
     def mem = gatk_mem_gb(task.memory, 16)
     def counts_list = (counts instanceof List ? counts : [counts]).collect { it.toString() }.join('\n')
     """
+    # Materialise ordered HDF5 manifest and filter intervals strictly on reference cohort depth distributions
     printf '%s\\n' "${counts_list}" > counts_files.list
     gatk --java-options "-Xmx${mem}g" FilterIntervals \\
         -L ${intervals} \\
@@ -198,7 +206,8 @@ process FILTER_INTERVALS {
     """
 }
 
-// Process to determine ploidy for the cohort
+// Stage 2b (COHORT): Jointly fit the Bayesian contig-ploidy model and infer baseline karyotypes
+// Emits both ploidy-calls (for COHORT CNV calling) and reusable ploidy-model (for CASE projection).
 process DETERMINE_PLOIDY_COHORT {
     tag "Determine_Ploidy"
     label 'gatk'
@@ -218,6 +227,7 @@ process DETERMINE_PLOIDY_COHORT {
     def mem = gatk_mem_gb(task.memory, 16)
     def counts_list = (counts instanceof List ? counts : [counts]).collect { it.toString() }.join('\n')
     """
+    # Run hierarchical Bayesian contig-ploidy inference across all filtered reference intervals
     printf '%s\\n' "${counts_list}" > counts_files.list
     gatk --java-options "-Xmx${mem}g" DetermineGermlineContigPloidy \\
         -L ${intervals} \\
@@ -229,7 +239,8 @@ process DETERMINE_PLOIDY_COHORT {
     """
 }
 
-// Process to scatter intervals
+// Stage 2c (COHORT): Partition filtered intervals into fixed-size shards (params.scatter_count)
+// Sharding bounds per-task ADVI memory and unlocks embarrassingly parallel SLURM execution.
 process SCATTER_INTERVALS {
     tag "Scatter_Intervals"
     label 'gatk'
@@ -243,6 +254,7 @@ process SCATTER_INTERVALS {
     script:
     def mem = gatk_mem_gb(task.memory, 4)
     """
+    # Split filtered interval list into independent shards of params.scatter_count targets each
     gatk --java-options "-Xmx${mem}g" IntervalListTools \\
         --INPUT ${intervals} \\
         --SUBDIVISION_MODE INTERVAL_COUNT \\
@@ -251,7 +263,9 @@ process SCATTER_INTERVALS {
     """
 }
 
-// Process germline CNV calling for the cohort (Broad production WES defaults, overridable via params.gcnv_*)
+// Stage 2d (COHORT): Fit sharded hierarchical Bayesian CNV models across certified control samples.
+// Uses Broad production WES ADVI/HMM hyperparameters (overridable via params.gcnv_*) and emits
+// both per-shard posterior calls and frozen *-model directories reusable for CASE-mode projection.
 process GERMLINE_CNV_CALLER_COHORT {
     tag "${shard_prefix}"
     label 'gatk'
@@ -269,6 +283,7 @@ process GERMLINE_CNV_CALLER_COHORT {
     path "${shard_prefix}-model", emit: model
 
     script:
+    // Resolve JVM heap cap, ordered reference HDF5 manifest, and Broad WES Bayesian model priors
     def mem = gatk_mem_gb(task.memory, 16)
     def counts_list = (counts instanceof List ? counts : [counts]).collect { it.toString() }.join('\n')
     def class_coh   = (params.gcnv_class_coherence_length != null ? params.gcnv_class_coherence_length : 10000.0)
@@ -279,6 +294,7 @@ process GERMLINE_CNV_CALLER_COHORT {
     def bias_sd     = (params.gcnv_log_mean_bias_sd       != null ? params.gcnv_log_mean_bias_sd       : 0.1)
     def sensitivity_params = "--class-coherence-length ${class_coh} --cnv-coherence-length ${cnv_coh} --enable-bias-factors ${enable_bias} --interval-psi-scale ${int_psi} --log-mean-bias-standard-deviation ${bias_sd} --sample-psi-scale ${smp_psi}"
     """
+    # Jointly train shard-level latent bias factors and infer integer CN posteriors in COHORT mode
     printf '%s\\n' "${counts_list}" > counts_files.list
     gatk --java-options "-Xmx${mem}g" GermlineCNVCaller \\
         --run-mode COHORT \\
@@ -293,7 +309,8 @@ process GERMLINE_CNV_CALLER_COHORT {
     """
 }
 
-// Process to post-process CNV calls for individual COHORT samples and normalize segments VCF to VCFv4.2 alt-only records
+// Stage 2e (COHORT): Stitch all call/model shards for one COHORT sample (by --sample-index)
+// and normalise raw genotyped segments into alt-only VCFv4.2 records with signed INFO/SVLEN.
 process POSTPROCESS_CALLS {
     tag "$sample_id"
     label 'gatk'
@@ -312,6 +329,7 @@ process POSTPROCESS_CALLS {
     path "${sample_id}.denoised_copy_ratios.tsv", emit: denoised_copy_ratios
 
     script:
+    // Deterministically sort call and model shard paths so shard order pairs 1-to-1 across runs
     def mem = gatk_mem_gb(task.memory, 8)
     def sort_shards = { shards -> (shards instanceof List ? shards : [shards]).sort { a, b -> a.name <=> b.name } }
     def sorted_call_shards  = sort_shards(call_shards)
@@ -327,6 +345,7 @@ process POSTPROCESS_CALLS {
         fi
     done
 
+    # Stitch all scattered shard calls and models into genome-wide segments, intervals, and denoised copy ratios
     gatk --java-options "-Xmx${mem}g" PostprocessGermlineCNVCalls \\
         ${call_args} \\
         ${model_args} \\
@@ -422,7 +441,8 @@ process POSTPROCESS_CALLS {
 }
 
 
-// Process to enforce sample-specific sex priors by dereferencing upstream symlinks before mutating copies
+// Stage 2b-fix (COHORT): Enforce sample-specific sex priors on a dereferenced copy of ploidy-calls.
+// Patches chrX/chrY ploidy (XY: 1/1; XX: 2/0; Phred Q=999) without mutating cached Nextflow workdirs.
 process ENFORCE_SEX_METADATA {
     tag "Enforce_Sex_Metadata"
     label 'gatk'
@@ -439,15 +459,18 @@ process ENFORCE_SEX_METADATA {
     script:
     def sample_list_str = sorted_samples.join(" ")
     """
+    # Deep-copy staged ploidy directory so sed patches never touch upstream Nextflow workdir symlinks
     echo "Deep-copying original ploidy calls (dereferencing Nextflow symlinks)..."
     cp -rL ${ploidy_calls} corrected-calls
     chmod -R u+w corrected-calls
 
+    # Retain purely inferred Bayesian contig ploidies whenever no sexinfo metadata file is supplied
     if [ ! -f "${sexinfo}" ] || [ "${sexinfo.name}" = "NO_SEXINFO_FILE" ]; then
         echo "No sexinfo file provided or found. Bypassing metadata sex priors enforcement."
         exit 0
     fi
 
+    # Map each sexinfo SampleID to its zero-based alphabetical index matching GATK sample_<idx> folders
     echo "Using sexinfo file: ${sexinfo}"
     samples_array=( ${sample_list_str} )
 
@@ -455,6 +478,7 @@ process ENFORCE_SEX_METADATA {
         sample_id=\$(echo "\$sample_id" | tr -d '\\r' | xargs)
         raw_sex=\$(echo "\$raw_sex" | tr -d '\\r' | xargs | tr '[:lower:]' '[:upper:]')
 
+        # Skip blank lines, comment lines, and common TSV header tokens
         if [ -z "\$sample_id" ] || [[ "\$sample_id" == '#'* ]]; then
             continue
         fi
@@ -462,12 +486,14 @@ process ENFORCE_SEX_METADATA {
             sample|sample_id|sampleid|id|iid) continue ;;
         esac
 
+        # Canonicalise biological sex encodings to M, F, or indeterminate U
         case "\$raw_sex" in
             M|MALE|1|XY)   sex="M" ;;
             F|FEMALE|2|XX) sex="F" ;;
             *)             sex="U" ;;
         esac
 
+        # Locate matching zero-based index in the alphabetically ordered reference cohort
         sample_idx=-1
         for i in "\${!samples_array[@]}"; do
             if [ "\${samples_array[\$i]}" = "\$sample_id" ]; then
@@ -481,6 +507,7 @@ process ENFORCE_SEX_METADATA {
             continue
         fi
 
+        # Override allosomal ploidy (XY: X=1,Y=1; XX: X=2,Y=0; GQ=999) when sex is known
         tsv_file="corrected-calls/sample_\${sample_idx}/contig_ploidy.tsv"
         if [ -f "\$tsv_file" ]; then
             echo "Correcting ploidy calls for sample \$sample_id (index \$sample_idx) to sex \$sex"
@@ -500,7 +527,8 @@ process ENFORCE_SEX_METADATA {
     """
 }
 
-// Asymmetric CASE-mode ploidy projection for non-reference query samples
+// Stage 3a (CASE): One-way Bayesian contig-ploidy projection for a single query sample against a
+// frozen COHORT ploidy-model (supports both asymmetric query partitions and N=1 pretrained runs).
 process DETERMINE_PLOIDY_CASE {
     tag "$sample_id"
     label 'gatk'
@@ -516,12 +544,14 @@ process DETERMINE_PLOIDY_CASE {
     script:
     def mem = gatk_mem_gb(task.memory, 8)
     """
+    # Project query read counts onto the frozen COHORT ploidy-model without mutating reference parameters
     gatk --java-options "-Xmx${mem}g" DetermineGermlineContigPloidy \\
         --model ${ploidy_model} \\
         -I ${counts_hdf5} \\
         --output . \\
         --output-prefix ${sample_id}_ploidy
 
+    # Optionally enforce curated biological sex metadata on the single projected query sample (sample_0)
     if [ -f "${sexinfo}" ] && [ "${sexinfo.name}" != "NO_SEXINFO_FILE" ]; then
         raw_sex=\$(awk -v s="${sample_id}" '{ gsub(/\\r\$/, ""); if (\$0 ~ /^[[:space:]]*#/ || NF < 2) next; if (\$1 == s) { print toupper(\$2); exit } }' "${sexinfo}")
         case "\$raw_sex" in
@@ -543,7 +573,8 @@ process DETERMINE_PLOIDY_CASE {
     """
 }
 
-// Asymmetric CASE-mode CNV calling for non-reference query samples against frozen COHORT shard models
+// Stage 3b (CASE): Project one query sample against a single frozen COHORT interval shard model.
+// Runs independently per (sample_id, shard_prefix) pair without retraining shard bias posteriors.
 process GERMLINE_CNV_CALLER_CASE {
     tag "${sample_id}_${shard_prefix}"
     label 'gatk'
@@ -565,6 +596,7 @@ process GERMLINE_CNV_CALLER_CASE {
     // --num-gc-bins, --gc-curve-standard-deviation); those are frozen inside --model.
     def sensitivity_params = "--cnv-coherence-length ${cnv_coh} --sample-psi-scale ${smp_psi}"
     """
+    # Infer per-shard integer CN posteriors for this query sample against the frozen COHORT model shard
     gatk --java-options "-Xmx${mem}g" GermlineCNVCaller \\
         --run-mode CASE \\
         -I ${counts_hdf5} \\
@@ -576,7 +608,8 @@ process GERMLINE_CNV_CALLER_CASE {
     """
 }
 
-// Post-process CASE-mode calls for a single query sample (sample-index 0) and normalize segments VCF
+// Stage 3c (CASE): Stitch all CASE-mode call shards for one query sample (--sample-index 0)
+// against the frozen model shards and normalise raw segments to alt-only single-ALT VCFv4.2.
 process POSTPROCESS_CALLS_CASE {
     tag "$sample_id"
     label 'gatk'
@@ -593,6 +626,7 @@ process POSTPROCESS_CALLS_CASE {
     path "${sample_id}.denoised_copy_ratios.tsv", emit: denoised_copy_ratios
 
     script:
+    // Sort call and model shards identically by directory name before passing paired flags to GATK
     def mem = gatk_mem_gb(task.memory, 8)
     def sort_shards = { shards -> (shards instanceof List ? shards : [shards]).sort { a, b -> a.name <=> b.name } }
     def sorted_call_shards  = sort_shards(call_shards)
@@ -600,6 +634,7 @@ process POSTPROCESS_CALLS_CASE {
     def call_args  = sorted_call_shards .collect { c -> "--calls-shard-path ${c}" }.join(" \\\n        ")
     def model_args = sorted_model_shards.collect { m -> "--model-shard-path ${m}" }.join(" \\\n        ")
     """
+    # Dynamically detect allosomal contigs (chrX/X/chrY/Y) present in the sequence dictionary
     allosomal_args=""
     for contig in chrX X chrY Y; do
         if awk -v c="SN:\${contig}" '\$1 == "@SQ" { for (i=2; i<=NF; i++) if (\$i == c) { found=1; exit } } END { exit !found }' "${dict}"; then
@@ -607,6 +642,7 @@ process POSTPROCESS_CALLS_CASE {
         fi
     done
 
+    # Stitch per-shard CASE calls (always --sample-index 0) into genome-wide segments and copy ratios
     gatk --java-options "-Xmx${mem}g" PostprocessGermlineCNVCalls \\
         ${call_args} \\
         ${model_args} \\
@@ -618,6 +654,8 @@ process POSTPROCESS_CALLS_CASE {
         --output-genotyped-intervals ${sample_id}.genotyped_intervals.vcf.gz \\
         --output-genotyped-segments ${sample_id}.raw.genotyped_segments.vcf.gz
 
+    # Strip diploid reference/no-call segments, resolve <DEL>,<DUP> multiallelics to single ALT,
+    # inject INFO/SVTYPE + signed INFO/SVLEN, and derive diploid GT from CN for downstream mergers
     gzip -dc ${sample_id}.raw.genotyped_segments.vcf.gz | awk '
     BEGIN { FS=OFS="\\t"; has_svtype=0; has_svlen=0; }
     /^##/ {
@@ -700,6 +738,13 @@ process POSTPROCESS_CALLS_CASE {
 // SUB-WORKFLOW TO CHAIN THE PROCESSES TOGETHER
 // =====================================================================================
 
+/**
+ * End-to-end GATK-gCNV subworkflow supporting three hierarchical Bayesian execution regimes:
+ *   1. Frozen pretrained CASE-only projection (`--gcnv_pretrained_model_dir`, supports N=1 singletons).
+ *   2. Asymmetric Reference-Query split (`--reference_samples` >= 2 controls trained in sharded COHORT
+ *      mode; remaining query probands projected one-way in CASE mode without perturbing the model).
+ *   3. Standard full-cohort sharded COHORT mode when no certified reference subset is specified.
+ */
 workflow GATK_GCNV {
     take:
     bam_ch      // channel: tuple(sample_id, reads, index)
@@ -728,6 +773,7 @@ workflow GATK_GCNV {
         fasta_ch, fai_ch, dict_ch
     )
 
+    // Detect optional sex metadata and pre-trained frozen ploidy/shard models
     def sexinfo_file = (params.get('sexinfo', '') && file(params.sexinfo).exists()) ? file(params.sexinfo) : file("NO_SEXINFO_FILE")
     def pretrained_dir_param = params.get('gcnv_pretrained_model_dir', '')
     def use_pretrained_models = pretrained_dir_param && file("${pretrained_dir_param}/ploidy-model").exists()
@@ -739,21 +785,25 @@ workflow GATK_GCNV {
         if (!pretrained_model_shards_list) {
             error "GATK_GCNV: --gcnv_pretrained_model_dir '${pretrained_dir_param}' contains ploidy-model but no '*-model' shard directories."
         }
+        // Key each frozen shard model directory by its shard prefix (e.g. temp_0001_of_0036)
         def pretrained_model_shards_keyed = Channel.fromList(pretrained_model_shards_list)
             .map { m -> tuple(m.name.replace('-model', ''), m) }
 
+        // Project every incoming sample onto the frozen ploidy-model (and patch sexinfo if given)
         DETERMINE_PLOIDY_CASE(
             COLLECT_READ_COUNTS.out.counts,
             pretrained_ploidy_ch,
             sexinfo_file
         )
 
+        // Fan out each sample across all frozen interval shard models in parallel
         case_caller_in_ch = COLLECT_READ_COUNTS.out.counts
             .join(DETERMINE_PLOIDY_CASE.out.ploidy_calls, by: 0, failOnMismatch: true)
             .combine(pretrained_model_shards_keyed)
 
         GERMLINE_CNV_CALLER_CASE(case_caller_in_ch)
 
+        // Gather all per-shard CASE calls per sample and stitch genome-wide segments
         case_post_in_ch = GERMLINE_CNV_CALLER_CASE.out.calls
             .groupTuple(by: 0)
             .join(DETERMINE_PLOIDY_CASE.out.ploidy_calls, by: 0, failOnMismatch: true)
@@ -774,6 +824,7 @@ workflow GATK_GCNV {
             ? (file(params.reference_samples).readLines().collect { it.trim() }.findAll { it } as Set)
             : ([] as Set)
 
+        // Sort samples alphabetically so zero-based GATK sample indices are deterministic across runs
         partitioned_ch = COLLECT_READ_COUNTS.out.counts
             .toSortedList { a, b -> a[0] <=> b[0] }
             .map { all_pairs ->
@@ -785,6 +836,7 @@ workflow GATK_GCNV {
                 return [refs: all_pairs, queries: []]
             }
 
+        // Extract ordered reference HDF5 paths, reference IDs, (index, id) pairs, and query stream
         sorted_counts_ch = partitioned_ch.map { p -> p.refs.collect { sid, hdf5 -> hdf5 } }
         sorted_ref_samples_ch = partitioned_ch.map { p -> p.refs.collect { sid, hdf5 -> sid } }
         indexed_ref_samples_ch = partitioned_ch.flatMap { p ->
@@ -843,6 +895,7 @@ workflow GATK_GCNV {
             sexinfo_file
         )
 
+        // Key trained COHORT shard models by prefix and fan out every query sample across all shards
         model_shards_keyed_ch = GERMLINE_CNV_CALLER_COHORT.out.model
             .map { m -> tuple(m.name.replace('-model', ''), m) }
 
@@ -852,6 +905,7 @@ workflow GATK_GCNV {
 
         GERMLINE_CNV_CALLER_CASE(case_caller_in_ch)
 
+        // Regroup all per-shard CASE calls per query sample and stitch genome-wide segments
         case_post_in_ch = GERMLINE_CNV_CALLER_CASE.out.calls
             .groupTuple(by: 0)
             .join(DETERMINE_PLOIDY_CASE.out.ploidy_calls, by: 0, failOnMismatch: true)
@@ -862,6 +916,7 @@ workflow GATK_GCNV {
             dict_ch
         )
 
+        // Combine COHORT reference VCFs and CASE-projected query VCFs into a unified output stream
         all_final_vcfs_ch = POSTPROCESS_CALLS.out.final_vcf.mix(POSTPROCESS_CALLS_CASE.out.final_vcf)
         all_intervals_vcfs_ch = POSTPROCESS_CALLS.out.intervals_vcf.mix(POSTPROCESS_CALLS_CASE.out.intervals_vcf)
     }

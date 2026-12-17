@@ -59,7 +59,7 @@ def main():
         'Specificity': (spec_truv_mos, spec_truv_ctl, spec_surv_mos, spec_surv_ctl, "progression_specificity.png")
     }
 
-    output_dir = "/spaces/ywolberg/cnv_caller_combiner_results_20260819"
+    output_dir = "/path/to/workspace/cnv_caller_combiner_results_20260819"
     artifact_dir = "benchmarks/output"
     
     for metric_name, (tm, tc, sm, sc, filename) in metrics_data.items():

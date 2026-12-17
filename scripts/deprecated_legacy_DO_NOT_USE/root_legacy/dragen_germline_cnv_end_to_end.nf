@@ -41,10 +41,10 @@ params.run_calling           = true  // Execute CNV calling on Illumina Connecte
 params.pass_percent          = 90    // Consensus threshold: regions covered in >= X% of samples
 
 // 2. Reference & Input Paths
-params.fasta                 = "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa"
+params.fasta                 = "/path/to/references/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa"
 params.fasta_fai             = "${params.fasta}.fai"
-params.standard_bed          = "/dataG/ddd/data/resources/canoes/probes_sanger.bed"
-params.cram_dir              = "/dataG/ddd/data/ega/4_ddd_truthset_aligned_2026_04_30/ega_truthset/crams"
+params.standard_bed          = "/path/to/references/ddd/data/resources/canoes/probes_sanger.bed"
+params.cram_dir              = "/path/to/references/ddd/data/ega/4_ddd_truthset_aligned_2026_04_30/ega_truthset/crams"
 
 // 3. ICAv2 Credentials & Configuration (required if params.run_calling = true)
 params.projectId             = ""
@@ -67,7 +67,7 @@ params.samplesPerNode                 = 8
 // 4. Pre-called VCF Fallback (used if params.run_calling = false)
 params.precalled_control_vcfs  = ""
 params.precalled_mosdepth_vcfs = ""
-params.precalculated_consensus_bed = "/home/ywolberg/dragen-germline-enrichment-v4-4-6/multiqc-filter-mosdepth/ddduk_karyotypic_consensus.bed"
+params.precalculated_consensus_bed = "/path/to/external_dragen_eval/multiqc-filter-mosdepth/ddduk_karyotypic_consensus.bed"
 
 // 5. Cohort Filtering & ACMG Annotations
 params.total_samples         = 90
@@ -77,7 +77,7 @@ params.annotsv_db            = ""
 
 // 6. Evaluator Paths
 params.map_file              = "sample_id.map"
-params.truth_bed             = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/hg38-ddduk-ega-cnv-truthset.bed"
+params.truth_bed             = "/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/hg38-ddduk-ega-cnv-truthset.bed"
 
 // Define dynamic repository and bin directory paths depending on script location
 def repoDir = file("${baseDir}/main.nf").exists() ? "${baseDir}" : (file("${baseDir}/../main.nf").exists() ? "${baseDir}/.." : "${baseDir}")

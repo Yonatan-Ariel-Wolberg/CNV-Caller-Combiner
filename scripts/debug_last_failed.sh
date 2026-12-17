@@ -9,12 +9,15 @@
 # Author/Context: CNV-Caller-Combiner Diagnostics & Monitoring Utilities
 # ==============================================================================
 
+# Enable strict error handling so unexpected shell failures halt cleanly.
 set -euo pipefail
 
+# Default locations for Nextflow's work tree, log file, and local debug staging folder.
 WORK_DIR="work"
 NF_LOG=".nextflow.log"
 DEBUG_DEST="debug_task"
 
+# Parse optional CLI overrides for work directory, log file, and replay destination.
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -w|--work-dir) WORK_DIR="$2"; shift 2 ;;
@@ -31,7 +34,7 @@ done
 task_dir=""
 exit_code=""
 
-# Fast path (<1s): parse the most recent failed task Work dir strictly inside 'Error executing process >' blocks
+# Fast path (<1s): extract the latest failed 'Work dir:' strictly inside Nextflow error blocks.
 if [ -f "${NF_LOG}" ]; then
     task_dir=$(awk '
         /Error executing process >/ { in_err = 1; next }
@@ -44,6 +47,7 @@ if [ -f "${NF_LOG}" ]; then
         }
         END { if (last_dir != "") print last_dir }
     ' "${NF_LOG}" 2>/dev/null || true)
+    # Discard stale or subsequently succeeded task directories so we fall back to scanning work/.
     if [ -n "${task_dir}" ]; then
         if [ ! -d "${task_dir}" ] || { [ ! -f "${task_dir}/.command.sh" ] && [ ! -f "${task_dir}/.exitcode" ]; }; then
             task_dir=""
@@ -56,13 +60,14 @@ if [ -f "${NF_LOG}" ]; then
     fi
 fi
 
-# Fallback path: scan WORK_DIR for newest non-zero .exitcode file
+# Fallback path: walk the two-level Nextflow hash tree for the newest non-zero .exitcode file.
 if [ -z "${task_dir}" ]; then
     if [ ! -d "${WORK_DIR}" ]; then
         echo "Error: Neither failed task in '${NF_LOG}' nor Nextflow work directory '${WORK_DIR}' was found." >&2
         exit 1
     fi
     echo "Scanning '${WORK_DIR}' for the most recent failed task..."
+    # Pair each non-zero .exitcode file with its modification epoch, then pick the most recent.
     failed_exitcode_file=$(find "${WORK_DIR}" -maxdepth 3 -name ".exitcode" -type f 2>/dev/null | while read -r f; do
         code=$(cat "$f" 2>/dev/null || echo "0")
         if [ "${code}" -ne 0 ] 2>/dev/null; then
@@ -70,6 +75,7 @@ if [ -z "${task_dir}" ]; then
         fi
     done | sort -nr | head -n 1 | cut -d' ' -f2- || true)
 
+    # Exit cleanly with status 0 when every completed task succeeded.
     if [ -z "${failed_exitcode_file}" ]; then
         echo "No failed tasks found in '${WORK_DIR}/' (all exit codes are 0)."
         exit 0
@@ -77,18 +83,21 @@ if [ -z "${task_dir}" ]; then
     task_dir=$(dirname "${failed_exitcode_file}")
 fi
 
+# Display the identified failing task directory and numeric exit status.
 exit_code=$(cat "${task_dir}/.exitcode" 2>/dev/null || echo "unknown")
 echo "=================================================="
 echo "Failed Task Directory : ${task_dir}"
 echo "Exit Code             : ${exit_code}"
 echo "=================================================="
 
+# Print the final 25 stderr lines for immediate root-cause inspection in the terminal.
 if [ -f "${task_dir}/.command.err" ]; then
     echo "--- Last 25 lines of .command.err ---"
     tail -n 25 "${task_dir}/.command.err"
     echo "-------------------------------------"
 fi
 
+# Stage Nextflow command scripts and logs into DEBUG_DEST and mark replay scripts executable.
 mkdir -p "${DEBUG_DEST}"
 for file in .command.sh .command.run .command.err .command.out .command.log .exitcode; do
     if [ -f "${task_dir}/${file}" ]; then
@@ -99,10 +108,12 @@ for file in .command.sh .command.run .command.err .command.out .command.log .exi
     fi
 done
 
+# Print copy-paste commands to replay either the inner script or the full Nextflow wrapper.
 echo "Task files copied to './${DEBUG_DEST}/'."
 echo "Replay interactively : CNV_DEBUG=1 bash -c 'cd ${DEBUG_DEST} && bash ./.command.sh'"
 echo "Replay full wrapper  : cd ${DEBUG_DEST} && bash ./.command.run"
 
+# Locate bin/diagnose_failure.py whether invoked from repo root or scripts/, then run it best-effort.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIAG_SCRIPT=""
 if [ -f "${SCRIPT_DIR}/../bin/diagnose_failure.py" ]; then

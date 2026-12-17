@@ -1,5 +1,5 @@
 {
   "workflow": "truvari",
-  "bind_paths": "/spaces,/dataG,/dataB/aux,/home/ywolberg,/dataG/ddd,/dataG/ddd-2023",
+  "bind_paths": "/spaces,/path/to/references,/path/to/aux,/path/to/home,/path/to/references/ddd,/path/to/references/ddd-2023",
   "outdir": "./results/truvari"
 }

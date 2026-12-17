@@ -1,0 +1,68 @@
+# ==============================================================================
+# Apptainer/Singularity Definition File: phen2gene.def
+# Policy Tier: Tier B (Standardised In-House Container: python:3.12.8-slim-bookworm)
+# Description: Self-contained Phen2Gene v1.2.3 (Zhao et al., NAR 2020) with
+#              bundled offline HPO2Gene KnowledgeBase (H2GKBs v1.1.0).
+# Build:
+#   apptainer build --fakeroot ywolberg-cnv-caller-combiner-phen2gene-1.2.3.img \
+#       containers/phen2gene.def
+# ==============================================================================
+
+Bootstrap: docker
+From: python:3.12.8-slim-bookworm
+
+%labels
+    Author Yonatan Ariel Wolberg
+    Version 1.2.3
+    Policy_Tier Tier_B_Standardised_InHouse
+    Base_Runtime python:3.12.8-slim-bookworm
+    Phen2Gene_Commit 47ab30af0751ff4d2060e9bf241c0a758cd0d7a3
+    Description Self-contained Phen2Gene + bundled offline H2GKB for CNV-Caller-Combiner
+
+%environment
+    export PATH="/usr/local/bin:/opt/Phen2Gene:${PATH}"
+    export LANG=C.UTF-8
+    export LC_ALL=C.UTF-8
+    export PYTHONUNBUFFERED=1
+    export PYTHONDONTWRITEBYTECODE=1
+    export PHEN2GENE_HOME="/opt/Phen2Gene"
+    export PHEN2GENE_KB="/opt/Phen2Gene/lib/H2GKBs"
+
+%post
+    set -eu
+    apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl git procps unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+    pip install --no-cache-dir \
+        numpy==1.26.4 \
+        pandas==2.2.3 \
+        scipy==1.13.1 \
+        networkx==3.3 \
+        matplotlib==3.8.4 \
+        seaborn==0.13.2
+
+    git clone https://github.com/WGLab/Phen2Gene.git /opt/Phen2Gene
+    cd /opt/Phen2Gene
+    git checkout --detach 47ab30af0751ff4d2060e9bf241c0a758cd0d7a3
+    rm -rf /opt/Phen2Gene/.git
+
+    mkdir -p /opt/Phen2Gene/lib/H2GKBs
+    curl -fsSL "https://github.com/WGLab/Phen2Gene/releases/download/1.1.0/H2GKBs.zip" -o /tmp/H2GKBs.zip
+    unzip -q /tmp/H2GKBs.zip -d /opt/Phen2Gene/lib/H2GKBs
+    rm -f /tmp/H2GKBs.zip
+    echo "/opt/Phen2Gene/lib/H2GKBs" > /opt/Phen2Gene/lib/h2gpath.config
+    chmod -R a+rX /opt/Phen2Gene
+
+    printf '#!/bin/sh\nexec python3 /opt/Phen2Gene/phen2gene.py "$@"\n' > /usr/local/bin/phen2gene
+    chmod 0755 /usr/local/bin/phen2gene
+    mkdir -p /workspace
+    chmod 0755 /workspace
+
+%test
+    phen2gene -h >/dev/null
+    test -f /opt/Phen2Gene/lib/h2gpath.config
+    python3 -c "import sys, numpy, pandas, scipy, networkx; assert sys.version_info[:2] == (3, 12); print('Phen2Gene Python 3.12 runtime & H2GKB verified!')"
+
+%runscript
+    exec /usr/local/bin/phen2gene "$@"

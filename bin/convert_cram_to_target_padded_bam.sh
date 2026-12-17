@@ -53,6 +53,8 @@ echo "Host Machine:    $(hostname)"
 echo "Start Timestamp: $(date)"
 echo "================================================================="
 
+# Abort slicing upon any forensic gate violation, remove partial output files and
+# temporary staging directories to prevent corrupt BAM propagation, and exit with status 1.
 abort_and_clean() {
     local gate="$1"
     local reason="$2"
@@ -94,6 +96,7 @@ safe_samtools_head() {
 
 export REF_PATH="${REF_FA}"
 TEMP_DIR="$(mktemp -d -t target_slice_XXXXXX)"
+# Remove temporary padded BED and intermediate BAM staging directory on script exit.
 cleanup() {
     rm -rf "${TEMP_DIR}"
 }

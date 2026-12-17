@@ -1,22 +1,38 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
+/**
+ * =================================================================================================
+ * MODULE: modules-svaba.nf (SvABA Local De Novo Assembly Structural Variant Caller)
+ * =================================================================================================
+ * Purpose:
+ *   Runs SvABA local string-graph de novo assembly in single-sample germline mode on exome
+ *   alignments to recover nucleotide-resolution structural variant breakends for downstream
+ *   consensus breakpoint refinement.
+ *
+ * Pipeline stages:
+ *   1. PREPARE_SVABA_TARGETS : Deterministic cohort-singleton process that strips BED headers,
+ *                              pads exome targets (+/-1,000 bp clamped to contig bounds), sorts,
+ *                              and merges adjacent intervals (<= 1,000 bp) once per run to avoid
+ *                              non-deterministic `.first()` cache-busting during Nextflow `-resume`.
+ *   2. SLICE_BAM_FOR_SVABA   : Performs a two-pass mate-preserving BAM slice using the merged
+ *                              target BED, retaining off-target discordant/split-read mate windows
+ *                              so local assembly preserves breakpoint-spanning read pairs while
+ *                              keeping disk I/O compact.
+ *   3. RUN_SVABA_ASSEMBLY    : Runs SvABA local assembly in single-sample germline mode (`-t` only),
+ *                              ensures all five BWA index files exist, and emits a valid VCFv4.2
+ *                              header-only file when zero SVs are detected.
+ *   4. BGZIP_SORT_INDEX_SV_TUPLE_VCF : Standardises, sorts, compresses, and tabix-indexes the
+ *                              resulting VCF (`*.svaba.sv.vcf.gz`).
+ * =================================================================================================
+ */
+
 include { BGZIP_SORT_INDEX_SV_TUPLE_VCF } from '../common/bgzip-sort-index.nf'
 
 /**
- * SVABA Structural Variant Caller Module
- *
- * 1. PREPARE_SVABA_TARGETS: Deterministic cohort-singleton process that strips BED headers, pads
- *    exome targets (+/-1000 bp clamped to reference contig lengths), sorts, and merges adjacent
- *    intervals (<= 1000 bp) once per run. Avoids non-deterministic `.first()` cache-busting on
- *    per-sample SLICE_BAM_FOR_SVABA outputs during Nextflow `-resume`.
- * 2. SLICE_BAM_FOR_SVABA: Runs a two-pass mate-preserving BAM slice using the singleton merged
- *    target BED, retaining off-target discordant/split mate windows so local assembly preserves
- *    breakpoint-spanning read pairs while keeping I/O compact.
- * 3. RUN_SVABA_ASSEMBLY: Runs SvABA local de novo string-graph assembly in single-sample
- *    germline mode (-t only; no invalid --germline flag), ensuring all 5 BWA index files exist
- *    and emitting a valid VCFv4.2 header-only file when 0 SVs are detected.
- * 4. Standardizes output with BGZIP_SORT_INDEX_SV_TUPLE_VCF to produce (*.svaba.sv.vcf.gz).
+ * Builds a single deterministic padded and merged target BED once per run so all samples
+ * share identical target windows and Nextflow `-resume` caches stay stable.
+ * Emits: merged_bed (`targets_merged.bed`).
  */
 process PREPARE_SVABA_TARGETS {
     tag "targets"
@@ -59,6 +75,12 @@ process PREPARE_SVABA_TARGETS {
     """
 }
 
+/**
+ * Extracts a compact, mate-preserving target BAM for one sample in two passes:
+ * first collecting off-target discordant and split-read (SA:Z) mate windows, then slicing
+ * the union of padded exome targets and mate windows so assembly retains full read pairs.
+ * Emits: sliced_bam tuple (sample_id, target BAM, BAI).
+ */
 process SLICE_BAM_FOR_SVABA {
     tag "$sample_id"
     label 'samtools'
@@ -133,10 +155,17 @@ process SLICE_BAM_FOR_SVABA {
     echo "[INFO] Slicing mate-preserving BAM/CRAM for SvABA target assembly on sample ${sample_id}..."
     samtools view -@ ${task.cpus} -b -T "${fasta}" -L targets_with_mates.bed "${bam}" -o "${sample_id}.svaba_target.bam"
     samtools index -@ ${task.cpus} -b "${sample_id}.svaba_target.bam"
+    # Remove temporary interval files after the sliced BAM and index are written
     rm -f mate_windows.bed targets_with_mates.bed
     """
 }
 
+/**
+ * Executes SvABA local de novo assembly in single-sample germline mode (`-t` only)
+ * over the merged target windows, ensuring BWA indices are present and always emitting
+ * a valid VCFv4.2 file (header-only if zero SVs are detected) for safe downstream bcftools use.
+ * Emits: raw_sv_vcf and optional indel_vcf tuples.
+ */
 process RUN_SVABA_ASSEMBLY {
     tag "$sample_id"
     label 'svaba'
@@ -166,6 +195,7 @@ process RUN_SVABA_ASSEMBLY {
         fi
     done
 
+    # Reuse symlinked BWA indices from the real reference directory before rebuilding from scratch
     if [ "\$missing_bwa" -eq 1 ]; then
         REAL_FASTA=\$(readlink -f "${fasta}")
         REF_DIR=\$(dirname "\$REAL_FASTA")
@@ -224,6 +254,7 @@ process RUN_SVABA_ASSEMBLY {
         } > "${sample_id}.svaba.raw.sv.vcf"
     fi
 
+    # Unpack optional SvABA indel calls if produced under either naming convention
     if [ -f "${sample_id}.svaba.indel.vcf.gz" ]; then
         gzip -dc "${sample_id}.svaba.indel.vcf.gz" > "${sample_id}.svaba.indel.vcf"
     elif [ -f "${sample_id}.indel.vcf.gz" ]; then
@@ -232,6 +263,10 @@ process RUN_SVABA_ASSEMBLY {
     """
 }
 
+/**
+ * Subworkflow running the complete SvABA germline SV discovery pipeline per sample:
+ * target preparation, mate-preserving BAM slicing, local assembly, and VCF standardisation.
+ */
 workflow SVABA {
     take:
     bams_ch     // tuple val(sample_id), path(bam), path(bai)
@@ -240,8 +275,10 @@ workflow SVABA {
     target_bed
 
     main:
+    // Prepare the merged target BED once and broadcast it as a value channel across all samples
     PREPARE_SVABA_TARGETS(fasta_fai, target_bed)
     merged_bed_val = PREPARE_SVABA_TARGETS.out.merged_bed.first()
+    // Slice compact mate-complete BAMs, run local assembly, then sort/compress/index SV VCFs
     SLICE_BAM_FOR_SVABA(bams_ch, fasta, fasta_fai, merged_bed_val)
     RUN_SVABA_ASSEMBLY(SLICE_BAM_FOR_SVABA.out.sliced_bam, fasta, fasta_fai, merged_bed_val)
     BGZIP_SORT_INDEX_SV_TUPLE_VCF(RUN_SVABA_ASSEMBLY.out.raw_sv_vcf, 'SvABA', 'out_SVABA')
@@ -252,6 +289,7 @@ workflow SVABA {
     sorted_vcf_index = BGZIP_SORT_INDEX_SV_TUPLE_VCF.out.sorted_vcf_index
 }
 
+// Compatibility alias forwarding directly to the SVABA subworkflow
 workflow RUN_SVABA {
     take:
     bams_ch

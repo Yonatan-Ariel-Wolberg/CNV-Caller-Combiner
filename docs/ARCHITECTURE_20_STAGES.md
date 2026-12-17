@@ -31,11 +31,11 @@ flowchart TD
         PH6 --> PH7 --> PH8
     end
 
-    PH4 -->|"Pathway B (Canonical Default)"| PH6
+    PH4 -->|"Pathway CatBoost (Canonical Default)"| PH6
     PH7 -.-> PH5
 ```
 
-> **Pathway B vs. Pathway A:** By default (`--ml_pathway B`), **Analytical Validity** (Stages 12–13 CatBoost) runs before **Clinical Utility** (Stage 16 IAF filtering), preserving common benign polymorphisms in the training/validation manifold. Passing `--ml_pathway A` runs Stage 16 IAF filtering before Stage 13 CatBoost for high-throughput exploratory triage.
+> **Pathway CatBoost vs. Pathway IAF:** By default (`--ml_pathway catboost`, or legacy `B`), **Analytical Validity** (Stages 12–13 CatBoost) runs before **Clinical Utility** (Stage 16 IAF filtering), preserving common benign polymorphisms in the training/validation manifold. Passing `--ml_pathway iaf` (or legacy `A`) runs Stage 16 IAF filtering before Stage 13 CatBoost for high-throughput exploratory triage.
 
 ---
 

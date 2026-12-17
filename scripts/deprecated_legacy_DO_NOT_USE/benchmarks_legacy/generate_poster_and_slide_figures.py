@@ -6,7 +6,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 
-output_dir = "/spaces/ywolberg/cnv_caller_combiner_results_20260819"
+output_dir = "/path/to/workspace/cnv_caller_combiner_results_20260819"
 artifact_dir = "benchmarks/output"
 
 metrics = ['Sensitivity', 'Precision', 'F-beta2', 'Specificity', 'MCC']

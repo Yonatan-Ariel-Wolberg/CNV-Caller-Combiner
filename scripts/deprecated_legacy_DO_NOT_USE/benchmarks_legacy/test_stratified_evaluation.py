@@ -92,10 +92,10 @@ def compute_metrics(tp, fp, fn, tn, beta=2):
     }
 
 def main():
-    probes_bed = "/dataG/ddd/data/resources/canoes/probes_sanger.bed"
-    truth_bed = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/hg38-ddduk-ega-cnv-truthset.bed"
-    map_file = os.environ.get("SAMPLE_MAP_FILE", "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/DDDUK-MAP/sample_mapping.map")
-    suite_dir = "/spaces/ywolberg/qc-gated-cnv-combiner/control/balanced_truvari"
+    probes_bed = "/path/to/references/ddd/data/resources/canoes/probes_sanger.bed"
+    truth_bed = "/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/hg38-ddduk-ega-cnv-truthset.bed"
+    map_file = os.environ.get("SAMPLE_MAP_FILE", "/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/DDDUK-MAP/sample_mapping.map")
+    suite_dir = "/path/to/workspace/qc-gated-cnv-combiner/control/balanced_truvari"
 
     t0 = time.time()
     id_map = load_map_file(map_file)

@@ -8,8 +8,8 @@ On FIPS-140-3 enabled enterprise Linux HPC nodes (e.g., RHEL 9, Rocky Linux 9, A
 - `java.security.ProviderException` / `KeyStoreException` (OpenJDK SunPKCS11-FIPS initialization)
 
 ### Why Hardcoding `/home/<user>/fips_zero:/proc/sys/crypto/fips_enabled` Fails Portability
-Previously, parameter JSON files embedded a personal host path (`"/home/ywolberg/fips_zero:/proc/sys/crypto/fips_enabled"`) inside `params.bind_paths`. That workaround had four defects:
-1. **Non-portable**: crashed immediately for any other user or external cluster where `/home/ywolberg/fips_zero` does not exist.
+Previously, parameter JSON files embedded a personal host path (`"/path/to/home/fips_zero:/proc/sys/crypto/fips_enabled"`) inside `params.bind_paths`. That workaround had four defects:
+1. **Non-portable**: crashed immediately for any other user or external cluster where `/path/to/home/fips_zero` does not exist.
 2. **Incompatible with Docker / Podman / macOS / Cloud**: bind-mounting over `/proc/sys/crypto/fips_enabled` fails under Docker OCI runtimes and non-FIPS kernels.
 3. **Silent profile clobbering**: the `wits` profile previously overwrote `apptainer.runOptions`, erasing `--cleanenv` (leaking host Python/R/Java environments into containers) as well as user `bind_paths`.
 4. **Mount duplication warnings**: unmanaged bind lists emitted duplicate mount warnings in SLURM logs.

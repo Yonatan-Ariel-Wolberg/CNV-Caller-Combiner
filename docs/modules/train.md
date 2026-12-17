@@ -5,8 +5,8 @@
 * **Chromosome-Agnostic 40-Feature Core**: Trains on 40 chromosome-agnostic biophysical, read-depth $\log_2$ ratio, target-geometry, and multi-caller concordance features (`chrom_encoded` permanently ablated to prevent spatial leakage), with optional top-$k$ biophysical feature selection (`params.catboost_n_features = 12`).
 * **Strict Patient-Stratified Nested Cross-Validation (`GroupKFold`)**: Groups all candidate segments by `sample_id` during 5-fold CV and nests all preprocessing and Optuna hyperparameter tuning (`params.catboost_n_trials = 30`, optimising `PRAUC`) strictly inside each training fold to prevent data leakage.
 * **Dual-Pathway Integration (`--ml_pathway`)**:
-  - **Pathway B (default)**: Runs CatBoost *in silico* validation ($\hat{p}_w \ge 0.50$) on the full $k \ge 1$ union callset before adaptive cohort-internal allele frequency gating (separating Analytical Validity from Clinical Utility).
-  - **Pathway A (optional high-throughput)**: Applies cohort-internal AF filtering prior to CatBoost prioritisation.
+  - **Pathway CatBoost (default; CLI `catboost` / legacy `B`)**: Runs CatBoost *in silico* validation ($\hat{p}_w \ge 0.50$) on the full $k \ge 1$ union callset before adaptive cohort-internal allele frequency gating (separating Analytical Validity from Clinical Utility).
+  - **Pathway IAF (optional high-throughput; CLI `iaf` / legacy `A`)**: Applies cohort-internal AF filtering prior to CatBoost prioritisation.
 * **Explainability**: Generates TreeSHAP per-variant attributions for clinical auditability.
 
 ---

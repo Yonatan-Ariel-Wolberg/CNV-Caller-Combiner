@@ -60,7 +60,7 @@ def main():
     plt.tight_layout()
 
     # Save to spaces
-    output_dir = "/spaces/ywolberg/cnv_caller_combiner_results_20260819"
+    output_dir = "/path/to/workspace/cnv_caller_combiner_results_20260819"
     os.makedirs(output_dir, exist_ok=True)
     output_path = os.path.join(output_dir, "pipeline_stages_comparison.png")
     plt.savefig(output_path, dpi=300)

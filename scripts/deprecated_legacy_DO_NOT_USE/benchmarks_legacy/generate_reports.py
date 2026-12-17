@@ -262,7 +262,7 @@ def main():
     qc_csv = "qc_results_ddd_uk/summary_report/qc_summary_report.csv"
     features_dirs = glob.glob("results/out_FEATURES/*/*_features.tsv")
     
-    output_dir = "/home/ywolberg/CNV-Caller-Combiner/results"
+    output_dir = "/path/to/CNV-Caller-Combiner/results"
     
     print(f"Found {len(perf_files)} performance files.")
     print(f"QC CSV path: {qc_csv} (exists: {os.path.exists(qc_csv)})")

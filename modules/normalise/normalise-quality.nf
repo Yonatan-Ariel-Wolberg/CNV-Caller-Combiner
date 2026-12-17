@@ -22,6 +22,12 @@ nextflow.enable.dsl=2
  * =================================================================================================
  */
 
+/**
+ * Stage 6 core normalisation process: projects raw or quality-filtered CNV calls from any
+ * supported caller onto a unified Phred quality scale [0, 1000] with optional probe-length
+ * harmonic adjustment, soft QC penalties, and sex-aware ploidy handling, then sorts and
+ * BGZF/tabix-indexes the resulting VCF in-process via pysam.
+ */
 process NORMALISE_CNV_QUALITY_SCORES_PROC {
     tag "${vcf.simpleName}"
     label 'pysam'
@@ -39,6 +45,7 @@ process NORMALISE_CNV_QUALITY_SCORES_PROC {
     path("*.quality-normalised*.vcf.gz.tbi"), emit: normalised_vcf_index
 
     script:
+    // Canonicalise caller token and strip pipeline/caller suffixes to recover clean SampleID
     def caller = caller_name.toLowerCase()
     if (caller == 'gatk' || caller == 'gcnv') caller = 'gatk-gcnv'
     def base_id = vcf.name
@@ -48,6 +55,7 @@ process NORMALISE_CNV_QUALITY_SCORES_PROC {
         .replaceAll(/(?i)(\.sorted|\.quality-normalised|\.normalised|\.quality-filtered|\.qs-filtered|\.filtered|\.raw|\.cnv|\.annotated|(\.|_)genotyped_segments)+$/, '')
         .replaceAll(/(?i)\.md$/, '')
 
+    // Build canonical Stage 6 output filenames preserving full upstream stage lineage
     def normalised_base = "${base_id}.quality-normalised.quality-filtered.raw.${caller}.cnv"
     def normalised_vcf  = "${normalised_base}.vcf"
     def normalised_gz   = "${normalised_base}.vcf.gz"
@@ -61,10 +69,12 @@ process NORMALISE_CNV_QUALITY_SCORES_PROC {
         ? "--enable_probe_length_harmonisation"
         : ""
     def ref_exon_len = params.get('ref_exon_length', 300.0)
+    // Detect real staged auxiliary files while ignoring empty collections or NO_* sentinels
     def has_penalties = penalties_file && !(penalties_file instanceof Collection && penalties_file.isEmpty()) && !penalties_file.toString().startsWith('NO_')
     def has_sexinfo   = sexinfo_file && !(sexinfo_file instanceof Collection && sexinfo_file.isEmpty()) && !sexinfo_file.toString().startsWith('NO_')
     def penalties_flag = has_penalties ? "--sample_qc_penalties '${penalties_file}'" : ""
     def sexinfo_flag   = has_sexinfo   ? "--sexinfo '${sexinfo_file}'" : ""
+    // Derive profile-calibrated CLAMMS Q_EXACT floor defaults unless overridden via params
     def prof = (_nxf_prof ?: 'balanced').toString().toLowerCase()
     def clamms_del_default = (prof == 'high_precision') ? 0.5 : (prof == 'max_sensitivity' ? -1.0 : 0.0)
     def clamms_dup_default = (prof == 'high_precision') ? -0.2 : (prof == 'max_sensitivity' ? -1.0 : -0.5)
@@ -72,6 +82,7 @@ process NORMALISE_CNV_QUALITY_SCORES_PROC {
     def clamms_dup_min = (_nxf_cdup != null) ? _nxf_cdup : clamms_dup_default
     """
     # NXF_NORM_SIGNATURE=${prof}|lw=${lw_flag ? 1 : 0}|cdel=${clamms_del_min}|cdup=${clamms_dup_min}
+    # Step 1: Project caller-specific quality scores onto unified [0, 1000] Phred scale
     normalise_cnv_caller_quality_scores.py \\
         --input_vcf '${vcf}' \\
         --output_vcf '${normalised_vcf}.unsorted' \\
@@ -83,18 +94,21 @@ process NORMALISE_CNV_QUALITY_SCORES_PROC {
         ${penalties_flag} \\
         ${sexinfo_flag}
 
+    # Step 2: Sort records strictly by header contig order, BGZF-compress, and tabix-index via pysam
     python3 - <<'PYEOF'
 import os, pysam
 in_p = "${normalised_vcf}.unsorted"
 sorted_p = "${normalised_vcf}"
 out_gz = "${normalised_gz}"
 with pysam.VariantFile(in_p) as vf:
+    # Preserve reference header contig ordering before writing coordinate-sorted output
     contig_order = {name: i for i, name in enumerate(vf.header.contigs)}
     recs = list(vf)
     recs.sort(key=lambda r: (contig_order.get(r.chrom, 999999), r.chrom, r.pos, r.stop))
     with pysam.VariantFile(sorted_p, "w", header=vf.header) as out_vf:
         for r in recs:
             out_vf.write(r)
+# Compress to BGZF, build tabix index, and clean up intermediate uncompressed VCFs
 pysam.tabix_compress(sorted_p, out_gz, force=True)
 pysam.tabix_index(out_gz, preset="vcf", force=True)
 for tmp in (in_p, sorted_p):
@@ -113,6 +127,7 @@ workflow NORMALISE_CNV_QUALITY_SCORES {
         dir_suffix
 
     main:
+        // Resolve optional cohort QC penalty table and sexinfo metadata into value channels
         def penalties_param = params.get('sample_qc_penalties', null)
         def penalties_ch    = (penalties_param && file(penalties_param).exists())
             ? Channel.value(file(penalties_param))
@@ -135,6 +150,7 @@ workflow NORMALISE {
         vcf_ch // channel of [ vcf, caller_name, dir_suffix ]
 
     main:
+        // Resolve optional auxiliary tracks and unpack input tuples into parallel channels
         def penalties_param = params.get('sample_qc_penalties', null)
         def penalties_ch    = (penalties_param && file(penalties_param).exists())
             ? Channel.value(file(penalties_param))

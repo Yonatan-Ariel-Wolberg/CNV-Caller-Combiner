@@ -65,6 +65,7 @@ process COMPUTE_TARGET_COVERAGE {
 
     script:
     """
+    # Dereference symlinked .bai locally so touch refreshes mtime without mutating upstream indices
     if [ -L "${bai}" ]; then
         real_bai=\$(readlink -f "${bai}")
         rm -f "${bai}"
@@ -72,6 +73,7 @@ process COMPUTE_TARGET_COVERAGE {
     fi
     [ -e "${bai}" ] && touch "${bai}"
 
+    # Extract per-target coverage and log2 depth profile independently of caller selection
     cnvkit.py coverage ${bam} ${target_bed} -o ${sample_id}.targetcoverage.cnn -p ${task.cpus}
     """
 }
@@ -128,6 +130,7 @@ process EXTRACT_FEATURES {
     tuple val(sample_id), path("${sample_id}_features.tsv"), emit: features_tsv
 
     script:
+    // Construct optional CLI flags while ignoring Nextflow placeholder/sentinel filenames
     def bam_arg       = (bam_file && bam_file.name != 'NO_FILE' && bam_file.name != 'EMPTY_BAM') ? "--bam_file '${bam_file}'" : ''
     def fasta_arg     = (reference_fasta && reference_fasta.name != 'NO_FILE' && reference_fasta.name != 'EMPTY_FASTA') ? "--reference_fasta '${reference_fasta}'" : ''
     def bed_arg       = (bed_file && bed_file.name != 'NO_FILE' && bed_file.name != 'EMPTY_BED') ? "--bed_file '${bed_file}'" : ''
@@ -138,6 +141,7 @@ process EXTRACT_FEATURES {
     def tool_vcfs_arg = tool_vcfs_str ? "--tool_vcfs '${tool_vcfs_str}'" : ''
     def collapsed_arg = (collapsed_vcf && collapsed_vcf.name != 'NO_FILE' && collapsed_vcf.name != 'EMPTY_COLLAPSED') ? "--collapsed_vcf '${collapsed_vcf}'" : ''
     """
+    # Compute biophysical, read-depth, concordance, and pangenome MAPQ features per variant
     python ${projectDir}/bin/feature_extraction.py \\
         --merged_vcf    '${merged_vcf}'            \\
         --output        '${sample_id}_features.tsv' \\
@@ -159,6 +163,7 @@ process EXTRACT_FEATURES {
 // SUB-WORKFLOW
 // =====================================================================================
 
+// Infer canonical lowercase caller token from a staged per-caller VCF filename
 def _infer_caller_token_fe(String fname) {
     def u = fname.toUpperCase()
     if (u.contains('CANOES'))     return 'canoes'
@@ -171,6 +176,12 @@ def _infer_caller_token_fe(String fname) {
     return null
 }
 
+/**
+ * Stage 10 feature-extraction subworkflow.
+ * Unpacks 10-element per-sample input tuples, stages all per-caller normalised VCFs
+ * alongside their tabix/CSI, BAM/CRAM, and FASTA .fai indices into isolated task workdirs,
+ * and dispatches EXTRACT_FEATURES to produce per-sample feature TSV tables.
+ */
 workflow FEATURE_EXTRACTION {
     take:
         // Channel of tuples:
@@ -179,9 +190,11 @@ workflow FEATURE_EXTRACTION {
         feature_inputs
 
     main:
+        // Resolve optional cohort-wide Mosdepth consensus BED and pangenome ref-gap masks
         def consensus_bed_f = (params.get('consensus_bed', false) && file(params.consensus_bed).exists()) ? file(params.consensus_bed) : []
         def pg_refgaps_f    = (params.get('pangenome_refgaps_bed', false) && file(params.pangenome_refgaps_bed).exists()) ? file(params.pangenome_refgaps_bed) : []
         ch_inputs = feature_inputs.map { item ->
+            // Unpack required and optional per-sample input tuple fields
             def sample_id        = item[0]
             def merged_vcf       = item[1]
             def collapsed_vcf    = item[2] ?: []

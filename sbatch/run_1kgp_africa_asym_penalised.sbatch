@@ -7,8 +7,8 @@
 #SBATCH --mem=64G
 #SBATCH --time=48:00:00
 #SBATCH --exclude=n05,n06,n11,n18,n26,n28,n31,n43
-#SBATCH --output=/spaces/ywolberg/1kgp_afr_asym_penalised_%j.out
-#SBATCH --error=/spaces/ywolberg/1kgp_afr_asym_penalised_%j.err
+#SBATCH --output=/path/to/workspace/1kgp_afr_asym_penalised_%j.out
+#SBATCH --error=/path/to/workspace/1kgp_afr_asym_penalised_%j.err
 #SBATCH --requeue
 #SBATCH --signal=B:TERM@300
 
@@ -17,7 +17,7 @@
 # WITH BOTH:
 #   1. Cohort QC Penalisation (Omega_j in [0.10, 1.00] + Asymmetric Reference Pool)
 #   2. Target-BED Soft Penalisation (1KGP-Specific Mosdepth Consensus BED)
-# Reuses already-aligned GRCh38 BAMs from /spaces/ywolberg/1kgp_transferability_results
+# Reuses already-aligned GRCh38 BAMs from /path/to/workspace/1kgp_transferability_results
 # ==============================================================================
 set -euo pipefail
 
@@ -45,12 +45,12 @@ CKPT_STAGE="${CKPT_STAGE:-run_1kgp_africa_asym_penalised}"
 fi
 # <<< CNV-CALLER-COMBINER CHECKPOINT GUARD <<<
 
-WORKSPACE_DIR="/home/ywolberg/CNV-Caller-Combiner"
-DATA_DIR="/spaces/ywolberg/1kgp_exomes_fastq"
-BAM_DIR="/spaces/ywolberg/1kgp_transferability_results/aligned_bams"
-BAM_SAMPLESHEET="/spaces/ywolberg/1kgp_transferability_results/samplesheet_bams.tsv"
-OUTPUT_DIR="/spaces/ywolberg/1kgp_africa_asym_penalised_results"
-WORKDIR="/spaces/ywolberg/1kgp_africa_asym_work"
+WORKSPACE_DIR="/path/to/CNV-Caller-Combiner"
+DATA_DIR="/path/to/workspace/1kgp_exomes_fastq"
+BAM_DIR="/path/to/workspace/1kgp_transferability_results/aligned_bams"
+BAM_SAMPLESHEET="/path/to/workspace/1kgp_transferability_results/samplesheet_bams.tsv"
+OUTPUT_DIR="/path/to/workspace/1kgp_africa_asym_penalised_results"
+WORKDIR="/path/to/workspace/1kgp_africa_asym_work"
 TARGET_BED="${DATA_DIR}/20130108.exome.targets.hg38.merged.bed"
 INTERVAL_LIST="${DATA_DIR}/20130108.exome.targets.hg38.merged.interval_list"
 TRUTHSET_BED="${DATA_DIR}/truthset/1kgp-100-exome-cnv-truthset.hg38.bed"
@@ -75,13 +75,13 @@ if [ -f /etc/profile.d/modules.sh ]; then
 fi
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
 export PATH="/opt/exp_soft/bioinf/nextflow/25.10:${PATH}"
-if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
-    source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+if [ -f "${CNV_VENV_DIR:-$PWD/test_env}/bin/activate" ]; then
+    source ${CNV_VENV_DIR:-$PWD/test_env}/bin/activate
 fi
 
 export NXF_OPTS="-Xms4g -Xmx16g -Djdk.lang.Process.launchMechanism=VFORK"
-export NXF_APPTAINER_CACHEDIR="/spaces/ywolberg/nxf_cache"
-export NXF_SINGULARITY_CACHEDIR="/spaces/ywolberg/nxf_cache"
+export NXF_APPTAINER_CACHEDIR="/path/to/workspace/nxf_cache"
+export NXF_SINGULARITY_CACHEDIR="/path/to/workspace/nxf_cache"
 export NXF_ANSI_LOG=false
 
 # ------------------------------------------------------------------------------
@@ -90,10 +90,10 @@ export NXF_ANSI_LOG=false
 echo "[Stage 1/4] Running Target-Aware Cohort QC on 100 1KGP African BAMs..."
 nextflow run "${WORKSPACE_DIR}/modules/sample-qc/target-aware-exome-sequencing-quality-assess.nf" \
     -c "${WORKSPACE_DIR}/nextflow.config" \
-    -c "/spaces/ywolberg/1kgp_work/1kgp_exclude.config" \
+    -c "/path/to/workspace/1kgp_work/1kgp_exclude.config" \
     -profile "wits,medium" \
     --input_dir "${BAM_DIR}" \
-    --ref_genome "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa" \
+    --ref_genome "/path/to/references/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa" \
     --target_bed "${TARGET_BED}" \
     --output_dir "${QC_OUTDIR}" \
     -w "${WORKDIR}/qc" \
@@ -142,7 +142,7 @@ export CANOES_REFERENCE_SAMPLES="${CERTIFIED_SAMPLES}"
 echo "[Stage 2/4] Building 1KGP-specific empirical Mosdepth consensus target BED..."
 nextflow run "${WORKSPACE_DIR}/workflows/utilities/build_mosdepth_consensus_bed.nf" \
     -c "${WORKSPACE_DIR}/nextflow.config" \
-    -c "/spaces/ywolberg/1kgp_work/1kgp_exclude.config" \
+    -c "/path/to/workspace/1kgp_work/1kgp_exclude.config" \
     -profile "wits,medium" \
     -params-file "${PARAMS_FILE}" \
     --samplesheet_bams "${BAM_SAMPLESHEET}" \
@@ -165,7 +165,7 @@ export CONSENSUS_BED="${CONSENSUS_BED}"
 echo "[Stage 3/4] Running Asymmetric Penalised CNV-Caller-Combiner (Cohort QC + Target-BED Penalisation)..."
 nextflow run "${WORKSPACE_DIR}/main.nf" \
     -profile "wits,medium,balanced" \
-    -c "/spaces/ywolberg/1kgp_work/1kgp_exclude.config" \
+    -c "/path/to/workspace/1kgp_work/1kgp_exclude.config" \
     -params-file "${PARAMS_FILE}" \
     --workflow local \
     --merger_mode truvari \

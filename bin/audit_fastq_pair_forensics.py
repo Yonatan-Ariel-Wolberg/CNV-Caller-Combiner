@@ -40,8 +40,9 @@ def normalize_header(header_line: str) -> str:
     h = header_line.strip()
     if h.startswith('@'):
         h = h[1:]
-    # Split whitespace FIRST so SRA headers like "@SRR12345.1/1 length=100" strip "/1" cleanly
+    # Split whitespace FIRST so SRA headers like "@SRR12345.1/1 length=100" strip "/1" cleanly.
     read_id = h.split()[0] if h else ""
+    # Strip trailing mate suffixes (/1, /2) so R1 and R2 identifiers compare identically.
     if read_id.endswith('/1') or read_id.endswith('/2'):
         return read_id[:-2]
     return read_id
@@ -52,6 +53,7 @@ def detect_phred_scale(min_ascii: int, max_ascii: int) -> int:
     Sanger / Illumina 1.9+ / NovaSeq / PacBio (Phred+33): ASCII 33..93 (Q0..Q60; modern Q42+ hits ASCII 75-83)
     Solexa / Illumina 1.3-1.5 (Phred+64): ASCII 64..105 (typically max >= 95 and min >= 64)
     """
+    # Any ASCII code below 59 is impossible under Phred+64 and proves Phred+33 encoding.
     if min_ascii < 59:
         return 33
     # Modern Phred+33 NovaSeq/binned Q42-Q50 spans ASCII 75-83; only classify Phred+64 when max > 93
@@ -62,6 +64,7 @@ def detect_phred_scale(min_ascii: int, max_ascii: int) -> int:
 
 def is_gzip_file(path: str) -> bool:
     """Detect gzip compression via RFC 1952 magic bytes (0x1f 0x8b)."""
+    # Inspect physical header bytes rather than trusting the filename suffix.
     with open(path, "rb") as fh:
         return fh.read(2) == b"\x1f\x8b"
 
@@ -78,6 +81,7 @@ def count_fastq_lines_safe(path: str) -> int:
     opener = gzip.open if is_gzip_file(path) else open
     lines = 0
     last_byte = b""
+    # Stream 1 MiB binary blocks to count newlines quickly with bounded memory footprint.
     with opener(path, "rb") as fh:
         while True:
             chunk = fh.read(1 << 20)
@@ -85,6 +89,7 @@ def count_fastq_lines_safe(path: str) -> int:
                 break
             lines += chunk.count(b"\n")
             last_byte = chunk[-1:]
+    # Count a final unterminated line if the file does not end with a trailing newline.
     if last_byte and last_byte != b"\n":
         lines += 1
     return lines
@@ -93,6 +98,8 @@ def count_fastq_lines_safe(path: str) -> int:
 def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
                       full_count: bool = False, min_q30: float = 70.0,
                       max_adapter: float = 10.0, max_n_pct: float = 5.0):
+    """Run all paired-end FASTQ structural, sync, Phred, base-composition, and adapter gates."""
+    # Initialise structured JSON-serialisable report tracking passed/failed gates and metrics.
     report = {
         "r1_path": r1_path,
         "r2_path": r2_path,
@@ -104,7 +111,7 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
         "status": "PASS"
     }
 
-    # Gate 1: File Existence & Accessibility
+    # Gate 1: File Existence & Accessibility (fail fast before opening compressed streams).
     for path, name in [(r1_path, "R1"), (r2_path, "R2")]:
         if not os.path.isfile(path):
             report["gates_failed"].append(f"Gate 1: {name} file does not exist: {path}")
@@ -116,7 +123,7 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
             return report
     report["gates_passed"].append("Gate 1: Physical input files exist and are non-empty")
 
-    # Gate 2: Stream Open & Compression Magic Byte Detection (supports gzipped & plain FASTQ)
+    # Gate 2: Stream Open & Compression Magic Byte Detection (supports gzipped & plain FASTQ).
     try:
         f1, r1_gz = open_fastq_text(r1_path)
         f2, r2_gz = open_fastq_text(r2_path)
@@ -127,7 +134,7 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
     fmt_desc = f"R1={'gzip' if r1_gz else 'plain'}, R2={'gzip' if r2_gz else 'plain'}"
     report["gates_passed"].append(f"Gate 2: FASTQ stream container open verified ({fmt_desc})")
 
-    # Stream Sampling & Forensic Inspection
+    # Initialise paired-stream accumulators before inspecting up to sample_size read pairs.
     sampled_pairs = 0
     mismatched_headers = 0
     r1_lengths = []
@@ -141,10 +148,10 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
 
     try:
         while sampled_pairs < sample_size:
-            # Read 4 lines per mate
+            # Read 4 lines per mate in lockstep to enforce paired modulo-4 alignment.
             h1 = f1.readline()
             if not h1:
-                # Verify R2 also reached EOF (detect R2 trailing records when R1 ends early)
+                # Verify R2 also reached EOF (detect R2 trailing records when R1 ends early).
                 trailing_h2 = f2.readline()
                 if trailing_h2:
                     report["gates_failed"].append(
@@ -161,18 +168,19 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
             p2 = f2.readline()
             q2 = f2.readline()
 
+            # Flag mid-record truncation or premature R2 EOF immediately.
             if not all([h1, s1, p1, q1, h2, s2, p2, q2]):
                 report["gates_failed"].append(f"Gate 3: Truncated record encountered at pair index {sampled_pairs}")
                 report["status"] = "FAIL"
                 break
 
-            # Gate 3: Modulo-4 structure
+            # Gate 3: Modulo-4 structure requires '@' header lines and '+' separator lines.
             if not (h1.startswith('@') and h2.startswith('@') and p1.startswith('+') and p2.startswith('+')):
                 report["gates_failed"].append(f"Gate 3: Syntax block violation at pair index {sampled_pairs}")
                 report["status"] = "FAIL"
                 break
 
-            # Sequence & Quality length parity per record
+            # Verify sequence and Phred quality strings have identical length for each mate.
             s1_clean = s1.strip()
             q1_clean = q1.strip()
             s2_clean = s2.strip()
@@ -190,7 +198,7 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
             r1_lengths.append(s1_len)
             r2_lengths.append(s2_len)
 
-            # Gate 4: Mate-Pair Header ID Synchronization
+            # Gate 4: Mate-Pair Header ID Synchronization (log first 5 examples to avoid warning floods).
             id1 = normalize_header(h1)
             id2 = normalize_header(h2)
             if id1 != id2:
@@ -198,16 +206,16 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
                 if mismatched_headers <= 5:
                     report["warnings"].append(f"Header desync: R1='{h1.strip()}' vs R2='{h2.strip()}' (normalized: '{id1}' vs '{id2}')")
 
-            # Nucleotide & GC composition (uppercase normalized)
+            # Accumulate uppercase nucleotide composition across both mates for GC% and N%.
             s1_upper = s1_clean.upper()
             s2_upper = s2_clean.upper()
             base_counts.update(s1_upper + s2_upper)
 
-            # Phred ASCII histogram (O(1) memory across <=128 ASCII symbols)
+            # Accumulate Phred ASCII histogram (O(1) memory across <=128 ASCII symbols).
             q_combined = q1_clean + q2_clean
             qual_counts.update(q_combined)
 
-            # Case-insensitive adapter read-through scan
+            # Screen both mates for 12-mer prefixes of common Illumina/Agilent adapter read-through.
             for ad_seq in KNOWN_ADAPTERS.values():
                 ad_kmer = ad_seq[:12]
                 if ad_kmer in s1_upper or ad_kmer in s2_upper:
@@ -217,12 +225,14 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
             sampled_pairs += 1
 
     except Exception as e:
+        # Catch corrupt gzip CRC errors or truncated zlib blocks during decompression.
         report["gates_failed"].append(f"Stream read error: {e}")
         report["status"] = "FAIL"
     finally:
         f1.close()
         f2.close()
 
+    # Fail cleanly if neither file yielded any readable FASTQ records.
     if sampled_pairs == 0:
         report["gates_failed"].append("No valid FASTQ records could be read.")
         report["status"] = "FAIL"
@@ -230,14 +240,14 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
 
     report["gates_passed"].append(f"Gate 3: Modulo-4 structure and read/quality length consistency validated across {sampled_pairs:,} pairs")
 
-    # Evaluate Mate Parity
+    # Evaluate Mate Parity across the full sampled window.
     if mismatched_headers > 0:
         report["gates_failed"].append(f"Gate 4: Mate-pair header synchronization failure ({mismatched_headers}/{sampled_pairs} mismatched IDs)")
         report["status"] = "FAIL"
     else:
         report["gates_passed"].append("Gate 4: Mate-pair header synchronization 100% concordant")
 
-    # Phred Quality Scale & Q20/Q30 Base Quality Yield
+    # Infer Phred quality offset and compute Q20/Q30 base quality yields.
     if qual_counts:
         ascii_codes = [ord(ch) for ch in qual_counts]
         min_ascii = min(ascii_codes)
@@ -248,6 +258,7 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
     report["metrics"]["max_ascii"] = max_ascii
     report["gates_passed"].append(f"Gate 5: Phred quality score encoding detected as Phred+{phred_scale} (ASCII range [{min_ascii}..{max_ascii}])")
 
+    # Guard denominators against zero-length reads before calculating Q20% and Q30%.
     total_bases = sum(base_counts.values())
     total_qual_bases = sum(qual_counts.values())
     q20_threshold = phred_scale + 20
@@ -264,7 +275,7 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
     else:
         report["gates_passed"].append(f"Gate 5b: Base quality yield verified: Q20={q20_pct:.2f}%, Q30={q30_pct:.2f}% (>= {min_q30:.1f}%)")
 
-    # Read lengths
+    # Summarise mean, minimum, and maximum read lengths across R1 and R2.
     avg_r1_len = sum(r1_lengths) / len(r1_lengths)
     avg_r2_len = sum(r2_lengths) / len(r2_lengths)
     min_len = min(min(r1_lengths), min(r2_lengths))
@@ -275,7 +286,7 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
     report["metrics"]["max_read_length"] = max_len
     report["gates_passed"].append(f"Gate 6: Read length distribution audited: R1={avg_r1_len:.1f} bp, R2={avg_r2_len:.1f} bp (range [{min_len}..{max_len}] bp)")
 
-    # Base composition
+    # Evaluate physiological exome GC% (30-70%) and ambiguous N-base threshold.
     gc_bases = base_counts.get('G', 0) + base_counts.get('C', 0)
     n_bases = base_counts.get('N', 0)
     gc_pct = (gc_bases / total_bases * 100.0) if total_bases > 0 else 0.0
@@ -295,14 +306,14 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
     else:
         report["gates_passed"].append(f"Gate 8: Ambiguous base N% acceptable: {n_pct:.2f}% <= {max_n_pct}%")
 
-    # Adapter Contamination
+    # Report adapter read-through prevalence (warn without failing so optional trimming can recover libraries).
     ad_pct = (adapter_hits / sampled_pairs * 100.0) if sampled_pairs > 0 else 0.0
     report["metrics"]["adapter_read_through_pct"] = round(ad_pct, 2)
     if ad_pct > max_adapter:
         report["warnings"].append(f"High adapter contamination detected: {ad_pct:.2f}% reads contain adapter sequences (recommend pre-alignment trimming)")
     report["gates_passed"].append(f"Gate 9: Adapter read-through scan complete: {ad_pct:.2f}% adapter sequence prevalence")
 
-    # Optional Full Line Count Audit (pure Python, immune to shell injection & works on plain/gzip FASTQ)
+    # Optional Full Line Count Audit (pure Python, immune to shell injection & works on plain/gzip FASTQ).
     if full_count:
         c1 = count_fastq_lines_safe(r1_path)
         c2 = count_fastq_lines_safe(r2_path)
@@ -322,6 +333,7 @@ def audit_fastq_pairs(r1_path: str, r2_path: str, sample_size: int = 50000,
     return report
 
 def main():
+    """Parse CLI flags, audit paired FASTQ files, emit JSON/shell/text report, and exit non-zero on failure."""
     parser = argparse.ArgumentParser(description="Forensic Quality Control & Synchronization Audit for Paired FASTQs.")
     parser.add_argument("r1", help="Path to R1 FASTQ (.fastq or .fastq.gz)")
     parser.add_argument("r2", help="Path to R2 FASTQ (.fastq or .fastq.gz)")
@@ -340,10 +352,12 @@ def main():
         min_q30=args.min_q30
     )
 
+    # Persist structured JSON audit output when requested by Nextflow or batch scripts.
     if args.json_out:
         with open(args.json_out, 'w') as jf:
             json.dump(report, jf, indent=2)
 
+    # Emit either shell-sourceable export statements or a human-readable terminal summary.
     if args.export_env:
         m = report["metrics"]
         print(f'export FASTQ_QC_STATUS="{report["status"]}"')
@@ -379,6 +393,7 @@ def main():
             print(f"  [-] FATAL: {f}")
         print("======================================================================")
 
+    # Propagate non-zero exit code on FAIL so upstream alignment processes halt cleanly.
     if report["status"] != "PASS":
         sys.exit(1)
 

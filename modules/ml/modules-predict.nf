@@ -22,11 +22,18 @@ nextflow.enable.dsl=2
  * =================================================================================================
  */
 
+/**
+ * Trains a CatBoost CNV classifier via GroupKFold cross-validation (or scores candidates using
+ * a staged pretrained `.cbm` model and calibration sidecar), filters VCFs at `catboost_threshold`,
+ * and exports scored candidates, TreeSHAP importances, ROC/PR curves, and bootstrap metrics.
+ * Emits: `predicted_vcfs`, `predicted_tbis`, `summary`, `model`, `calibrator`, and evaluation tables.
+ */
 process RUN_CATBOOST_PREDICT_PROC {
     label 'train'
     publishDir "${params.outdir}/catboost_prediction", mode: params.get('publish_dir_mode', 'copy')
 
     input:
+    // Staged per-sample feature tables, candidate VCFs, optional truth set, and optional frozen model/calibrator
     path features
     path vcfs
     path truth_labels
@@ -52,6 +59,7 @@ process RUN_CATBOOST_PREDICT_PROC {
     path "predicted_vcfs/catboost_pr_data.tsv", emit: pr_data, optional: true
 
     script:
+    // Assemble optional file flags while safely ignoring empty collections and sentinel filenames
     def has_probes = probes_bed && !(probes_bed instanceof Collection && probes_bed.isEmpty()) && probes_bed.name != 'NO_BED' && probes_bed.name != 'NO_FILE'
     def probes_arg = has_probes ? "--probes-bed '${probes_bed}'" : ""
     def has_map = map_file && !(map_file instanceof Collection && map_file.isEmpty()) && map_file.name != 'NO_MAP' && map_file.name != 'NO_FILE'
@@ -62,12 +70,17 @@ process RUN_CATBOOST_PREDICT_PROC {
     def pretrained_arg = has_pretrained ? "--pretrained-model '${pretrained_model}'" : ""
     def has_cal = calibrator_json && !(calibrator_json instanceof Collection && calibrator_json.isEmpty()) && calibrator_json.name != 'NO_CAL' && calibrator_json.name != 'NO_FILE'
     def cal_arg = has_cal ? "--calibrator-json '${calibrator_json}'" : ""
+    // Configure Optuna hyperparameter tuning, TreeSHAP feature selection, and clinical megabase rescue guardrails
     def metric_arg = "--eval-metric ${params.get('catboost_eval_metric', 'PRAUC')}"
     def tune_arg = params.get('catboost_tune_hyperparameters', false) ? "--tune-hyperparameters --n-trials ${params.get('catboost_n_trials', 30)}" : ""
     def sel_arg = params.get('catboost_select_features', false) ? "--select-features --n-features ${params.get('catboost_n_features', 12)}" : ""
     def excl_pg_arg = params.get('catboost_exclude_pangenome_features', false) ? "--exclude-pangenome-features" : ""
+    def mb_rescue_arg = params.get('catboost_clinical_mb_rescue', false)
+        ? "--clinical-mb-rescue --clinical-mb-rescue-min-bp ${params.get('catboost_clinical_mb_rescue_min_bp', 1000000)} --clinical-mb-rescue-min-callers ${params.get('catboost_clinical_mb_rescue_min_callers', 2)}"
+        : ""
     """
     set -euo pipefail
+    # Create output directory and run CatBoost training or zero-shot inference across staged VCFs
     mkdir -p predicted_vcfs
     python3 "${projectDir}/bin/train_predict_catboost.py" \\
         --features-dir . \\
@@ -81,12 +94,17 @@ process RUN_CATBOOST_PREDICT_PROC {
         ${tune_arg} \\
         ${sel_arg} \\
         ${excl_pg_arg} \\
+        ${mb_rescue_arg} \\
         ${probes_arg} \\
         ${map_arg}
     """
 }
 
-// Subworkflow wrapper preserving exact 5-arg call contract while staging pretrained_model + calibrator sidecar as Nextflow path inputs (D21)
+/**
+ * Subworkflow wrapper preserving the 5-argument call contract while auto-discovering and
+ * staging any configured pretrained `.cbm` model and companion `.calibration.json` sidecar
+ * as container-visible Nextflow path inputs.
+ */
 workflow RUN_CATBOOST_PREDICT {
     take:
         features
@@ -96,10 +114,12 @@ workflow RUN_CATBOOST_PREDICT {
         map_file
 
     main:
+        // Resolve optional pretrained model path from params so Apptainer stages it inside the container
         def model_param = params.get('catboost_pretrained_model', null)
         def model_f = (model_param && model_param.toString().trim() && file(model_param).exists())
             ? file(model_param)
             : []
+        // Probe standard sidecar naming conventions for a companion probability calibration JSON
         def cal_f = []
         if (model_f) {
             def mstr = model_f.toString()
@@ -111,6 +131,7 @@ workflow RUN_CATBOOST_PREDICT {
             cal_f = cal_cands.find { it.exists() } ?: []
         }
 
+        // Launch the CatBoost training/prediction process with staged optional model artefacts
         RUN_CATBOOST_PREDICT_PROC(
             features,
             vcfs,

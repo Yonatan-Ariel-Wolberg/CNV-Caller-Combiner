@@ -62,7 +62,7 @@ process CLASSIFYCNV_PREP_BED {
 // -----------------------------------------------------------------------------
 process CLASSIFYCNV_SCORE {
     tag "${run_name}"
-    label 'annotsv'
+    label 'classifycnv'
     publishDir "${params.outdir}/consensus_classifycnv", mode: params.get('publish_dir_mode', 'copy'), overwrite: true, pattern: 'classifycnv_out/Scoresheet.txt'
 
     input:
@@ -76,19 +76,26 @@ process CLASSIFYCNV_SCORE {
     script:
     def genome_build = (params.get('genome_build', params.get('build', 'GRCh38')).toLowerCase().contains('38')) ? 'hg38' : 'hg19'
     def classifycnv_name = params.get('classifycnv_path', '') ? file(params.classifycnv_path).name : 'ClassifyCNV.py'
-    def classifycnv_enabled = classifycnv_dir ? true : false
+    def classifycnv_staged = classifycnv_dir ? true : false
     """
     #!/bin/bash
     set -euo pipefail
     mkdir -p classifycnv_out
 
-    # Execute ClassifyCNV when configured — fail loudly on error (NEVER mask crashes with '|| true')
-    if [ "${classifycnv_enabled}" = "true" ]; then
+    # Resolve container-bundled ClassifyCNV first (or explicit staged override via params.classifycnv_path).
+    # Fail loudly on error (NEVER mask crashes with '|| true').
+    CLASSIFY_SCRIPT=""
+    if [ "${classifycnv_staged}" = "true" ]; then
         CLASSIFY_SCRIPT="${classifycnv_dir}/${classifycnv_name}"
         if [ ! -f "\${CLASSIFY_SCRIPT}" ]; then
             echo "ERROR: Configured ClassifyCNV script not found inside staged directory: \${CLASSIFY_SCRIPT}" >&2
             exit 1
         fi
+    elif [ -f "/opt/ClassifyCNV/ClassifyCNV.py" ]; then
+        CLASSIFY_SCRIPT="/opt/ClassifyCNV/ClassifyCNV.py"
+    fi
+
+    if [ -n "\${CLASSIFY_SCRIPT}" ]; then
         if [ -s "${calls_bed}" ]; then
             if ! command -v bedtools >/dev/null 2>&1; then
                 echo "ERROR: ClassifyCNV requires bedtools on PATH, but bedtools was not found in the active container." >&2
@@ -112,7 +119,7 @@ process CLASSIFYCNV_SCORE {
             echo "NOT_EVALUATED" > classifycnv_mode.flag
         fi
     else
-        echo "[CLASSIFYCNV_SCORE] params.classifycnv_path not configured; stamping CLASSIFYCNV_CLASS=Not_Evaluated (never fabricating VUS 0.0)." >&2
+        echo "[CLASSIFYCNV_SCORE] Neither container-bundled /opt/ClassifyCNV/ClassifyCNV.py nor params.classifycnv_path found; stamping CLASSIFYCNV_CLASS=Not_Evaluated." >&2
         : > classifycnv_scoresheet.handoff.txt
         echo "NOT_EVALUATED" > classifycnv_mode.flag
     fi

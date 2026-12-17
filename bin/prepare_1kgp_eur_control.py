@@ -9,6 +9,7 @@ Prepares the harmonized n=20 1KGP European (CEU) Control Arm:
 import os, sys, gzip, subprocess
 from pathlib import Path
 
+# Ensure sibling bin/lib helpers are importable regardless of working directory
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -20,6 +21,7 @@ from lib.kgp_truthset_utils import (
     write_sorted_bed,
 )
 
+# Configurable input paths for 1KGP Phase 3 index, SV truthset VCF, liftOver, and hg38 targets
 KGP_BASE_DIR = os.environ.get("KGP_EXOMES_DIR", "data/1kgp_exomes_fastq")
 INDEX_FILE = os.environ.get("KGP_INDEX_FILE", os.path.join(KGP_BASE_DIR, "20130502.phase3.sequence.index"))
 TRUTH_VCF = os.environ.get("KGP_TRUTH_VCF", os.path.join(KGP_BASE_DIR, "truthset", "ALL.wgs.mergedSV.v8.20130502.svs.genotypes.vcf.gz"))
@@ -27,6 +29,7 @@ LIFTOVER = os.environ.get("KGP_LIFTOVER_BIN", os.path.join(KGP_BASE_DIR, "truths
 CHAIN = os.environ.get("KGP_LIFTOVER_CHAIN", os.path.join(KGP_BASE_DIR, "truthset", "hg19ToHg38.over.chain.gz"))
 TARGET_BED = os.environ.get("KGP_TARGET_BED", os.path.join(KGP_BASE_DIR, "20130108.exome.targets.hg38.merged.bed"))
 
+# Output directory layout for CEU manifests, sex annotations, and lifted GRCh38 truth BEDs
 DEST_DIR = os.environ.get("KGP_EUR_DEST_DIR", "data/1kgp_eur_control_fastq")
 TRUTH_DIR = os.path.join(DEST_DIR, "truthset")
 MANIFEST = os.path.join(DEST_DIR, "sample_fastq_manifest.tsv")
@@ -38,12 +41,14 @@ TRUTH_HG38_GW = os.path.join(TRUTH_DIR, "1kgp-20-ceu-genome-wide.hg38.bed")
 TRUTH_UNMAPPED = os.path.join(TRUTH_DIR, "unmapped_ceu.bed")
 TRUTH_HG38_EXOME = os.path.join(TRUTH_DIR, "1kgp-20-ceu-exome-cnv-truthset.hg38.bed")
 
+# Target sample count matching the paired European control arm design
 N_SAMPLES = 20
 
 def main():
+    """Build manifests, sex metadata, and GRCh38 exome CNV truth BED for the 20-sample CEU control arm."""
     os.makedirs(TRUTH_DIR, exist_ok=True)
 
-    # 1. Read VCF sample IDs
+    # 1. Read VCF sample IDs so only samples present in the Phase 3 SV truthset can be selected
     with gzip.open(TRUTH_VCF, "rt") as f:
         for line in f:
             if line.startswith("#CHROM"):
@@ -57,6 +62,7 @@ def main():
     seen_pairs = set()
     md5_dict = {}
     with open(INDEX_FILE) as f:
+        # Resolve column positions dynamically from the 1KGP sequence index header
         hdr = f.readline().strip().split("\t")
         si = hdr.index("SAMPLE_NAME")
         pi = hdr.index("POPULATION")
@@ -71,10 +77,12 @@ def main():
         bci = hdr.index("BASE_COUNT")
         m5i = hdr.index("MD5")
         max_i = max(si, pi, ci, mi, gi, wi, fi, p2i, ri, rci, bci, m5i)
+        # Filter for non-withdrawn Broad Institute HiSeq 2000 paired exome runs in CEU
         for line in f:
             r = line.strip().split("\t")
             if len(r) <= max_i:
                 continue
+            # Record MD5 for every file path so mate-2 checksums are available below
             md5_dict[r[fi]] = r[m5i]
             if (r[pi] == "CEU" and r[ci] == "BI" and "HiSeq 2000" in r[mi]
                     and r[gi] == "exome" and r[wi] == "0"
@@ -91,10 +99,12 @@ def main():
                         r1=r[fi], r2=r[p2i], md5=r[m5i]
                     ))
 
+    # Pick the first 20 samples lexicographically for deterministic cohort selection
     selected_ids = sorted(ceu_runs.keys())[:N_SAMPLES]
     assert len(selected_ids) == N_SAMPLES, f"Expected {N_SAMPLES} CEU samples, found {len(selected_ids)}"
     base_url = "http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/phase3/"
 
+    # Emit both the sample-level summary manifest and the full per-run lane manifest
     total_runs = 0
     with open(MANIFEST, "w") as out, open(RUNS_MANIFEST, "w") as rout:
         out.write(
@@ -106,6 +116,7 @@ def main():
             "FastqR1_RelPath\tFastqR2_RelPath\tFastqR1_MD5\tFastqR2_MD5\n"
         )
         for s in selected_ids:
+            # Order lanes by RunAccession and choose the deepest run as the representative summary row
             runs = sorted(ceu_runs[s], key=lambda x: x["run"])
             rep = max(runs, key=lambda x: x["base_count"])
             tot_bc = sum(x["base_count"] for x in runs)
@@ -125,13 +136,14 @@ def main():
                 )
     print(f"[1/4] Wrote manifests for {len(selected_ids)} CEU samples ({total_runs} total runs): {MANIFEST} & {RUNS_MANIFEST}")
 
-    # 3. Fetch official 1KGP panel for exact sex annotations
+    # 3. Fetch official 1KGP panel from public S3 mirror for exact biological sex annotations
     if not os.path.exists(PANEL_LOCAL) or os.path.getsize(PANEL_LOCAL) == 0:
         subprocess.run([
             "aws", "s3", "cp", "--no-sign-request",
             "s3://1000genomes/release/20130502/integrated_call_samples_v3.20130502.ALL.panel",
             PANEL_LOCAL
         ], check=True)
+    # Map 1KGP sample IDs to canonical M/F sex codes for CLAMMS and GATK-gCNV ploidy priors
     sex_map = {}
     with open(PANEL_LOCAL) as f:
         next(f)
@@ -172,6 +184,7 @@ def main():
         min_match=0.95,
         max_len_distortion=0.10,
     )
+    # Restrict lifted genome-wide calls to intervals overlapping the exome capture BED
     exome_cnt, gw_cnt = filter_bed_by_targets(TRUTH_HG38_GW, TARGET_BED, TRUTH_HG38_EXOME)
     print(
         f"[4/4] Lifted over (-minMatch=0.95, dropped {lo_stats['dropped_length_distortion']:,} distorted) "

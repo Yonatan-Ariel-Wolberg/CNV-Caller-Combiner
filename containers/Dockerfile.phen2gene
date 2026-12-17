@@ -1,0 +1,67 @@
+# ==============================================================================
+# Dockerfile.phen2gene — Tier B Standardised Phen2Gene v1.2.3 + Offline H2GKB
+# ==============================================================================
+# Policy Tier: Tier B (Standardised In-House Container)
+# Base Image:  python:3.12.8-slim-bookworm (unified with Dockerfile.train & Dockerfile.denet)
+# Security:    Non-root user (appuser, UID/GID 10001) per CIS Docker Benchmark 4.1,
+#              exact pinned commit SHA & PyPI versions, bundled offline H2GKBs v1.1.0.
+#
+# Build:
+#   docker build -f containers/Dockerfile.phen2gene \
+#       -t ywolberg/cnv-caller-combiner:phen2gene-1.2.3 .
+#   apptainer build --fakeroot ywolberg-cnv-caller-combiner-phen2gene-1.2.3.img \
+#       containers/phen2gene.def
+# ==============================================================================
+FROM python:3.12.8-slim-bookworm
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+LABEL org.opencontainers.image.title="CNV-Caller-Combiner Phen2Gene" \
+      org.opencontainers.image.version="1.2.3" \
+      org.opencontainers.image.description="Self-contained Phen2Gene + bundled offline H2GKB for HPO-driven CNV prioritisation" \
+      org.opencontainers.image.authors="Yonatan Wolberg" \
+      org.opencontainers.image.source="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner"
+
+ARG PHEN2GENE_COMMIT=47ab30af0751ff4d2060e9bf241c0a758cd0d7a3
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PATH="/usr/local/bin:/opt/Phen2Gene:${PATH}" \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PHEN2GENE_HOME="/opt/Phen2Gene" \
+    PHEN2GENE_KB="/opt/Phen2Gene/lib/H2GKBs"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl git procps unzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir \
+        numpy==1.26.4 \
+        pandas==2.2.3 \
+        scipy==1.13.1 \
+        networkx==3.3 \
+        matplotlib==3.8.4 \
+        seaborn==0.13.2 \
+    && git clone https://github.com/WGLab/Phen2Gene.git /opt/Phen2Gene \
+    && cd /opt/Phen2Gene \
+    && git checkout --detach "${PHEN2GENE_COMMIT}" \
+    && rm -rf /opt/Phen2Gene/.git \
+    && mkdir -p /opt/Phen2Gene/lib/H2GKBs \
+    && curl -fsSL "https://github.com/WGLab/Phen2Gene/releases/download/1.1.0/H2GKBs.zip" -o /tmp/H2GKBs.zip \
+    && unzip -q /tmp/H2GKBs.zip -d /opt/Phen2Gene/lib/H2GKBs \
+    && rm -f /tmp/H2GKBs.zip \
+    && echo "/opt/Phen2Gene/lib/H2GKBs" > /opt/Phen2Gene/lib/h2gpath.config \
+    && chmod -R a+rX /opt/Phen2Gene \
+    && printf '#!/bin/sh\nexec python3 /opt/Phen2Gene/phen2gene.py "$@"\n' > /usr/local/bin/phen2gene \
+    && chmod 0755 /usr/local/bin/phen2gene \
+    && groupadd -g 10001 appuser \
+    && useradd -u 10001 -g 10001 -m -s /bin/bash appuser \
+    && mkdir -p /workspace \
+    && chown -R 10001:10001 /workspace \
+    && chmod 0755 /workspace
+
+WORKDIR /workspace
+USER 10001:10001
+ENTRYPOINT []
+CMD ["phen2gene", "-h"]

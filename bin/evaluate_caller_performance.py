@@ -20,6 +20,13 @@
 #   - Probe-Level (Target-Centric): Evaluates discrete target capture probe baits.
 #   - 4-Group Size Stratification: Small (<10 kb), Mid-size (10-100 kb), Large (>=100 kb), Total.
 # =============================================================================
+"""Dual-track exome CNV caller and ensemble performance evaluation engine.
+
+Computes both Track 1 (probe-level baited overlap across all evaluated samples and
+DEL/DUP copy-states, preserving exact 2*N*P confusion-matrix conservation) and
+Track 2 (discrete call-level variant-centric reciprocal-overlap matching), stratified
+across four genomic size regimes (<10 kb, 10-100 kb, >=100 kb, and Total).
+"""
 
 import argparse
 import bisect
@@ -29,6 +36,7 @@ import sys
 import pandas as pd
 import numpy as np
 
+# Add sibling bin/ directory to sys.path so shared IntervalIndex utilities load cleanly
 _BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
@@ -39,6 +47,7 @@ except Exception:
 
 
 def parse_args():
+    """Parse CLI arguments specifying truth/callset/probe BEDs, sample universe, and overlap thresholds."""
     parser = argparse.ArgumentParser(
         description='Evaluate CNV caller performance taking into account sample ID, CNV type, probe overlap, and reciprocal overlap.'
     )
@@ -67,6 +76,7 @@ def parse_args():
 
 def load_map_file(map_file):
     """Load sample ID mapping into forward dictionary mapping source IDs to canonical IDs."""
+    # Return empty map gracefully when no mapping file is configured or file is empty
     if not map_file or not os.path.exists(map_file) or os.path.getsize(map_file) == 0:
         return {}
     id_map = {}
@@ -90,6 +100,7 @@ def norm_chrom(c):
 def norm_type(t):
     """Normalize CNV copy-state to DEL, DUP, or CNV (0=DEL, 1=DUP)."""
     s = str(t).strip().upper()
+    # Map both numeric encodings (0/1 or diploid CN 3/4) and text synonyms to canonical DEL/DUP
     if 'DUP' in s or s in ('1', '1.0', '3', '4', 'GAIN', 'DUPLICATION'):
         return 'DUP'
     if 'DEL' in s or s in ('0', '0.0', 'LOSS', 'DELETION'):
@@ -102,6 +113,7 @@ def load_cohort_samples(cohort_arg, id_map=None):
     if not cohort_arg:
         return None
     raw_ids = []
+    # Accept either a samplesheet/manifest file on disk or an inline comma-separated sample list
     if os.path.exists(cohort_arg) and os.path.isfile(cohort_arg):
         header_tokens = {'sample', 'sample_id', 'sampleid', 'id', 'bam', 'cram'}
         with open(cohort_arg, 'r', encoding='utf-8', errors='replace') as fh:
@@ -115,6 +127,7 @@ def load_cohort_samples(cohort_arg, id_map=None):
                     tok = s.split(',')[0].strip()
                 else:
                     tok = s.split()[0].strip()
+                # Skip column header rows on line 0
                 if line_idx == 0 and tok.lower() in header_tokens:
                     continue
                 if tok:
@@ -126,6 +139,7 @@ def load_cohort_samples(cohort_arg, id_map=None):
                 raw_ids.append(t)
     if not raw_ids:
         return None
+    # Translate loaded sample IDs through id_map when a crosswalk file was provided
     if id_map:
         return sorted({id_map.get(s, s) for s in raw_ids})
     return sorted(set(raw_ids))
@@ -145,6 +159,7 @@ def load_bed_file(bed_file):
     if not bed_file or not os.path.exists(bed_file) or os.path.getsize(bed_file) == 0:
         return pd.DataFrame(columns=['chr', 'start', 'end'])
     rows = []
+    # Stream line-by-line with utf-8-sig to tolerate Excel BOMs and malformed BED lines cleanly
     try:
         with open(bed_file, 'r', encoding='utf-8-sig', errors='replace') as fh:
             for raw_line in fh:
@@ -162,6 +177,7 @@ def load_bed_file(bed_file):
                     end = int(parts[2].strip())
                 except ValueError:
                     continue
+                # Reject negative or zero/negative-width intervals
                 if start < 0 or end <= start:
                     continue
                 rows.append((chrom, start, end))
@@ -178,6 +194,7 @@ def load_cnv_file(cnv_file, id_map=None):
     if not cnv_file or not os.path.exists(cnv_file) or os.path.getsize(cnv_file) == 0:
         return pd.DataFrame(columns=empty_cols)
     rows = []
+    # Parse 5-column BED entries, normalising chromosome names, CNV types, and sample IDs
     try:
         with open(cnv_file, 'r', encoding='utf-8-sig', errors='replace') as fh:
             for raw_line in fh:
@@ -211,6 +228,7 @@ def load_cnv_file(cnv_file, id_map=None):
 def build_probes_lookup(probes_df):
     """Build exact per-chromosome IntervalIndex for capture probes (AUD-082)."""
     probes_by_chr = {}
+    # Sort probes per chromosome and index them via IntervalIndex (or sorted lists fallback)
     for chrom, grp in probes_df.groupby('chr'):
         sorted_p = grp.sort_values(['start', 'end'])
         starts = sorted_p['start'].tolist()
@@ -229,6 +247,7 @@ def _query_probe_indices(chrom, start, end, probes_lookup):
     if c_str not in probes_lookup or end <= start:
         return set()
     entry = probes_lookup[c_str]
+    # Prefer O(log N + k) IntervalIndex payload queries when available
     if IntervalIndex is not None and isinstance(entry, IntervalIndex):
         return set(entry.query_payloads(start, end))
     matched = set()
@@ -251,6 +270,20 @@ def count_overlapping_probes(chrom, start, end, probes_lookup):
     return len(_query_probe_indices(chrom, start, end, probes_lookup))
 
 
+# =============================================================================
+# EVALUATED SAMPLE-UNIVERSE RESOLUTION (UNBIASED RECALL & SPECIFICITY GUARD)
+# =============================================================================
+# A classic hidden trap in multi-sample CNV benchmarking is taking the set
+# intersection (truth_samples & callset_samples). Whenever a conservative caller
+# or strict quality filter emits zero calls for a sample carrying a real truth
+# CNV, intersecting the two sets silently drops that patient from the evaluation
+# — erasing their false negatives and artificially inflating reported Sensitivity!
+#
+# Similarly, dropping non-carrier cohort samples that carry false-positive calls
+# artificially inflates Precision. The 3-tier precedence below guarantees that
+# every evaluated patient (including 0-call truth carriers and FP-only controls)
+# stays in the denominator with zero silent attrition.
+# =============================================================================
 def resolve_evaluated_samples(truth_df, callset_df, cohort_samples=None, restrict_to_truth_samples=False):
     """
     Resolve the evaluated sample universe without silently dropping zero-call truth-carrier
@@ -269,6 +302,7 @@ def resolve_evaluated_samples(truth_df, callset_df, cohort_samples=None, restric
     t_samps = set(truth_df['sample_norm'].unique()) if (truth_df is not None and not truth_df.empty) else set()
     c_samps = set(callset_df['sample_norm'].unique()) if (callset_df is not None and not callset_df.empty) else set()
 
+    # Precedence 1: Explicit cohort manifest (optionally intersected with truth carriers)
     if cohort_samples:
         cohort_set = set(cohort_samples)
         if restrict_to_truth_samples and t_samps:
@@ -276,9 +310,11 @@ def resolve_evaluated_samples(truth_df, callset_df, cohort_samples=None, restric
             return sorted(inter) if inter else sorted(cohort_set)
         return sorted(cohort_set)
 
+    # Precedence 2: Restrict strictly to truth-annotated samples when requested
     if restrict_to_truth_samples and t_samps:
         return sorted(t_samps)
 
+    # Precedence 3: Union of truth and callset samples so neither FNs nor FPs vanish
     return sorted(t_samps | c_samps)
 
 
@@ -304,6 +340,7 @@ def categorize_probes(probes_df, truth_df, callset_df, cohort_samples=None, rest
     if not eval_samples:
         return ['TN'] * len(probe_indices)
 
+    # For each sample, record truth and called CNV types per probe then assign TP/FN/FP/TN
     categories = []
     for s in eval_samples:
         s_tdf = truth_df[truth_df['sample_norm'] == s] if (truth_df is not None and not truth_df.empty) else pd.DataFrame()
@@ -323,6 +360,7 @@ def categorize_probes(probes_df, truth_df, callset_df, cohort_samples=None, rest
                 for pid in matched:
                     c_types_by_probe.setdefault(pid, set()).add(row['cnv_type'])
 
+        # Require matching copy-state (DEL with DEL, DUP with DUP) for a probe to count as TP
         for pid in probe_indices:
             t_set = t_types_by_probe.get(pid)
             c_set = c_types_by_probe.get(pid)
@@ -349,6 +387,7 @@ def compute_metrics(categories, beta=2):
         vals = categories.tolist()
     else:
         vals = list(categories)
+    # Count discrete confusion categories and delegate formulas to compute_metrics_from_counts
     tp = sum(1 for x in vals if x == 'TP')
     fp = sum(1 for x in vals if x == 'FP')
     fn = sum(1 for x in vals if x == 'FN')
@@ -359,23 +398,81 @@ def compute_metrics(categories, beta=2):
     return sens, prec, tp, tn, fp, fn, spec, f_beta, mcc
 
 
+# =============================================================================
+# CLINICAL CLASSIFICATION METRICS, F2-SCORE & MCC (WITH ZERO-DENOMINATOR GUARDS)
+# =============================================================================
+# Given discrete confusion-matrix counts (TP, FP, FN, TN), all rates are computed
+# strictly on [0, 1] (MCC on [-1, 1]) obeying exact complementarity invariants:
+#   - Sensitivity (Recall) = TP / (TP + FN)      ;  FNR = FN / (TP + FN) = 1 - Recall
+#   - Precision (PPV)      = TP / (TP + FP)      ;  FDR = FP / (TP + FP) = 1 - Precision
+#   - Specificity (TNR)    = TN / (TN + FP)      ;  FPR = FP / (TN + FP) = 1 - Specificity
+#
+# Why clinical CNV triage optimises F2-score (beta = 2) rather than F1:
+#   The general F_beta harmonic mean is:
+#       F_beta = (1 + beta^2) * (Precision * Recall) / (beta^2 * Precision + Recall)
+#   Setting beta = 2 gives beta^2 = 4, weighting Recall four times as heavily as
+#   Precision: F_2 = 5 * P * R / (4 * P + R). In paediatric clinical diagnostics,
+#   missing a genuine pathogenic deletion/duplication (false negative) can deny a
+#   child a diagnosis, whereas a modest number of false positives can be rapidly
+#   triaged downstream via CatBoost, internal AF filtering, and IGV inspection.
+#
+# Why Matthews Correlation Coefficient (MCC) complements F2 on imbalanced probes:
+#   In exome probe benchmarking, TN >> TP (diploid probes outnumber CNV probes by
+#   > 1,000:1). MCC incorporates all four confusion cells symmetrically:
+#       MCC = (TP*TN - FP*FN) / sqrt((TP+FP)*(TP+FN)*(TN+FP)*(TN+FN))
+#   and only approaches +1 when BOTH positive and negative classes perform well.
+#   Every denominator is explicitly guarded against 0 (empty callset / single-class
+#   stratum -> 0.0 instead of NaN or ZeroDivisionError), and all four marginal sums
+#   are cast to Python float64 before multiplication to prevent 32-bit integer
+#   overflow across multi-million-probe cohorts.
+# =============================================================================
 def compute_metrics_from_counts(tp, fp, fn, tn, beta=2):
     """Compute standard classification metrics strictly on scale 0 to 1."""
+    # Guard every marginal denominator against zero division so empty callsets or
+    # zero-truth strata return clean finite 0.0 values instead of NaN / exceptions.
     sens = tp / (tp + fn) if (tp + fn) > 0 else 0.0
     prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
     spec = tn / (tn + fp) if (tn + fp) > 0 else 0.0
     fpr = fp / (tn + fp) if (tn + fp) > 0 else 0.0
     fnr = fn / (tp + fn) if (tp + fn) > 0 else 0.0
 
+    # Recall-weighted F-beta score: at beta = 2, (1 + beta^2) = 5 and beta^2 = 4,
+    # prioritising clinical sensitivity 4x over precision in diagnostic screening.
     f_beta_denom = (beta ** 2 * prec) + sens
     f_beta = (1 + beta ** 2) * (prec * sens) / f_beta_denom if f_beta_denom > 0 else 0.0
 
+    # Cast marginal sums to float64 before taking the product so large TN counts
+    # across thousands of exomes x hundreds of thousands of probes never overflow.
     mcc_denom = math.sqrt(float(tp + fp) * float(tp + fn) * float(tn + fp) * float(tn + fn))
     mcc = ((tp * tn) - (fp * fn)) / mcc_denom if mcc_denom > 0 else 0.0
 
     return sens, prec, tp, tn, fp, fn, spec, f_beta, mcc, fpr, fnr
 
 
+# =============================================================================
+# TRACK 2: DISCRETE CALL-LEVEL (VARIANT-CENTRIC) MATCHING ENGINE
+# =============================================================================
+# Why Dual-Track evaluation pairs Track 2 (discrete calls) with Track 1 (probes):
+#   - On the probe track alone, a single 5 Mb deletion covering 1,500 probes carries
+#     1,500x more weight than a single-exon pathogenic deletion covering 1 probe.
+#   - Track 2 gives every distinct biological CNV event equal unit weight (1 vote
+#     per truth CNV and 1 vote per predicted call) while preserving exact discrete
+#     confusion-matrix conservation:
+#       * TP_calls + FP_calls       == Total Calls Evaluated
+#       * Detected_Truth + FN_Truth == Total Target-Overlapping Truth Events
+#
+# Matching criteria (within identical sample ID, chromosome, and DEL/DUP type):
+#   1. Bilateral reciprocal overlap: overlap / L_call >= min_ro AND
+#      overlap / L_truth >= min_ro (default 50%) for size-matched calls.
+#   2. Unilateral exome containment: overlap / L_call >= min_unilat (50%) when
+#      a broad microarray/cytogenetic truth call spans unsequenced introns or
+#      extends beyond captured exons (t_len >= c_len or ro_t >= 10%).
+#   3. Target probe-verified overlap: the intersection spans >= min_probe_overlap
+#      physical capture baits with >= 20% call containment.
+#   Crucially, the inner loop evaluates ALL overlapping truth intervals without a
+#   premature 'break' so a single broad call spanning two adjacent truth intervals
+#   credits every truth event it genuinely recovers.
+# =============================================================================
 def evaluate_calls_sample_aware(
     truth_df,
     callset_df,
@@ -403,7 +500,9 @@ def evaluate_calls_sample_aware(
         restrict_to_truth_samples=restrict_to_truth_samples,
     ))
 
-    # Filter truth events to evaluated cohort samples AND target-overlapping intervals (AUD-085)
+    # Restrict benchmark truth events strictly to evaluated cohort samples AND
+    # intervals overlapping >= min_p physical exome capture probes (off-target
+    # intronic/intergenic CNVs are physically invisible to exome sequencing).
     truth_eval_rows = []
     for idx, r in truth_df.iterrows():
         if r['sample_norm'] not in eval_samples:
@@ -411,7 +510,7 @@ def evaluate_calls_sample_aware(
         if count_overlapping_probes(r['chr'], int(r['start']), int(r['end']), probes_lookup) >= min_p:
             truth_eval_rows.append((idx, r))
 
-    # Index truth by (sample_norm, chrom, cnv_type)
+    # Bucket truth intervals by (sample, chromosome, DEL/DUP) for O(1) lookup per call.
     truth_dict = {}
     for idx, r in truth_eval_rows:
         k = (r['sample_norm'], r['chr'], r['cnv_type'])
@@ -423,6 +522,9 @@ def evaluate_calls_sample_aware(
     fp_calls = 0
     detected_truth_indices = set()
 
+    # Classify every candidate call strictly into TP_calls or FP_calls (conserving
+    # TP_calls + FP_calls == len(call_eval_df)) while recording every unique truth
+    # index recovered so fragmented calls never double-count sensitivity > 1.0.
     for _, r in call_eval_df.iterrows():
         c_chrom = r['chr']
         c_start = int(r['start'])
@@ -431,6 +533,7 @@ def evaluate_calls_sample_aware(
         c_type = r['cnv_type']
         c_sample = r['sample_norm']
 
+        # Calls failing the minimum exome probe overlap floor are counted as off-target FPs.
         n_probes = count_overlapping_probes(c_chrom, c_start, c_end, probes_lookup)
         if n_probes < min_p:
             fp_calls += 1
@@ -441,6 +544,7 @@ def evaluate_calls_sample_aware(
 
         if k in truth_dict:
             # Evaluate ALL overlapping truth intervals (no premature break; AUD-085)
+            # so a composite call intersecting two truth segments credits both.
             for t_start, t_end, t_idx in truth_dict[k]:
                 t_len = max(1, t_end - t_start)
                 ov_start = max(c_start, t_start)
@@ -451,6 +555,8 @@ def evaluate_calls_sample_aware(
                     ro_c = ov / c_len
                     ro_t = ov / t_len
 
+                    # Three harmonised overlap paths bridging exon-bounded WES calls
+                    # with broad array-CGH / WGS gold-standard truth coordinates.
                     is_bilat = (ro_c >= min_ro and ro_t >= min_ro)
                     is_unilat = (ro_c >= min_unilat and (t_len >= c_len or ro_t >= 0.10))
                     is_probe_supported = count_overlapping_probes(c_chrom, ov_start, ov_end, probes_lookup) >= min_p
@@ -464,6 +570,10 @@ def evaluate_calls_sample_aware(
         else:
             fp_calls += 1
 
+    # Discrete confusion conservation:
+    #   - Precision is call-centric:  TP_calls / (TP_calls + FP_calls)
+    #   - Sensitivity is truth-centric: Detected_Truth / Total_Truth (bounded in [0, 1])
+    #   - FN_Truth = Total_Truth - Detected_Truth (exact conservation: Detected + FN = Total)
     total_truth_n = len(truth_eval_rows)
     detected_count = len(detected_truth_indices)
     fn_truth = max(0, total_truth_n - detected_count)
@@ -486,6 +596,27 @@ def evaluate_calls_sample_aware(
     }
 
 
+# =============================================================================
+# TRACK 1: TARGET-CENTRIC PROBE-LEVEL EVALUATION (EXACT 2*N*P CONSERVATION)
+# =============================================================================
+# Unlike discrete call-level evaluation (where True Negatives are mathematically
+# undefined because an arbitrary number of diploid intervals could be drawn),
+# projecting both truth and candidate CNVs onto the fixed set of P exome capture
+# probes yields a closed finite universe of 2 * N * P binary decisions (N evaluated
+# samples x 2 copy-state polarities {DEL, DUP} x P probes).
+#
+# For every (sample, copy-state) pair:
+#   - TP = |T_probes & C_probes|  (truth probes accurately called with matching polarity)
+#   - FP = |C_probes - T_probes|  (called probes lacking matching truth)
+#   - FN = |T_probes - C_probes|  (truth probes missed by the caller)
+#   - TN = P - (TP + FP + FN)     (diploid probes accurately left uncalled)
+# Guaranteeing exact conservation: TP + FP + FN + TN == P per stratum, and
+# sum(TP + FP + FN + TN) == 2 * N * P across the entire cohort!
+#
+# Probe-level scoring also immunises benchmarking against caller segmentation
+# fragmentation (splitting one 50 kb deletion into two 25 kb segments still yields
+# identical probe-level TP/FP/FN counts).
+# =============================================================================
 def evaluate_probes_sample_aware(
     truth_df, callset_df, probes_df, probes_lookup,
     cohort_samples=None, restrict_to_truth_samples=False,
@@ -508,11 +639,13 @@ def evaluate_probes_sample_aware(
     sample_tp, sample_fp, sample_fn, sample_tn = 0, 0, 0, 0
 
     def get_probe_indices_for_spans(chrom, spans):
+        """Return the union of target probe indices overlapped by a list of (start, end) spans."""
         matched = set()
         for s, e in spans:
             matched.update(_query_probe_indices(chrom, int(s), int(e), probes_lookup))
         return matched
 
+    # Accumulate confusion counts across all (sample, DEL/DUP) strata preserving exact 2*N*P conservation
     for s in eval_samples:
         s_tdf = truth_df[truth_df['sample_norm'] == s]
         s_cdf = callset_df[callset_df['sample_norm'] == s]
@@ -529,6 +662,7 @@ def evaluate_probes_sample_aware(
             for chrom, grp in c_sub.groupby('chr'):
                 c_probes.update(get_probe_indices_for_spans(chrom, zip(grp['start'], grp['end'])))
 
+            # Disjoint set algebra guarantees exact per-sample probe conservation: TP + FP + FN + TN = P
             tp = len(t_probes & c_probes)
             fp = len(c_probes - t_probes)
             fn = len(t_probes - c_probes)
@@ -542,6 +676,22 @@ def evaluate_probes_sample_aware(
     return compute_metrics_from_counts(sample_tp, sample_fp, sample_fn, sample_tn)
 
 
+# =============================================================================
+# SIZE-STRATIFIED PROBE EVALUATION (BOUNDARY-SAFE CROSS-STRATUM MATCHING)
+# =============================================================================
+# Exome CNV callers behave very differently across size scales (<10 kb focal,
+# 10-100 kb mid-size, and >=100 kb macro CNVs). However, naive stratification
+# (comparing Small truth strictly against Small calls) introduces a severe bin-
+# edge artefact: if a true 9.8 kb deletion is called by an algorithm as 10.3 kb,
+# naive binning marks it as an FN in Small AND an FP in Mid-size simultaneously!
+#
+# To eliminate boundary double-penalisation while preserving exact additivity:
+#   - TP_stratum = |T_probes_stratum & C_probes_total|  (truth in bin hit by ANY call)
+#   - FP_stratum = |C_probes_stratum - T_probes_total|  (call in bin lacking ANY truth)
+#   - FN_stratum = |T_probes_stratum - C_probes_total|  (truth in bin missed by ALL calls)
+# Additionally, eval_samples is resolved from the UNSTRATIFIED total tables so an
+# empty size bin retains the identical cohort sample denominator N.
+# =============================================================================
 def evaluate_probes_stratified(
     truth_stratum_df, truth_total_df, callset_stratum_df, callset_total_df,
     probes_df, probes_lookup, cohort_samples=None, restrict_to_truth_samples=False,
@@ -553,6 +703,7 @@ def evaluate_probes_stratified(
     if total_target_probes == 0:
         return compute_metrics_from_counts(0, 0, 0, 0)
 
+    # Always resolve the sample universe from total (unstratified) tables so empty strata keep exact N
     eval_samples = resolve_evaluated_samples(
         truth_total_df, callset_total_df,
         cohort_samples=cohort_samples,
@@ -564,11 +715,13 @@ def evaluate_probes_stratified(
     sample_tp, sample_fp, sample_fn, sample_tn = 0, 0, 0, 0
 
     def get_probe_indices_for_spans(chrom, spans):
+        """Return the union of target probe indices overlapped by a list of (start, end) spans."""
         matched = set()
         for s, e in spans:
             matched.update(_query_probe_indices(chrom, int(s), int(e), probes_lookup))
         return matched
 
+    # Cross-check stratum truth against total calls (and stratum calls against total truth) to prevent boundary double penalties
     for s in eval_samples:
         s_tdf_stratum = truth_stratum_df[truth_stratum_df['sample_norm'] == s]
         s_tdf_total = truth_total_df[truth_total_df['sample_norm'] == s]
@@ -597,6 +750,7 @@ def evaluate_probes_stratified(
             for chrom, grp in c_sub_tot.groupby('chr'):
                 c_probes_tot.update(get_probe_indices_for_spans(chrom, zip(grp['start'], grp['end'])))
 
+            # Cross-stratum match avoids penalising a caller whose valid CNV slightly crosses a 10 kb / 100 kb bin edge
             tp = len(t_probes_strat & c_probes_tot)
             fp = len(c_probes_strat - t_probes_tot)
             fn = len(t_probes_strat - c_probes_tot)
@@ -619,6 +773,7 @@ def filter_by_size(df, min_bp=0, max_bp=float('inf')):
 
 
 def format_section(header, metrics):
+    """Format a bracketed size-stratum performance block for downstream text parsers."""
     sens, prec, tp, tn, fp, fn, spec, f2, mcc, fpr, fnr = metrics
     return [
         f"[{header}]",
@@ -638,6 +793,8 @@ def format_section(header, metrics):
 
 
 def main():
+    """CLI entrypoint orchestrating probe-level, size-stratified, and call-level CNV benchmarking."""
+    # Load mapping, target capture probes, truth/callset BEDs, and cohort sample universe
     args = parse_args()
     id_map = load_map_file(args.map_file)
     probes_df = load_bed_file(args.probes_bed)
@@ -649,13 +806,14 @@ def main():
     restrict_truth = bool(args.restrict_to_truth_samples)
 
     # -------------------------------------------------------------------------
-    # 1. SAMPLE-AWARE, TYPE-CONCORDANT PROBE-LEVEL EVALUATION
+    # 1. SAMPLE-AWARE, TYPE-CONCORDANT PROBE-LEVEL EVALUATION (TOTAL + 3 SIZE BINS)
     # -------------------------------------------------------------------------
     m_total = evaluate_probes_sample_aware(
         truth_cnv, callset_cnv, probes_df, probes_lookup,
         cohort_samples=cohort_samples, restrict_to_truth_samples=restrict_truth,
     )
 
+    # Small CNVs (<10 kb)
     truth_small = filter_by_size(truth_cnv, 0, 10000)
     call_small = filter_by_size(callset_cnv, 0, 10000)
     m_small = evaluate_probes_stratified(
@@ -663,6 +821,7 @@ def main():
         cohort_samples=cohort_samples, restrict_to_truth_samples=restrict_truth,
     )
 
+    # Mid-size CNVs (10-100 kb)
     truth_mid = filter_by_size(truth_cnv, 10000, 100000)
     call_mid = filter_by_size(callset_cnv, 10000, 100000)
     m_mid = evaluate_probes_stratified(
@@ -670,6 +829,7 @@ def main():
         cohort_samples=cohort_samples, restrict_to_truth_samples=restrict_truth,
     )
 
+    # Large CNVs (>=100 kb)
     truth_large = filter_by_size(truth_cnv, 100000, float('inf'))
     call_large = filter_by_size(callset_cnv, 100000, float('inf'))
     m_large = evaluate_probes_stratified(
@@ -689,6 +849,7 @@ def main():
         restrict_to_truth_samples=restrict_truth,
     )
 
+    # Format combined global, call-level, and size-stratified evaluation report
     sens_tot, prec_tot, tp_tot, tn_tot, fp_tot, fn_tot, spec_tot, f2_tot, mcc_tot, fpr_tot, fnr_tot = m_total
 
     lines = [
@@ -735,6 +896,7 @@ def main():
 
     output_text = "\n".join(lines) + "\n"
 
+    # Write report to the requested file path or stream to stdout
     if args.output:
         out_dir = os.path.dirname(os.path.abspath(args.output))
         if out_dir:

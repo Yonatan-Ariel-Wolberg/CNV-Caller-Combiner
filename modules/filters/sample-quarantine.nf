@@ -20,6 +20,7 @@ process QUARANTINE_OUTLIER_SAMPLES {
 
     input:
     tuple val(run_name), path(cohort_vcf)
+    path sample_qc_penalties_file
 
     output:
     tuple val(run_name), path('cohort.quarantined.internal-af-filtered.cnv.vcf.gz'), emit: quarantined_vcf
@@ -31,6 +32,9 @@ process QUARANTINE_OUTLIER_SAMPLES {
     def dd_cut      = params.get('quarantine_del_dup_ratio_cutoff', 5.0)
     def aneu_frac   = params.get('quarantine_aneuploidy_chrom_frac', 0.70)
     def thr_opt     = (params.get('quarantine_outlier_threshold', null) != null) ? "--outlier-threshold ${params.quarantine_outlier_threshold}" : ""
+    def mega_bp     = params.get('quarantine_mega_hom_del_bp', 1000000)
+    def has_qc      = sample_qc_penalties_file && !(sample_qc_penalties_file instanceof Collection && sample_qc_penalties_file.isEmpty())
+    def qc_opt      = has_qc ? "--sample-qc-penalties \"${sample_qc_penalties_file}\" --min-viable-depth ${params.get('quarantine_min_viable_depth', 1.0)}" : ""
     """
     python3 "${projectDir}/bin/quarantine_outlier_samples.py" \\
         --input-vcf "${cohort_vcf}" \\
@@ -39,6 +43,8 @@ process QUARANTINE_OUTLIER_SAMPLES {
         --hom-del-cutoff ${hom_del_cut} \\
         --del-dup-ratio-cutoff ${dd_cut} \\
         --aneuploidy-chrom-frac ${aneu_frac} \\
+        --mega-hom-del-bp ${mega_bp} \\
+        ${qc_opt} \\
         ${thr_opt} \\
         --output-audit-tsv "sample_quarantine_audit.tsv" \\
         --output-summary-json "sample_quarantine_summary.json"

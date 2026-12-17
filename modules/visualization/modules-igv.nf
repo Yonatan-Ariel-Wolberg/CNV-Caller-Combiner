@@ -19,12 +19,20 @@ nextflow.enable.dsl=2
  *     on `create_report` errors instead of emitting fake warning HTML.
  */
 
+/**
+ * Generates an offline, standalone HTML IGV report for a single sample using `create_report`.
+ * Extracts strictly alternate-allele carrier variants for `sample_id` (preventing cross-patient
+ * BAM/VCF overlays), clamps coordinates, and splits megabase CNVs exceeding `igv_max_span_bp`
+ * into left/right breakpoint windows so embedded HTML stays memory-safe.
+ * Emits: `report` tuple `(sample_id, <sample_id>_igv_report.html)`.
+ */
 process GENERATE_IGV_REPORT {
     tag "${sample_id}"
     label 'igv_reports'
     publishDir "${params.outdir}/igv_reports", mode: params.get('publish_dir_mode', 'copy')
 
     input:
+    // Per-sample VCF (single- or multi-sample), coordinate-sorted BAM/BAI, and reference FASTA/FAI
     tuple val(sample_id), path(vcf), path(bam), path(bai)
     path fasta
     path fasta_fai
@@ -33,6 +41,7 @@ process GENERATE_IGV_REPORT {
     tuple val(sample_id), path("${sample_id}_igv_report.html"), emit: report
 
     script:
+    // Flanking read window (bp) around each locus and maximum span before splitting into breakpoint pairs
     def flank_bp    = (params.get('igv_flanking', null) != null) ? (params.igv_flanking as int) : 10000
     def max_span_bp = (params.get('igv_max_span_bp', null) != null) ? (params.igv_max_span_bp as int) : 200000
     """
@@ -49,12 +58,15 @@ import sys
 
 in_path, target_sid, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 max_span_bp = int(sys.argv[4])
+# Transparently read plain VCF or BGZF/gzipped VCF inputs
 opener = gzip.open if in_path.endswith(".gz") else open
 
 def strip_md(s):
+    # Normalise duplicate-marked sample IDs (ending in .md) when matching VCF header columns
     return s[:-3] if s.endswith(".md") else s
 
 def is_alt_carrier(fmt_str, sample_val):
+    # Return True only if this sample carries a non-reference alternate allele at this locus
     if not sample_val:
         return False
     fmt_keys = fmt_str.split(":")
@@ -87,6 +99,7 @@ with opener(in_path, "rt", encoding="utf-8", errors="replace") as fin, open(out_
             fout.write(line)
             continue
         if line.startswith("#CHROM"):
+            # Declare custom breakpoint-split INFO tags before emitting the single-sample header
             if max_span_bp > 0:
                 fout.write('##INFO=<ID=ORIG_POS,Number=1,Type=Integer,Description="Original 1-based start before IGV large-CNV breakpoint window split">\\n')
                 fout.write('##INFO=<ID=ORIG_END,Number=1,Type=Integer,Description="Original 1-based end before IGV large-CNV breakpoint window split">\\n')
@@ -114,6 +127,7 @@ with opener(in_path, "rt", encoding="utf-8", errors="replace") as fin, open(out_
         if len(parts) < 8:
             continue
 
+        # Enforce strict carrier-only subsetting so unrelated cohort calls are excluded
         if multi_sample:
             if sample_idx is None or len(parts) <= 9 + sample_idx:
                 continue
@@ -147,6 +161,7 @@ with opener(in_path, "rt", encoding="utf-8", errors="replace") as fin, open(out_
             else:
                 fixed_info.append(tok)
 
+        # Split oversized CNVs into compact LEFT and RIGHT breakpoint records to bound HTML memory
         span_bp = end_pos - pos
         if max_span_bp > 0 and span_bp > max_span_bp:
             base_id = out_parts[2] if out_parts[2] not in ("", ".") else f"{out_parts[0]}_{pos}_{end_pos}"
@@ -174,6 +189,7 @@ print(kept)
 PYEOF
 )
 
+    # 2. Render the standalone IGV HTML when carrier calls exist; otherwise emit a clean empty-state page
     if [ "\${n_calls}" -gt 0 ]; then
         create_report "${sample_id}.carrier_only.vcf" \\
             --fasta "${fasta}" \\
@@ -181,6 +197,7 @@ PYEOF
             --flanking ${flank_bp} \\
             --output "${sample_id}_igv_report.html" \\
             --standalone
+        # Fail loudly if igv-reports exits cleanly but writes a zero-byte HTML report
         if [ ! -s "${sample_id}_igv_report.html" ]; then
             echo "ERROR: create_report produced empty HTML for ${sample_id} (\${n_calls} carrier variants)." >&2
             exit 1
@@ -192,6 +209,7 @@ PYEOF
 
     stub:
     """
+    # Create an empty HTML placeholder for Nextflow -stub-run checks
     touch ${sample_id}_igv_report.html
     """
 }

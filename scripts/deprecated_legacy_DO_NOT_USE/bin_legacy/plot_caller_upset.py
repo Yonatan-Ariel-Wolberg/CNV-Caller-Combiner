@@ -261,7 +261,7 @@ def generate_upset_plot(caller_probes, title, output_path, dest_path):
     plt.close()
 
 def main():
-    probes_bed = "/dataG/ddd/data/resources/canoes/probes_sanger.bed"
+    probes_bed = "/path/to/references/ddd/data/resources/canoes/probes_sanger.bed"
     results_dir = "./results"
     
     print("Loading probes...")
@@ -273,7 +273,7 @@ def main():
         probes_by_chrom[chrom] = (sorted_probes, [p[1] for p in sorted_probes])
         
     # Load first 10 samples from the sample list file
-    sample_list_path = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/sample.list"
+    sample_list_path = "/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/sample.list"
     samples = []
     if os.path.exists(sample_list_path):
         with open(sample_list_path, 'r') as fh:
@@ -302,7 +302,7 @@ def main():
         'DRAGEN': f"{results_dir}/out_DRAGEN/vcfs/*_filtered.cnv.vcf.gz"
     }
     
-    output_dir = "/spaces/ywolberg/cnv_caller_combiner_results_20260819"
+    output_dir = "/path/to/workspace/cnv_caller_combiner_results_20260819"
     artifact_dir = os.environ.get("ARTIFACT_DIR", output_dir)
 
     # Process Raw

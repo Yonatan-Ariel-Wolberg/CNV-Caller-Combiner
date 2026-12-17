@@ -11,7 +11,7 @@ Validates that nextflow.config is correctly configured for:
   2. No hardcoded user-specific bind-mount paths in the default runOptions.
      - params.runOptions must default to an empty string (users customise it
        in their own config or params-file).
-     - No paths like /home/<user> or /dataB/aux appear in the default
+     - No paths like /home/<user> or /path/to/aux appear in the default
        singularity/apptainer runOptions.
   3. The `wits` profile configures the SLURM executor and provides
      Singularity/Apptainer cache paths for the cluster.
@@ -209,7 +209,7 @@ class TestNoHardcodedUserPaths:
         )
 
     def test_no_hardcoded_home_ywolberg(self):
-        """No /home/ywolberg paths should appear as a hardcoded default value."""
+        """No /path/to/home paths should appear as a hardcoded default value."""
         content = _read_config()
         global_section = _global_params_section(content)
         # Strip comment lines (// ...) before checking for hardcoded paths
@@ -217,34 +217,34 @@ class TestNoHardcodedUserPaths:
             l for l in global_section.splitlines()
             if not l.strip().startswith('//')
         )
-        assert '/home/ywolberg' not in non_comment, (
-            "nextflow.config must not contain hardcoded '/home/ywolberg' paths "
+        assert '/path/to/home' not in non_comment, (
+            "nextflow.config must not contain hardcoded '/path/to/home' paths "
             "as a default value in the pre-profiles section"
         )
 
     def test_no_hardcoded_datab_aux(self):
-        """No /dataB/aux paths should appear as a hardcoded default value."""
+        """No /path/to/aux paths should appear as a hardcoded default value."""
         content = _read_config()
         global_section = _global_params_section(content)
         non_comment = '\n'.join(
             l for l in global_section.splitlines()
             if not l.strip().startswith('//')
         )
-        assert '/dataB/aux' not in non_comment, (
-            "nextflow.config must not hardcode '/dataB/aux' as a default parameter "
+        assert '/path/to/aux' not in non_comment, (
+            "nextflow.config must not hardcode '/path/to/aux' as a default parameter "
             "(it belongs in a user-specific params-file)"
         )
 
     def test_no_hardcoded_datag_ddd(self):
-        """No /dataG/ddd paths should appear as a hardcoded default value."""
+        """No /path/to/references/ddd paths should appear as a hardcoded default value."""
         content = _read_config()
         global_section = _global_params_section(content)
         non_comment = '\n'.join(
             l for l in global_section.splitlines()
             if not l.strip().startswith('//')
         )
-        assert '/dataG/ddd' not in non_comment, (
-            "nextflow.config must not hardcode '/dataG/ddd' as a default parameter "
+        assert '/path/to/references/ddd' not in non_comment, (
+            "nextflow.config must not hardcode '/path/to/references/ddd' as a default parameter "
             "(it belongs in a user-specific params-file)"
         )
 
@@ -349,11 +349,11 @@ class TestIcav2DragenLabel:
     """The icav2_dragen label must use params for user-specific paths."""
 
     def test_no_hardcoded_home_ywolberg_in_icav2_label(self):
-        """icav2_dragen label must not hardcode /home/ywolberg."""
+        """icav2_dragen label must not hardcode /path/to/home."""
         content = _read_config()
         label = _icav2_label_section(content)
-        assert '/home/ywolberg' not in label, (
-            "withLabel: 'icav2_dragen' must not hardcode '/home/ywolberg'. "
+        assert '/path/to/home' not in label, (
+            "withLabel: 'icav2_dragen' must not hardcode '/path/to/home'. "
             "Use params.icav2_creds_dir or System.getProperty('user.home') instead."
         )
 
@@ -361,7 +361,7 @@ class TestIcav2DragenLabel:
         """icav2_dragen container must reference a parameter, not a hardcoded path."""
         content = _read_config()
         label = _icav2_label_section(content)
-        # The container line must reference params (not hardcode /home/ywolberg)
+        # The container line must reference params (not hardcode /path/to/home)
         container_line = [l for l in label.splitlines() if 'container' in l]
         assert container_line, "icav2_dragen label must set container"
         assert 'params' in container_line[0] or 'icav2_container' in container_line[0], (
@@ -513,21 +513,21 @@ WITS_WORKFLOWS = [
 ]
 
 PARAMS_CANOES_WITS_JSON = os.path.join(REPO_ROOT, 'params', 'wits', 'params-canoes-wits.json')
-DDD_AFRICA_SAMPLESHEET = "/home/ywolberg/DECIPHERING_DD_DATA/DDD_AFRICA_DATA/batch_3/samplesheet.tsv"
-DDD_AFRICA_TOPLEVEL_SAMPLESHEET = "/home/ywolberg/DECIPHERING_DD_DATA/DDD_AFRICA_DATA/samplesheet_africa.tsv"
-DDD_AFRICA_BAM_GLOB = "/home/ywolberg/DECIPHERING_DD_DATA/DDD_AFRICA_DATA/batch_3/organized_data/**/*.{bam,bam.bai}"
-DDD_AFRICA_DRAGEN_D3S_GLOB = "/home/ywolberg/DECIPHERING_DD_DATA/DDD_AFRICA_DATA/batch_3/organized_data/Proband/D3S/**/*.{cram,cram.crai}"
-WITS_REF_FASTA = "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa"
-WITS_REF_FAI = "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa.fai"
-WITS_TARGETS_BED = "/dataG/ddd/data/resources/canoes/probes_sanger.bed"
-WITS_TARGETS_INTERVAL_LIST = "/dataG/ddd/data/resources/canoes/probes_sanger.interval_list"
-DDD_UK_SAMPLESHEET = "/home/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/samplesheet.tsv"
-DDD_UK_TOPLEVEL_SAMPLESHEET = "/home/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/samplesheet_uk.tsv"
-DDD_UK_BAM_GLOB = "/home/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/bams/**/*.{bam,bam.bai}"
-DDD_UK_CRAM_DIR = "/home/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/crams"
-DDD_AFRICA_SEXINFO = "/home/ywolberg/DECIPHERING_DD_DATA/DDD_AFRICA_DATA/batch_3/sex_info.txt"
-DDD_UK_SEXINFO = "/home/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/sex_info.txt"
-WITS_XHMM_CONF = "/dataG/ddd/data/resources/xhmm/params.txt"
+DDD_AFRICA_SAMPLESHEET = "/path/to/cohorts/DECIPHERING_DD_DATA/DDD_AFRICA_DATA/batch_3/samplesheet.tsv"
+DDD_AFRICA_TOPLEVEL_SAMPLESHEET = "/path/to/cohorts/DECIPHERING_DD_DATA/DDD_AFRICA_DATA/samplesheet_africa.tsv"
+DDD_AFRICA_BAM_GLOB = "/path/to/cohorts/DECIPHERING_DD_DATA/DDD_AFRICA_DATA/batch_3/organized_data/**/*.{bam,bam.bai}"
+DDD_AFRICA_DRAGEN_D3S_GLOB = "/path/to/cohorts/DECIPHERING_DD_DATA/DDD_AFRICA_DATA/batch_3/organized_data/Proband/D3S/**/*.{cram,cram.crai}"
+WITS_REF_FASTA = "/path/to/references/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa"
+WITS_REF_FAI = "/path/to/references/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa.fai"
+WITS_TARGETS_BED = "/path/to/references/ddd/data/resources/canoes/probes_sanger.bed"
+WITS_TARGETS_INTERVAL_LIST = "/path/to/references/ddd/data/resources/canoes/probes_sanger.interval_list"
+DDD_UK_SAMPLESHEET = "/path/to/cohorts/DECIPHERING_DD_DATA/DDD_UK_DATA/samplesheet.tsv"
+DDD_UK_TOPLEVEL_SAMPLESHEET = "/path/to/cohorts/DECIPHERING_DD_DATA/DDD_UK_DATA/samplesheet_uk.tsv"
+DDD_UK_BAM_GLOB = "/path/to/cohorts/DECIPHERING_DD_DATA/DDD_UK_DATA/bams/**/*.{bam,bam.bai}"
+DDD_UK_CRAM_DIR = "/path/to/cohorts/DECIPHERING_DD_DATA/DDD_UK_DATA/crams"
+DDD_AFRICA_SEXINFO = "/path/to/cohorts/DECIPHERING_DD_DATA/DDD_AFRICA_DATA/batch_3/sex_info.txt"
+DDD_UK_SEXINFO = "/path/to/cohorts/DECIPHERING_DD_DATA/DDD_UK_DATA/sex_info.txt"
+WITS_XHMM_CONF = "/path/to/references/ddd/data/resources/xhmm/params.txt"
 RUN_CALLING_WORKFLOWS_COMMON = os.path.join(REPO_ROOT, 'sbatch', 'run-calling-workflows-common.sh')
 
 
@@ -588,7 +588,7 @@ class TestParamsWitsJson:
             filename = f'params-{wf}-wits.json'
             data = self._read_json(filename)
             bind_paths = data.get('bind_paths', '')
-            for expected_dir in ('/dataB/aux', '/home/ywolberg', '/dataG/ddd', '/dataG/ddd-2023'):
+            for expected_dir in ('/path/to/aux', '/path/to/home', '/path/to/references/ddd', '/path/to/references/ddd-2023'):
                 assert expected_dir in bind_paths, (
                     f"{filename} bind_paths must include '{expected_dir}' — "
                     "this is where the reference data and DDD input roots are mounted "
@@ -635,7 +635,7 @@ class TestParamsWitsJson:
         """params-canoes-wits.json bind_paths must include required root mounts."""
         data = self._read_json('params-canoes-wits.json')
         bind_paths = data.get('bind_paths', '')
-        for expected_dir in ('/dataB/aux', '/home/ywolberg', '/dataG/ddd', '/dataG/ddd-2023'):
+        for expected_dir in ('/path/to/aux', '/path/to/home', '/path/to/references/ddd', '/path/to/references/ddd-2023'):
             assert expected_dir in bind_paths, (
                 f"params-canoes-wits.json bind_paths must include '{expected_dir}' — "
                 "this is where the reference data and DDD input roots are mounted "
@@ -651,7 +651,7 @@ class TestParamsWitsJson:
         assert self._read_json('params-gatk-gcnv-wits.json').get('samples_path') == DDD_AFRICA_BAM_GLOB
 
     def test_wits_params_use_datag_reference_fasta_and_fai(self):
-        """Wits templates must use the shared /dataG hg38 reference + fai where present."""
+        """Wits templates must use the shared /path/to/references hg38 reference + fai where present."""
         for filename, ref_key in (
             ('params-canoes-wits.json', 'ref'),
             ('params-clamms-wits.json', 'ref'),
@@ -674,7 +674,7 @@ class TestParamsWitsJson:
             )
 
     def test_wits_params_use_datag_targets_bed_and_interval_list(self):
-        """Wits templates must use shared /dataG canoes targets BED and interval list."""
+        """Wits templates must use shared /path/to/references canoes targets BED and interval list."""
         assert self._read_json('params-canoes-wits.json').get('probes') == WITS_TARGETS_BED
         assert self._read_json('params-clamms-wits.json').get('probes') == WITS_TARGETS_BED
         assert self._read_json('params-cnvkit-wits.json').get('targets') == WITS_TARGETS_BED
@@ -683,7 +683,7 @@ class TestParamsWitsJson:
         assert self._read_json('params-gatk-gcnv-wits.json').get('exome_targets') == WITS_TARGETS_INTERVAL_LIST
 
     def test_wits_xhmm_params_use_datag_xhmm_conf(self):
-        """All Wits XHMM templates must point xhmm_conf to the shared /dataG resource."""
+        """All Wits XHMM templates must point xhmm_conf to the shared /path/to/references resource."""
         filenames = [
             'params-xhmm-wits.json',
             'params-xhmm-wits-ddd-africa.json',
@@ -700,7 +700,7 @@ class TestParamsWitsJson:
     def test_wits_dragen_upload_glob_includes_uk_and_africa_proband_only(self):
         """DRAGEN upload glob must include DDD-UK and DDD-AFRICA Proband-only roots."""
         upload_glob = self._read_json('params-icav2-dragen-wits.json').get('cramFilePairsUploadPath', '')
-        assert "/home/ywolberg/DECIPHERING_DD_DATA/" in upload_glob
+        assert "/path/to/cohorts/DECIPHERING_DD_DATA/" in upload_glob
         assert "DDD_UK_DATA/bams" in upload_glob
         assert "DDD_UK_DATA/crams" in upload_glob
         assert "DDD_AFRICA_DATA/batch_3/organized_data/Proband" in upload_glob

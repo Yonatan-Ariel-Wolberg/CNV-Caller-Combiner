@@ -18,8 +18,8 @@
 # =============================================================================
 
 #SBATCH --job-name=pangenome-3cohorts-path-b
-#SBATCH --output=/spaces/ywolberg/ddduk_pangenome_90/slurm-%x-%j.out
-#SBATCH --error=/spaces/ywolberg/ddduk_pangenome_90/slurm-%x-%j.err
+#SBATCH --output=/path/to/workspace/ddduk_pangenome_90/slurm-%x-%j.out
+#SBATCH --error=/path/to/workspace/ddduk_pangenome_90/slurm-%x-%j.err
 #SBATCH --partition=batch
 #SBATCH --time=24:00:00
 #SBATCH --cpus-per-task=8
@@ -55,8 +55,8 @@ CKPT_STAGE="${CKPT_STAGE:-run_pangenome_3cohorts_path_b}"
 fi
 # <<< CNV-CALLER-COMBINER CHECKPOINT GUARD <<<
 
-WORKTREE_DIR="/spaces/ywolberg/CNV-Caller-Combiner-pangenome-worktree"
-MAIN_REPO="/home/ywolberg/CNV-Caller-Combiner"
+WORKTREE_DIR="/path/to/workspace/CNV-Caller-Combiner-pangenome-worktree"
+MAIN_REPO="/path/to/CNV-Caller-Combiner"
 # CRITICAL: Match the exact Singularity/Apptainer cache directory used by the original
 # Stage 2 runs (high_mclean, distraught_bhaskara, astonishing_yalow) so Nextflow's
 # container-path hash preserves 100% of Stage 4 caller caches!
@@ -68,8 +68,8 @@ if [ -f /etc/profile.d/modules.sh ]; then
 fi
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
 export PATH="/opt/exp_soft/bioinf/nextflow/25.10:${PATH}"
-if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
-    source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+if [ -f "${CNV_VENV_DIR:-$PWD/test_env}/bin/activate" ]; then
+    source ${CNV_VENV_DIR:-$PWD/test_env}/bin/activate
 fi
 
 mkdir -p "${CACHE_DIR}"
@@ -113,12 +113,12 @@ echo "==========================================================================
 # =============================================================================
 # COHORT 1: DDD-UK 90-SAMPLE PANGENOME (Control BED + Soft TargetPen + QC Pen)
 # =============================================================================
-DDDUK_BASE="/spaces/ywolberg/ddduk_pangenome_90"
+DDDUK_BASE="/path/to/workspace/ddduk_pangenome_90"
 DDDUK_OUT="${DDDUK_BASE}/stage2_local"
 DDDUK_WORK="${DDDUK_BASE}/work_stage2"
 DDDUK_PARAMS="${WORKTREE_DIR}/params/ddd-uk/params-ddduk-pangenome-stage2-local.json"
 CERTIFIED_SAMPLES="${WORKTREE_DIR}/data/certified_reference_samples.txt"
-CONSENSUS_BED="/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
+CONSENSUS_BED="/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
 
 if [ -f "${DDDUK_OUT}/.path_b_pg_refreshed" ]; then
     echo "SKIPPING ALREADY-REFRESHED: DDD-UK 90 Pangenome"
@@ -152,7 +152,7 @@ fi
 # =============================================================================
 # COHORT 2: 1KGP-EUR 20-SAMPLE PANGENOME (Balanced, Truvari)
 # =============================================================================
-EUR_BASE="/spaces/ywolberg/1kgp_eur_pangenome_20"
+EUR_BASE="/path/to/workspace/1kgp_eur_pangenome_20"
 EUR_OUT="${EUR_BASE}/stage2_local"
 EUR_WORK="${EUR_BASE}/work_stage2"
 EUR_PARAMS="${EUR_BASE}/params_stage2_local.json"
@@ -171,8 +171,8 @@ else
 
     nextflow run "${WORKTREE_DIR}/main.nf" \
         -profile "wits,medium,balanced,denet" \
-        -c "/spaces/ywolberg/1kgp_work/1kgp_exclude.config" \
-        -c "/spaces/ywolberg/1kgp_work/1kgp_exomedepth_override.config" \
+        -c "/path/to/workspace/1kgp_work/1kgp_exclude.config" \
+        -c "/path/to/workspace/1kgp_work/1kgp_exomedepth_override.config" \
         -params-file "${EUR_PARAMS}" \
         --min_caller_support 2 \
         --exomedepth_batch_size 20 \
@@ -183,8 +183,8 @@ else
     if [ -f "${WORKTREE_DIR}/bin/render_quality_and_performance_reports.py" ]; then
         python3 "${WORKTREE_DIR}/bin/render_quality_and_performance_reports.py" \
             --results-dir "${EUR_OUT}" \
-            --target-bed "/spaces/ywolberg/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed" \
-            --truth-bed "/spaces/ywolberg/1kgp_eur_control_fastq/truthset/1kgp-20-ceu-exome-cnv-truthset.hg38.bed" \
+            --target-bed "/path/to/workspace/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed" \
+            --truth-bed "/path/to/workspace/1kgp_eur_control_fastq/truthset/1kgp-20-ceu-exome-cnv-truthset.hg38.bed" \
             --run-name "1KGP_EUR_20_Pangenome_Balanced"
     fi
     date -u +"%Y-%m-%dT%H:%M:%SZ" > "${EUR_OUT}/.path_b_pg_refreshed"
@@ -194,7 +194,7 @@ fi
 # =============================================================================
 # COHORT 3: 1KGP-AFR 100-SAMPLE PANGENOME (Balanced, Truvari)
 # =============================================================================
-AFR_BASE="/spaces/ywolberg/1kgp_afr_pangenome_100"
+AFR_BASE="/path/to/workspace/1kgp_afr_pangenome_100"
 AFR_OUT="${AFR_BASE}/stage2_local"
 AFR_WORK="${AFR_BASE}/work_stage2"
 AFR_PARAMS="${AFR_BASE}/params_stage2_local.json"
@@ -213,8 +213,8 @@ else
 
     nextflow run "${WORKTREE_DIR}/main.nf" \
         -profile "wits,medium,balanced,denet" \
-        -c "/spaces/ywolberg/1kgp_work/1kgp_exclude.config" \
-        -c "/spaces/ywolberg/1kgp_work/1kgp_exomedepth_override.config" \
+        -c "/path/to/workspace/1kgp_work/1kgp_exclude.config" \
+        -c "/path/to/workspace/1kgp_work/1kgp_exomedepth_override.config" \
         -params-file "${AFR_PARAMS}" \
         --min_caller_support 2 \
         --exomedepth_batch_size 20 \
@@ -225,8 +225,8 @@ else
     if [ -f "${WORKTREE_DIR}/bin/render_quality_and_performance_reports.py" ]; then
         python3 "${WORKTREE_DIR}/bin/render_quality_and_performance_reports.py" \
             --results-dir "${AFR_OUT}" \
-            --target-bed "/spaces/ywolberg/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed" \
-            --truth-bed "/spaces/ywolberg/1kgp_exomes_fastq/truthset/1kgp-100-exome-cnv-truthset.hg38.bed" \
+            --target-bed "/path/to/workspace/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed" \
+            --truth-bed "/path/to/workspace/1kgp_exomes_fastq/truthset/1kgp-100-exome-cnv-truthset.hg38.bed" \
             --run-name "1KGP_AFR_100_Pangenome_Balanced"
     fi
     date -u +"%Y-%m-%dT%H:%M:%SZ" > "${AFR_OUT}/.path_b_pg_refreshed"
@@ -244,9 +244,9 @@ import glob, os, sys, pandas as pd
 
 stamp = sys.argv[1]
 cohorts = [
-    ("DDD-UK 90 Pangenome", "/spaces/ywolberg/ddduk_pangenome_90"),
-    ("1KGP-EUR 20 Pangenome", "/spaces/ywolberg/1kgp_eur_pangenome_20"),
-    ("1KGP-AFR 100 Pangenome", "/spaces/ywolberg/1kgp_afr_pangenome_100"),
+    ("DDD-UK 90 Pangenome", "/path/to/workspace/ddduk_pangenome_90"),
+    ("1KGP-EUR 20 Pangenome", "/path/to/workspace/1kgp_eur_pangenome_20"),
+    ("1KGP-AFR 100 Pangenome", "/path/to/workspace/1kgp_afr_pangenome_100"),
 ]
 
 def cm(tp, fp, fn, tn):

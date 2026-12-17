@@ -17,13 +17,19 @@ nextflow.enable.dsl=2
  * =================================================================================================
  */
 
+/**
+ * Resolve the configured intra-sample SV merger engine ('truvari' or 'survivor'),
+ * honouring `--merger_mode` before legacy `--merger` and defaulting to `fallback`.
+ */
 def resolve_merger_mode(String fallback = 'truvari') {
     def raw = params.get('merger_mode', null) ?: params.get('merger', null) ?: fallback
     return raw.toString().trim().toLowerCase()
 }
 
-// Canonical sample ID sanitizer: strips alignment extensions (.bam/.cram/.bai/.crai)
-// and pipeline suffixes (.pangenome/.target_padded/.svaba_target/.md) uniformly (D19).
+/**
+ * Canonical sample ID sanitizer: strips alignment/index extensions (.bam/.cram/.bai/.crai)
+ * and intermediate pipeline suffixes (.pangenome/.target_padded/.svaba_target/.md) uniformly (D19).
+ */
 def sanitize_sample_id(def raw_id) {
     if (raw_id == null) return ''
     def s = raw_id.toString().trim()
@@ -32,6 +38,10 @@ def sanitize_sample_id(def raw_id) {
     return s
 }
 
+/**
+ * Extract the canonical bare SampleID from any pipeline VCF filename across Stages 4-18,
+ * preserving legitimate interior dots and hyphens (e.g. 'DDD.001', 'HG002-1').
+ */
 def extract_sample_id_from_vcf(f) {
     // Extract canonical bare SampleID across all pipeline VCF naming stages:
     //   - Stage 3 raw:        <sid>.raw.<caller>.cnv.vcf.gz, <sid>_<CALLER>_output.vcf
@@ -51,6 +61,10 @@ def extract_sample_id_from_vcf(f) {
         .replaceAll(/(?i)(\.(pangenome|target_padded|svaba_target|md))+$/, '')
 }
 
+/**
+ * Unambiguously infer the canonical caller key across all 7 CNV callers from VCF filename
+ * tokens first and parent `out_<CALLER>` directory names second; throws on unknown provenance.
+ */
 def infer_caller_from_vcf(f) {
     // Unambiguous caller inference across all 7 CNV callers (strictly NO '.CNV.' fallback!).
     // Check filename tokens across ALL callers BEFORE falling back to parent directory names so a
@@ -75,6 +89,10 @@ def infer_caller_from_vcf(f) {
     error "Could not infer caller from VCF filename: ${fname} (path: ${f.toString()})"
 }
 
+/**
+ * Non-throwing wrapper around `infer_caller_from_vcf` used strictly as a deterministic
+ * sort-key tie-breaker when grouping heterogeneous caller VCFs.
+ */
 def _safe_infer_caller_key(f) {
     try {
         return infer_caller_from_vcf(f)
@@ -83,6 +101,10 @@ def _safe_infer_caller_key(f) {
     }
 }
 
+/**
+ * Serialise a collection of per-caller VCF paths into a deterministically sorted
+ * comma-separated `caller=path` string so Nextflow `-resume` cache hashes remain invariant.
+ */
 def build_tool_vcfs_str(vcfs) {
     // Deterministic sorted mapping 'caller1=/path/a.vcf.gz,caller2=/path/b.vcf.gz'
     // so Nextflow -resume cache keys never churn due to asynchronous caller arrival order.
@@ -94,6 +116,10 @@ def build_tool_vcfs_str(vcfs) {
         .join(',')
 }
 
+/**
+ * Group a `[sample_id, vcf]` channel by sample ID, sort each sample's caller VCFs
+ * deterministically by `(caller_key, filename, full_path)`, and enforce `params.min_callers_per_sample`.
+ */
 def group_caller_vcfs(vcf_ch) {
     // Group per-sample caller VCFs deterministically by (caller_token, filename) (D24)
     // and honor exact params.min_callers_per_sample threshold.
@@ -118,6 +144,10 @@ def group_caller_vcfs(vcf_ch) {
 // legacy aliases) when staged workflows point at output directories from earlier stages.
 // =====================================================================================
 
+/**
+ * Recursively collect `.vcf` and `.vcf.gz` files up to `max_depth` while pruning legacy,
+ * intermediate, intersection, and reference subdirectories to prevent glob contamination.
+ */
 def _collect_vcf_files_recursive(File root_dir, int max_depth = 3) {
     def found = []
     if (root_dir == null || !root_dir.exists() || !root_dir.isDirectory()) return found
@@ -128,6 +158,7 @@ def _collect_vcf_files_recursive(File root_dir, int max_depth = 3) {
         for (File entry : entries) {
             def nm = entry.name.toLowerCase()
             if (entry.isDirectory()) {
+                // Prune non-canonical artifact directories that store duplicate or auxiliary VCFs
                 if (nm in ['legacy_aliases', 'raw_intermediates', 'intermediate_vcfs', 'intersection', 'nirvana_annotations', 'priors', 'reference']) {
                     continue
                 }
@@ -143,6 +174,10 @@ def _collect_vcf_files_recursive(File root_dir, int max_depth = 3) {
     return found
 }
 
+/**
+ * Compute a deterministic priority tuple `[stage_rank, compression_penalty, filename]` for
+ * selecting the single canonical per-caller VCF matching `stage_preference` ('raw'|'filtered'|'normalised').
+ */
 def _caller_vcf_stage_rank(File f, String stage_preference) {
     def n = f.name.toLowerCase()
     boolean is_norm = n.contains('.quality-normalised.') || n.contains('.normalised.')
@@ -171,9 +206,14 @@ def _caller_vcf_stage_rank(File f, String stage_preference) {
     return [3, ext_pen, n]
 }
 
+/**
+ * Discover and deduplicate single-caller VCFs under `dir_path`, returning exactly one
+ * highest-priority Nextflow Path per sample ordered deterministically by SampleID.
+ */
 def select_canonical_caller_vcfs(def dir_path, String stage_preference = 'raw') {
     if (!dir_path) return []
     def root = new File(dir_path.toString())
+    // Exclude GATK per-interval files, intra/inter-sample merged outputs, and annotated derivatives
     def candidates = _collect_vcf_files_recursive(root, 3).findAll { File f ->
         def n = f.name.toLowerCase()
         if (n.contains('genotyped_intervals')) return false
@@ -187,6 +227,7 @@ def select_canonical_caller_vcfs(def dir_path, String stage_preference = 'raw') 
         def sid = extract_sample_id_from_vcf(f)
         by_sample[sid] << f
     }
+    // Select the single best stage-matched VCF per sample in sorted SampleID order
     return by_sample.keySet().sort().collect { sid ->
         def best = by_sample[sid].sort { a, b ->
             def ra = _caller_vcf_stage_rank(a, stage_preference)
@@ -197,10 +238,15 @@ def select_canonical_caller_vcfs(def dir_path, String stage_preference = 'raw') 
     }
 }
 
+/**
+ * Discover and deduplicate intra-sample merged or breakpoint-refined VCFs under `dir_path`,
+ * preferring post-Stage-8 refined outputs over Stage 7 merged files for each sample.
+ */
 def select_canonical_merged_vcfs(def dir_path, String merger_mode = 'truvari') {
     if (!dir_path) return []
     def root = new File(dir_path.toString())
     def is_truvari = (merger_mode ?: 'truvari').toString().toLowerCase() == 'truvari'
+    // Retain only intra-sample merged/refined VCFs matching the active merger convention
     def candidates = _collect_vcf_files_recursive(root, 3).findAll { File f ->
         def n = f.name.toLowerCase()
         if (n.contains('_truvari_collapsed') || n.contains('intersection') || n.contains('genotyped_intervals')) return false
@@ -211,6 +257,7 @@ def select_canonical_merged_vcfs(def dir_path, String merger_mode = 'truvari') {
                         (is_truvari ? n.contains('_truvari_merged') : n.contains('_survivor_union'))
         return match
     }
+    // Rank refined calls ahead of raw intra-sample merges and prefer BGZF-compressed .vcf.gz
     def rank_merged = { File f ->
         def n = f.name.toLowerCase()
         int ext_pen = n.endsWith('.vcf.gz') ? 0 : 1
@@ -234,6 +281,10 @@ def select_canonical_merged_vcfs(def dir_path, String merger_mode = 'truvari') {
     }
 }
 
+/**
+ * Determine whether a VCF represents a multi-sample cohort callset by checking canonical
+ * cohort filename tokens first and falling back to inspecting the `#CHROM` header column count.
+ */
 def is_cohort_merged_vcf(def vcf_path) {
     if (vcf_path == null) return false
     def f = (vcf_path instanceof File) ? vcf_path : new File(vcf_path.toString())
@@ -267,9 +318,14 @@ def is_cohort_merged_vcf(def vcf_path) {
     return false
 }
 
+/**
+ * Select either the single highest-stage canonical cohort VCF (when cohort artifacts exist)
+ * or one canonical highest-stage VCF per sample under `dir_path`, avoiding legacy alias duplication.
+ */
 def select_canonical_cohort_or_sample_vcfs(def dir_path, String preferred_stage = 'latest') {
     if (!dir_path) return []
     def root = new File(dir_path.toString())
+    // Exclude legacy alias filenames, collapsed member VCFs, and per-interval outputs
     def all_vcfs = _collect_vcf_files_recursive(root, 3).findAll { File f ->
         def n = f.name.toLowerCase()
         if (n in ['cohort.cnv.vcf.gz', 'cohort_merged.vcf', 'cohort_merged_sanitized.vcf', 'cohort_rare.vcf', 'frequency-filtered.cohort.cnv.vcf.gz']) return false
@@ -285,6 +341,7 @@ def select_canonical_cohort_or_sample_vcfs(def dir_path, String preferred_stage 
         n.startsWith('cohort.') || n.contains('.inter-sample-merged.') || n.contains('.catboost-validated.') || n.contains('.internal-af-filtered.')
     }
     if (!cohort_vcfs.isEmpty()) {
+        // Order cohort stages according to caller intent ('pre_ml' for Stage 12-13 vs 'latest' for clinical stages)
         def rank_cohort = { File f ->
             def n = f.name.toLowerCase()
             int ext_pen = n.endsWith('.vcf.gz') ? 0 : 1
@@ -334,6 +391,11 @@ def select_canonical_cohort_or_sample_vcfs(def dir_path, String preferred_stage 
     }
 }
 
+/**
+ * Assemble the 10-element input tuple expected by `FEATURE_EXTRACTION` for a single sample,
+ * resolving per-caller normalised VCFs, alignment BAM/CRAM, FASTA, target BED, mappability,
+ * and CNVkit `.cnr`/`.targetcoverage.cnn` coverage tracks with graceful `[]` fallbacks.
+ */
 def build_feature_inputs(sample_id, merged_vcf, collapsed_vcf_f, def in_memory_vcfs = null, def override_cov_f = null, def override_bam_f = null) {
     // Build 10-element feature extraction tuple for standalone / feature_extraction / *_with_features workflows.
     // Prefers in-memory caller VCFs when passed (D03), otherwise searches modern canonical and legacy
@@ -342,6 +404,7 @@ def build_feature_inputs(sample_id, merged_vcf, collapsed_vcf_f, def in_memory_v
     if (in_memory_vcfs != null && !(in_memory_vcfs instanceof Collection && in_memory_vcfs.isEmpty())) {
         tool_vcfs_str = build_tool_vcfs_str(in_memory_vcfs)
     } else {
+        // Probe modern and legacy per-caller VCF naming layouts in decreasing stage priority
         def find_norm_vcf = { dir, String caller_token, List<String> aliases = [] ->
             def tokens = ([caller_token] + aliases).unique()
             def subdirs = ["${dir}/vcfs/normalised", "${dir}/normalised", "${dir}/vcfs", "${dir}"]
@@ -364,6 +427,7 @@ def build_feature_inputs(sample_id, merged_vcf, collapsed_vcf_f, def in_memory_v
             return candidates.find { it.exists() }
         }
 
+        // Map all 7 supported CNV callers to their normalised/raw directory parameter names
         def caller_specs = [
             ['canoes',     'canoes_norm_dir',     'canoes_dir',     'canoes',     []],
             ['clamms',     'clamms_norm_dir',     'clamms_dir',     'clamms',     []],
@@ -387,6 +451,7 @@ def build_feature_inputs(sample_id, merged_vcf, collapsed_vcf_f, def in_memory_v
         tool_vcfs_str = parts.sort().join(',')
     }
 
+    // Resolve sample BAM/CRAM alignment from in-memory override, explicit bam_file, bam_dir, or samplesheet
     def bam_f = []
     if (override_bam_f != null && !(override_bam_f instanceof Collection && override_bam_f.isEmpty())) {
         bam_f = override_bam_f
@@ -402,6 +467,7 @@ def build_feature_inputs(sample_id, merged_vcf, collapsed_vcf_f, def in_memory_v
         ]
         bam_f = bam_cands.find { it.exists() } ?: []
     } else if (params.get('samplesheet_bams', false) && file(params.samplesheet_bams).exists()) {
+        // Parse samplesheet header dynamically so custom column orders remain supported
         try {
             def ss_file = new File(params.samplesheet_bams.toString())
             def header_cols = null
@@ -432,6 +498,7 @@ def build_feature_inputs(sample_id, merged_vcf, collapsed_vcf_f, def in_memory_v
             bam_f = []
         }
     }
+    // Resolve reference FASTA, target probe BED, mappability BED, and precomputed coverage (.cnr/.cnn)
     def fasta_p = params.get('reference_fasta', params.get('fasta', params.get('ref', false)))
     def fasta_f = fasta_p ? file(fasta_p) : []
     def bed_p   = params.get('bed_file', params.get('probes_bed', params.get('probes', params.get('targets', false))))
@@ -444,6 +511,7 @@ def build_feature_inputs(sample_id, merged_vcf, collapsed_vcf_f, def in_memory_v
     } else if (params.get('coverage_file', false)) {
         cov_f = file(params.coverage_file)
     } else {
+        // Search CNVkit calls and caller-independent out_COVERAGE trees for .cnr / .targetcoverage.cnn
         def cov_dirs = []
         if (params.get('coverage_dir', false)) cov_dirs << params.coverage_dir.toString()
         if (params.get('cnvkit_dir', false))   cov_dirs << "${params.cnvkit_dir}/calls" << "${file(params.cnvkit_dir).parent}/calls"
@@ -463,6 +531,10 @@ def build_feature_inputs(sample_id, merged_vcf, collapsed_vcf_f, def in_memory_v
             bam_f, fasta_f, bed_f, map_f, cov_f]
 }
 
+/**
+ * Detect numerically ordered autosome contig names present in `probe_path` (preserving
+ * UCSC `chr1..chr22` vs Ensembl `1..22` conventions), or honour explicit `--chromosomes`.
+ */
 def detect_autosomes(probe_path) {
     // Honor explicit --chromosomes override; otherwise inspect target BED to preserve
     // UCSC ('chr1'..'chr22') vs Ensembl ('1'..'22') naming and single-chr smoke subsets.
@@ -476,6 +548,7 @@ def detect_autosomes(probe_path) {
     def f = new File(probe_path.toString())
     if (!f.exists() || !f.canRead()) return default_chr
 
+    // Scan BED contig column skipping comments/track headers and retain autosomes 1..22
     def seen = new LinkedHashSet<String>()
     try {
         f.withReader { reader ->
@@ -493,6 +566,7 @@ def detect_autosomes(probe_path) {
         return default_chr
     }
     if (seen.isEmpty()) return default_chr
+    // Return discovered autosomes in numerical karyotypic order (1 -> 22)
     return seen.toList().sort { a, b ->
         Integer.parseInt(a.replaceFirst('^chr', '')) <=> Integer.parseInt(b.replaceFirst('^chr', ''))
     }

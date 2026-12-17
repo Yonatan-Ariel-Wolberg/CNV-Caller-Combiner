@@ -23,14 +23,18 @@ try:
         __import__('sys').path.insert(0, _bin_dir)
     from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
 except Exception:
+    # Provide lightweight fallbacks when run outside the full repository environment
     def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        """Write suppressed exception details to stderr when CNV_DEBUG is enabled."""
         if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
             __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
     def _cnv_run_diag(fn, *_a, **_kw):
+        """Invoke the target entrypoint directly without the shared diagnostics wrapper."""
         return fn() or 0
 # ---------------------------------------------------------------------------
 
 class Colors:
+    """ANSI terminal escape codes used for colour-coded pre-flight status reports."""
     GREEN = "\033[92m"
     RED = "\033[91m"
     YELLOW = "\033[93m"
@@ -40,10 +44,13 @@ class Colors:
 
 
 def check_file(path_str: str, desc: str, required: bool = True) -> tuple[bool, str]:
+    """Validate that a configured file path exists, is a regular file, and is readable."""
+    # Allow optional assets to remain unset without failing pre-flight validation
     if not path_str:
         if required:
             return False, f"Missing configuration for {desc}"
         return True, "Optional (not configured)"
+    # Resolve symlinks and verify file type and read permissions
     p = Path(path_str).resolve()
     if not p.exists():
         return False, f"File does not exist: {p}"
@@ -56,8 +63,10 @@ def check_file(path_str: str, desc: str, required: bool = True) -> tuple[bool, s
 
 
 def check_dir(path_str: str, desc: str) -> tuple[bool, str]:
+    """Validate that a configured directory path exists and is a directory."""
     if not path_str:
         return False, f"Missing configuration for {desc}"
+    # Resolve symlinks before verifying directory presence
     p = Path(path_str).resolve()
     if not p.exists():
         return False, f"Directory does not exist: {p}"
@@ -67,9 +76,11 @@ def check_dir(path_str: str, desc: str) -> tuple[bool, str]:
 
 
 def check_command(cmd: str) -> tuple[bool, str]:
+    """Check whether a required host executable is on PATH and retrieve its version string."""
     loc = shutil.which(cmd)
     if not loc:
         return False, f"'{cmd}' not found in PATH"
+    # Probe tool-specific version banners with a short timeout to prevent stalled probes
     try:
         if cmd == "java":
             res = subprocess.run(["java", "-version"], capture_output=True, text=True, timeout=5)
@@ -89,6 +100,8 @@ def check_command(cmd: str) -> tuple[bool, str]:
 
 
 def main():
+    """Run all pre-flight checks against a Nextflow JSON parameter file and print a summary."""
+    # Parse CLI arguments and load the supplied JSON configuration file
     parser = argparse.ArgumentParser(
         description="Pre-flight diagnostic validator for CNV-Caller-Combiner configuration."
     )
@@ -99,6 +112,7 @@ def main():
     )
     args = parser.parse_args()
 
+    # Parse JSON configuration and fail early if the parameters file is missing or malformed.
     params_path = Path(args.params).resolve()
     if not params_path.is_file():
         sys.stderr.write(f"❌ Error: Parameters file does not exist: {params_path}\n")
@@ -111,18 +125,22 @@ def main():
         sys.stderr.write(f"❌ Error: Failed to parse JSON configuration: {e}\n")
         sys.exit(1)
 
+    # Print header banner identifying the audited configuration file.
     print("=" * 72)
     print(f" 🛡️  CNV-CALLER-COMBINER PRE-FLIGHT DIAGNOSTIC VALIDATOR")
     print(f" Config: {params_path}")
     print("=" * 72)
 
+    # Accumulate (label, passed, detail_message, is_critical) tuples for final reporting.
     checks = []
 
-    # 1. System Software (supports Apptainer, Singularity, Docker, or Podman)
+    # 1. System Software (supports Apptainer, Singularity, Docker, or Podman).
+    # Verify JVM and Nextflow are installed on PATH before inspecting container engines.
     for cmd in ["java", "nextflow"]:
         ok, msg = check_command(cmd)
         checks.append((f"Software: {cmd}", ok, msg, True))
 
+    # Accept the first available container runtime in priority order.
     runtime_ok, runtime_msg, runtime_name = False, "No container engine (apptainer/singularity/docker/podman) found", "container_engine"
     for rt in ["apptainer", "singularity", "docker", "podman"]:
         ok, msg = check_command(rt)
@@ -131,7 +149,8 @@ def main():
             break
     checks.append((f"Container Runtime ({runtime_name})", runtime_ok, runtime_msg, True))
 
-    # 1b. Host FIPS status & portable FIPS strategy audit
+    # 1b. Host FIPS status & portable FIPS strategy audit.
+    # Probe Linux kernel FIPS flag so RHEL/Rocky 9 hosts warn if assets/fips_disabled is absent.
     fips_proc = Path("/proc/sys/crypto/fips_enabled")
     host_fips = "unavailable (non-FIPS/non-Linux kernel)"
     if fips_proc.exists():
@@ -139,6 +158,7 @@ def main():
             host_fips = "ENABLED (1)" if fips_proc.read_text().strip() == "1" else "disabled (0)"
         except Exception:
             host_fips = "unreadable"
+    # Flag deprecated user-specific fips_zero bind mounts and check portable strategy settings
     fips_strat = params.get("fips_strategy", "auto")
     bind_paths_raw = str(params.get("bind_paths", "") or "")
     has_legacy_fips = "fips_zero" in bind_paths_raw or "/proc/sys/crypto/fips_enabled" in bind_paths_raw
@@ -151,7 +171,7 @@ def main():
     else:
         checks.append(("FIPS Strategy", False, f"Invalid fips_strategy='{fips_strat}' (expected auto|env|bind|off)", True))
 
-    # 1c. Validate user bind_paths exist on host
+    # 1c. Validate user bind_paths exist on host (ignoring virtual FIPS bind mounts)
     if bind_paths_raw:
         missing_binds = []
         for raw_entry in bind_paths_raw.split(","):
@@ -166,6 +186,7 @@ def main():
         else:
             checks.append(("Bind Mount Paths", True, "All configured bind_paths verified on host", False))
 
+    # Determine which asset families are mandatory for the selected workflow entrypoint
     workflow = str(params.get("workflow", "full") or "full").strip().lower()
     skip_annotation = bool(params.get("skip_annotation", False))
     vcf_only_workflows = {
@@ -182,7 +203,7 @@ def main():
     needs_targets = workflow not in {"cram_to_bam", "bam_to_cram", "sam_to_bam", "sam_to_cram", "bam_to_sam", "cram_to_sam", "bam_to_fastq", "cram_to_fastq", "sam_to_fastq", "normalise", "merge", "survivor", "truvari", "cohort_merge", "annotate", "rare_filter"}
     needs_annotation = (not skip_annotation) and workflow in {"full", "full_with_dragen", "annotate"}
 
-    # 2. Samplesheet
+    # 2. Samplesheet discovery (preferring BAM samplesheet over CRAM if both exist)
     ss_bams = params.get("samplesheet_bams", "") or ""
     ss_crams = params.get("samplesheet_crams", "") or ""
 
@@ -196,12 +217,14 @@ def main():
         ss_path = ss_bams or ss_crams
         ss_type = "Unknown"
 
+    # Parse declared samples and confirm every alignment file and companion index exists
     if not needs_alignment_ss and not ss_path:
         checks.append(("Cohort Samplesheet", True, f"Not required for workflow='{workflow}'", False))
     else:
         ok, msg = check_file(ss_path, "Samplesheet", required=needs_alignment_ss)
         if ok and ss_path:
             try:
+                # Strip empty lines and comment lines before detecting optional TSV headers
                 with open(ss_path, "r", encoding="utf-8") as f:
                     raw_lines = [line.rstrip("\r\n") for line in f if line.strip() and not line.lstrip().startswith("#")]
                 if not raw_lines:
@@ -215,6 +238,7 @@ def main():
                         or h == "id"
                         for h in header_lower
                     )
+                    # Resolve alignment and index column indices dynamically when a header is present
                     if has_header:
                         data_rows = [l.split("\t") for l in raw_lines[1:]]
                         align_idx = None
@@ -234,6 +258,7 @@ def main():
                         if align_idx is None:
                             align_idx = 1 if len(first_cols) > 1 else 0
                     else:
+                        # Fall back to standard positional columns (SampleID, Alignment, optional Index).
                         data_rows = [l.split("\t") for l in raw_lines]
                         align_idx = 1 if len(first_cols) > 1 else 0
                         index_idx = 2 if len(first_cols) > 2 else None
@@ -242,6 +267,7 @@ def main():
                     msg = f"{sample_count} samples declared in {Path(ss_path).name} ({ss_type} input)"
                     missing_align = 0
                     missing_idx = 0
+                    # Check each declared alignment file and its explicit or inferred .bai/.crai index.
                     for r in data_rows:
                         if len(r) <= align_idx:
                             missing_align += 1
@@ -250,6 +276,7 @@ def main():
                         if not ap.is_file():
                             missing_align += 1
                             continue
+                        # Verify either the explicit index column or standard sibling .bai/.crai paths.
                         if index_idx is not None and len(r) > index_idx and r[index_idx].strip():
                             if not Path(r[index_idx].strip()).is_file():
                                 missing_idx += 1
@@ -259,6 +286,7 @@ def main():
                             cand2 = ap.with_suffix(ext)
                             if not (cand1.is_file() or cand2.is_file()):
                                 missing_idx += 1
+                    # Aggregate missing alignment and missing index counts into a single concise warning.
                     issues = []
                     if missing_align > 0:
                         issues.append(f"{missing_align} alignment file(s) missing")
@@ -272,11 +300,13 @@ def main():
                 msg = f"Failed to read samplesheet: {e}"
         checks.append(("Cohort Samplesheet", ok, msg, needs_alignment_ss))
 
-    # 3. Reference Genome & Dictionaries
+    # 3. Reference Genome & Dictionaries (FASTA, .fai index, and optional Picard .dict).
+    # Accept any of the pipeline's synonymous reference keys (ref, reference_fasta, fasta).
     ref_fa = params.get("ref", params.get("reference_fasta", params.get("fasta", ""))) or ""
     ok, msg = check_file(ref_fa, "Reference FASTA", required=needs_ref)
     checks.append(("Reference FASTA", ok, msg, needs_ref))
 
+    # Derive sibling .fai and .dict paths when not explicitly overridden in params JSON.
     fai = params.get("fai", f"{ref_fa}.fai" if ref_fa else "") or ""
     ok, msg = check_file(fai, "Reference FASTA Index (.fai)", required=needs_ref)
     checks.append(("Reference Index (.fai)", ok, msg, needs_ref))
@@ -285,7 +315,7 @@ def main():
     ok, msg = check_file(dict_file, "Reference Sequence Dict (.dict)", required=False)
     checks.append(("Sequence Dict (.dict)", ok, msg, False))
 
-    # 4. Exome Targets & Intervals
+    # 4. Exome Targets & Intervals (supports automatic Mosdepth target discovery mode).
     targets = (
         params.get("targets")
         or params.get("probes")
@@ -294,6 +324,7 @@ def main():
         or params.get("target_bed")
         or ""
     )
+    # Allow omitted target BED only when Mosdepth empirical consensus BED discovery is active.
     mosdepth_mode = str(params.get("probes_bed") or "").lower() == "mosdepth" or bool(params.get("mosdepth_consensus", False))
     if mosdepth_mode and not targets:
         checks.append(("Exome Targets BED", True, "Auto-derived via Mosdepth consensus target discovery", False))
@@ -301,11 +332,12 @@ def main():
         ok, msg = check_file(targets, "Exome Targets / Probes BED", required=needs_targets)
         checks.append(("Exome Targets BED", ok, msg, needs_targets))
 
+    # Check optional Picard .interval_list used by GATK-gCNV interval preprocessing.
     intervals = params.get("interval_list") or params.get("exome_targets") or ""
     ok, msg = check_file(intervals, "Exome Interval List", required=False)
     checks.append(("Interval List", ok, msg, False))
 
-    # 5. Caller-specific resources
+    # 5. Caller-specific optional resources (CLAMMS tracks and XHMM configuration).
     mappability = params.get("mappability", "") or ""
     ok, msg = check_file(mappability, "CLAMMS Mappability Track", required=False)
     checks.append(("CLAMMS Mappability", ok, msg, False))
@@ -318,7 +350,7 @@ def main():
     ok, msg = check_file(xhmm_conf, "XHMM Configuration", required=False)
     checks.append(("XHMM Config", ok, msg, False))
 
-    # 6. AnnotSV Database (supports skip_annotation=true and annotsv_cache_dir auto-download)
+    # 6. AnnotSV Database (supports skip_annotation=true and annotsv_cache_dir auto-download).
     annotsv_db = params.get("annotsv_db") or ""
     annotsv_cache_dir = params.get("annotsv_cache_dir") or ""
     if not needs_annotation:
@@ -328,14 +360,16 @@ def main():
         ok, msg = check_dir(annotsv_db, "AnnotSV Knowledgebase Directory")
         checks.append(("AnnotSV Database", ok, msg, True))
     else:
+        # Defer cleanly to Nextflow's DOWNLOAD_ANNOTSV_DB process when no pre-staged DB is set.
         cache_hint = annotsv_cache_dir or "${projectDir}/assets/annotsv_cache (auto-download)"
         checks.append(("AnnotSV Database", True, f"Not pre-configured; will auto-download via DOWNLOAD_ANNOTSV_DB ({cache_hint})", False))
 
-    # 7. Output directory & storage
+    # 7. Output directory writability probe and free disk-space floor (>10 GiB required).
     outdir = params.get("outdir", "")
     if outdir:
         out_p = Path(outdir).resolve()
         try:
+            # Touch and unlink a sentinel file to prove real filesystem write permissions.
             out_p.mkdir(parents=True, exist_ok=True)
             test_file = out_p / ".write_test"
             test_file.touch()
@@ -352,10 +386,11 @@ def main():
         msg = "Missing 'outdir' parameter"
     checks.append(("Output Storage", ok, msg, True))
 
-    # Print Report
+    # Render colour-coded checklist and fail hard (exit 1) if any critical check failed.
     all_passed = True
     critical_failed = False
 
+    # Distinguish passing checks (green), non-critical advisories (amber), and fatal errors (red).
     for name, passed, info, critical in checks:
         if passed:
             icon = f"{Colors.GREEN}[✓]{Colors.RESET}"
@@ -369,6 +404,7 @@ def main():
 
         print(f" {icon} {name:<26} : {info}")
 
+    # Emit final readiness verdict based on critical vs optional check outcomes.
     print("-" * 72)
     if critical_failed:
         print(f"❌ {Colors.RED}{Colors.BOLD}PRE-FLIGHT AUDIT FAILED!{Colors.RESET}")
@@ -380,5 +416,6 @@ def main():
     else:
         print(f"🎉 {Colors.GREEN}{Colors.BOLD}ALL PRE-FLIGHT CHECKS PASSED! READY TO EXECUTE.{Colors.RESET}\n")
 
+# Run under shared diagnostic wrapper when executed as a standalone pre-flight tool.
 if __name__ == "__main__":
     __import__("sys").exit(_cnv_run_diag(main, "validate_run.py"))

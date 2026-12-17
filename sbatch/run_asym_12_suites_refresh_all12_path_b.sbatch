@@ -24,8 +24,8 @@
 # =============================================================================
 
 #SBATCH --job-name=asym-12-suites-path-b
-#SBATCH --output=/spaces/ywolberg/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.out
-#SBATCH --error=/spaces/ywolberg/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.err
+#SBATCH --output=/path/to/workspace/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.out
+#SBATCH --error=/path/to/workspace/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.err
 #SBATCH --partition=batch
 #SBATCH --time=72:00:00
 #SBATCH --cpus-per-task=4
@@ -64,15 +64,15 @@ fi
 # -----------------------------------------------------------------------------
 # Base Directories, Backup & Cache Setup
 # -----------------------------------------------------------------------------
-BASE_OUTDIR="/spaces/ywolberg/asymmetric-penalised-12-suites-90samples"
+BASE_OUTDIR="/path/to/workspace/asymmetric-penalised-12-suites-90samples"
 WORKDIR="${BASE_OUTDIR}/work_path_b"
 CACHE_DIR="${HOME}/.apptainer/cache"
 RUN_STAMP="$(date +%Y%m%d_%H%M%S)"
 ARCHIVE_DIR="${BASE_OUTDIR}/archive_pre_path_b_${RUN_STAMP}"
 PREBUILT_CONTROL="${BASE_OUTDIR}/prebuilt_stage4_control"
 PREBUILT_MOSDEPTH="${BASE_OUTDIR}/prebuilt_stage4_mosdepth"
-SQLITE_DB="/home/ywolberg/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite"
-SQLITE_BACKUP_DIR="/home/ywolberg/CNV-Caller-Combiner/data/backups"
+SQLITE_DB="/path/to/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite"
+SQLITE_BACKUP_DIR="/path/to/CNV-Caller-Combiner/data/backups"
 
 mkdir -p "${BASE_OUTDIR}" "${WORKDIR}" "${CACHE_DIR}" "${HOME}/.nextflow" "${ARCHIVE_DIR}" "${SQLITE_BACKUP_DIR}"
 
@@ -86,11 +86,11 @@ export NXF_ANSI_LOG=false
 # HPC Environment Modules & Virtual Environment
 # -----------------------------------------------------------------------------
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
-if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
-    source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+if [ -f "${CNV_VENV_DIR:-$PWD/test_env}/bin/activate" ]; then
+    source ${CNV_VENV_DIR:-$PWD/test_env}/bin/activate
 fi
 
-cd /home/ywolberg/CNV-Caller-Combiner
+cd /path/to/CNV-Caller-Combiner
 
 # Safely snapshot authoritative SQLite manifest before modifying any rows
 if [ -f "${SQLITE_DB}" ]; then
@@ -99,19 +99,19 @@ if [ -f "${SQLITE_DB}" ]; then
 fi
 
 # Scoped Nextflow lock cleanup, mirror SIF sync, and preflight check (zero foreign-pipeline interference)
-python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --include-cache --cache-dir "${CACHE_DIR}" || true
+python3 /path/to/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --include-cache --cache-dir "${CACHE_DIR}" || true
 if [ -d "/spaces/${USER}/nxf_cache" ]; then
-    python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py cache-sync --src "/spaces/${USER}/nxf_cache" --dst "${CACHE_DIR}" || true
+    python3 /path/to/CNV-Caller-Combiner/bin/nxf_lock_manager.py cache-sync --src "/spaces/${USER}/nxf_cache" --dst "${CACHE_DIR}" || true
 fi
-python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py preflight --cache-dirs "${CACHE_DIR}:/spaces/${USER}/nxf_cache" || true
+python3 /path/to/CNV-Caller-Combiner/bin/nxf_lock_manager.py preflight --cache-dirs "${CACHE_DIR}:/spaces/${USER}/nxf_cache" || true
 
 # -----------------------------------------------------------------------------
 # Input Samplesheet & Asymmetric Reference Configuration (All 90 Exomes)
 # -----------------------------------------------------------------------------
-BAM_SAMPLESHEET="/spaces/ywolberg/2-test-cnv-caller-combiner/samplesheet_bams.tsv"
-PENALTIES_TSV="/home/ywolberg/CNV-Caller-Combiner/data/sample_qc_penalties.tsv"
-CERTIFIED_SAMPLES="/home/ywolberg/CNV-Caller-Combiner/data/certified_reference_samples.txt"
-CONSENSUS_BED="/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
+BAM_SAMPLESHEET="/path/to/workspace/2-test-cnv-caller-combiner/samplesheet_bams.tsv"
+PENALTIES_TSV="/path/to/CNV-Caller-Combiner/data/sample_qc_penalties.tsv"
+CERTIFIED_SAMPLES="/path/to/CNV-Caller-Combiner/data/certified_reference_samples.txt"
+CONSENSUS_BED="/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
 
 if [ ! -f "${PENALTIES_TSV}" ] || [ ! -f "${CERTIFIED_SAMPLES}" ] || [ ! -f "${BAM_SAMPLESHEET}" ]; then
     echo "ERROR: Missing samplesheet, penalties, or certified reference samples file." >&2
@@ -280,7 +280,7 @@ refresh_suite() {
     echo " Output: ${suite_path}"
     echo " Start: $(date)"
     echo "=========================================================================="
-    python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --include-cache --cache-dir "${CACHE_DIR}" || true
+    python3 /path/to/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --include-cache --cache-dir "${CACHE_DIR}" || true
 
     nextflow run cnv-caller-combiner.nf \
       -profile "wits,medium,${profile}" \
@@ -299,14 +299,14 @@ refresh_suite() {
       -resume
 
     # Re-render empirical quality and performance reports
-    if [ -f "/home/ywolberg/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py" ]; then
-        python3 /home/ywolberg/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py \
+    if [ -f "/path/to/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py" ]; then
+        python3 /path/to/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py \
           --results-dir "${suite_path}"
     fi
 
     # Live-ingest refreshed empirical metrics into SQLite manifest
-    if [ -f "/home/ywolberg/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py" ]; then
-        python3 /home/ywolberg/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py \
+    if [ -f "/path/to/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py" ]; then
+        python3 /path/to/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py \
           --suite-dir "${suite_path}" \
           --suite-code "${phase_name%%:*}" \
           --qc-mode "Cohort QC Penalised" \

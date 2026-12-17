@@ -72,10 +72,12 @@ process GENERATE_WINDOWS {
     path "windows.bed", emit: windows
     
     script:
+    // Mean library insert size used by CLAMMS to subdivide large capture targets into windows
     def insert_size = (params.get('clamms_insert_size', null) != null) ? (params.clamms_insert_size as int) : 200
     """
     #!/bin/bash
     set -euo pipefail
+    # Sort targets and GEM mappability tracks under LC_ALL=C before window GC/mappability annotation
     export INSERT_SIZE=${insert_size}
     LC_ALL=C sort -k1,1 -k2,2n ${probes} > targets_sorted.bed
     LC_ALL=C sort -k1,1 -k2,2n ${mappability} > mappability_sorted.bed
@@ -99,6 +101,7 @@ process SAMTOOLS_DOC {
     """
     #!/bin/bash
     set -euo pipefail
+    # Compute mean per-base read depth per CLAMMS window from MAPQ >= 30 alignments
     samtools bedcov -Q 30 ${windows} ${bam} | awk '{ printf "%s\\t%d\\t%d\\t%.6g\\n", \$1, \$2, \$3, \$NF/(\$3-\$2); }' > ${sample_id}.coverage.bed
     """
 }
@@ -119,6 +122,7 @@ process NORMALIZE_DOC {
     """
     #!/bin/bash
     set -euo pipefail
+    # Normalise window coverage for GC/mappability and strip chr prefix for CLAMMS binary compatibility
     \$CLAMMS_DIR/normalize_coverage ${coverage} ${windows} | sed 's/^chr//' > ${sample_id}.norm.cov.bed
     """
 }
@@ -139,6 +143,7 @@ process SAMTOOLS_AND_NORMALIZE_DOC {
     """
     #!/bin/bash
     set -euo pipefail
+    # Extract MAPQ >= 30 window depth, normalise for GC/mappability, strip chr prefix, and drop temp BED
     samtools bedcov -Q 30 ${windows} ${bam} | awk '{ printf "%s\\t%d\\t%d\\t%.6g\\n", \$1, \$2, \$3, \$NF/(\$3-\$2); }' > ${sample_id}.coverage.bed
     \$CLAMMS_DIR/normalize_coverage ${sample_id}.coverage.bed ${windows} | sed 's/^chr//' > ${sample_id}.norm.cov.bed
     rm -f ${sample_id}.coverage.bed
@@ -160,6 +165,7 @@ process CREATE_PCA_DATA {
     """
     #!/bin/bash
     set -euo pipefail
+    # Project cohort normalised coverage profiles into PCA coordinates for QC-lattice clustering
     custom_ref_panel.sh
     """
 }
@@ -179,6 +185,7 @@ process GET_PICARD_QC_METRICS {
     """
     #!/bin/bash
     set -euo pipefail
+    # Extract hybrid-selection capture metrics (GC/AT dropout, fold enrichment) for k-d tree matching
     echo "Collecting QC metrics for ${sample_id}..."
     picard CollectHsMetrics \\
         -I ${bam} \\
@@ -205,6 +212,7 @@ process GET_PICARD_MEAN_INSERT_SIZE {
     """
     #!/bin/bash
     set -euo pipefail
+    # Extract fragment insert-size distribution metrics for CLAMMS library-similarity matching
     echo "Collecting mean insert size metrics for ${sample_id}..."
     picard CollectInsertSizeMetrics \\
         -I ${bam} \\
@@ -229,6 +237,7 @@ process COMBINE_PICARD_QC_METRICS {
     """
     #!/bin/bash
     set -euo pipefail
+    # Aggregate per-sample HsMetrics and InsertSizeMetrics into the 7D Picard QC matrix
     combine_picard_qc_metrics.sh
     """
 }
@@ -249,11 +258,13 @@ process CREATE_CUSTOM_REF_PANEL {
     path "*.ref.panel.files.txt", emit: ref_panel
     
     script:
+    // Restrict k-NN candidate controls to certified reference_samples when supplied (default k = 20)
     def ref_arg = (ref_samples_file.name != 'NO_REF_SAMPLES_FILE') ? "${ref_samples_file}" : "NO_REF_SAMPLES_FILE"
     def knn_k   = (params.get('clamms_knn_k', null) != null) ? (params.clamms_knn_k as int) : 20
     """
     #!/bin/bash
     set -euo pipefail
+    # Select k nearest-neighbour sex-matched control panels per sample in Picard+PCA metric space
     custom_ref_panel.R ${pca_data} ${combined_qc} ${sexinfo} ${ref_arg} ${knn_k}
     """
 }
@@ -275,6 +286,7 @@ process TRAIN_MODELS {
     """
     #!/bin/bash
     set -euo pipefail
+    # Strip chr prefix from annotated windows and fit per-window finite mixture models on k-NN controls
     sed 's/^chr//' ${windows} > windows.new.bed
     \$CLAMMS_DIR/fit_models ${ref_panel_file} windows.new.bed > ${sample_id}.models.bed
     """
@@ -296,6 +308,7 @@ process CALL_CNVS {
     """
     #!/bin/bash
     set -euo pipefail
+    # Parse sample biological sex from sexinfo TSV (normalising M/MALE/1/XY and F/FEMALE/2/XX)
     raw_sex=\$(awk -v sid="${sample_id}" '
         {
             gsub(/\\r\$/, "");
@@ -309,6 +322,7 @@ process CALL_CNVS {
         *)             sex="U" ;;
     esac
 
+    # Call CNVs with sex-specific allosome priors; on unknown sex restrict output strictly to autosomes
     set +e
     if [ "\$sex" = "M" ] || [ "\$sex" = "F" ]; then
         \$CLAMMS_DIR/call_cnv ${norm_cov} ${sample_models} --sex "\$sex" > raw.cnv.bed 2> clamms.stderr
@@ -321,6 +335,7 @@ process CALL_CNVS {
     fi
     set -e
     cat clamms.stderr >&2
+    # Trap CLAMMS hard-coded MAX_CNVS=4096 catastrophic-noise abort cleanly without halting cohort
     if [ "\$rc" -ne 0 ]; then
         if grep -qi "more than 4096 CNVs detected" clamms.stderr; then
             echo "[CLAMMS OUTLIER GUARD] Sample ${sample_id} hit CLAMMS hard-coded MAX_CNVS=4096 abort (reference-panel mismatch / catastrophic noise); emitting empty BED so downstream VCF generation and cohort execution proceed cleanly." >&2
@@ -356,9 +371,11 @@ process TRAIN_AND_CALL_CNVS {
     """
     #!/bin/bash
     set -euo pipefail
+    # Step A: Fit per-window CLAMMS mixture models from this sample's k-NN reference panel
     sed 's/^chr//' ${windows} > windows.new.bed
     \$CLAMMS_DIR/fit_models ${ref_panel_file} windows.new.bed > ${sample_id}.models.bed
 
+    # Step B: Resolve sample sex metadata (fallback to autosomal-only calling when sex is unknown)
     raw_sex=\$(awk -v sid="${sample_id}" '
         {
             gsub(/\\r\$/, "");
@@ -372,6 +389,7 @@ process TRAIN_AND_CALL_CNVS {
         *)             sex="U" ;;
     esac
 
+    # Step C: Execute sex-aware Viterbi CNV calling with MAX_CNVS=4096 catastrophic-outlier guard
     set +e
     if [ "\$sex" = "M" ] || [ "\$sex" = "F" ]; then
         \$CLAMMS_DIR/call_cnv ${norm_cov} ${sample_id}.models.bed --sex "\$sex" > raw.cnv.bed 2> clamms.stderr
@@ -395,6 +413,7 @@ process TRAIN_AND_CALL_CNVS {
     fi
     rm -f clamms.stderr windows.new.bed ${sample_id}.models.bed
 
+    # Step D: Restore exact sample_id in column 5 to prevent CLAMMS dot-truncation drift
     awk -v sid="${sample_id}" 'BEGIN{FS=OFS="\\t"} NF >= 5 { \$5 = sid; print }' raw.cnv.bed > ${sample_id}.cnv.bed
     rm -f raw.cnv.bed
     """
@@ -417,6 +436,7 @@ process COMBINE_CLAMMS_CNVS {
     """
     #!/bin/bash
     set -euo pipefail
+    # Concatenate all per-sample CLAMMS BED calls into a single cohort callset
     cat *.cnv.bed > samples.cnv.bed
     """
 }
@@ -437,6 +457,7 @@ process CONVERT_CLAMMS_TO_VCF {
 
     script:
     """
+    # Convert combined CLAMMS BED calls into per-sample VCF 4.2 files with FASTA .fai contigs
     clamms_bed_to_vcf.py --input_file ${input_file} --sample_file ${sample_file} --output_dir . --fai_file ${fai_file}
     echo "Conversion from BED to VCF completed"
     """
@@ -462,14 +483,17 @@ process CONVERT_AND_INDEX_CLAMMS_VCFS {
     """
     #!/bin/bash
     set -euo pipefail
+    # Step 1: Convert combined cohort BED into per-sample VCFs with reference contig headers
     clamms_bed_to_vcf.py --input_file ${input_file} --sample_file ${sample_file} --output_dir . --fai_file ${fai_file}
 
+    # Step 2: Reheader single-sample columns, inject INFO/TOOL=CLAMMS, sort, bgzip, and tabix-index
     printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
     shopt -s nullglob
     for vcf_file in *_CLAMMS_output.vcf; do
         sample_name=\$(basename "\$vcf_file" | sed -E 's/_CLAMMS_output\\.vcf\$//; s/\\.md\$//')
         sorted_gz="\${sample_name}.raw.clamms.cnv.vcf.gz"
 
+        # Normalise single-sample column ID to bare sample_name
         n_samples=\$(bcftools query -l "\$vcf_file" 2>/dev/null | wc -l || echo 0)
         if [ "\${n_samples}" -eq 1 ]; then
             echo "\${sample_name}" > sample_id.txt
@@ -478,6 +502,7 @@ process CONVERT_AND_INDEX_CLAMMS_VCFS {
             bcftools view "\$vcf_file" -O v -o reheadered.vcf
         fi
 
+        # Inject INFO/TOOL=CLAMMS header and record tag in one streaming AWK pass
         awk -v tool="CLAMMS" 'BEGIN{OFS="\\t"; has_hdr=0}
             /^##INFO=<ID=TOOL,/ { has_hdr=1; print; next }
             /^##/ { print; next }
@@ -491,6 +516,7 @@ process CONVERT_AND_INDEX_CLAMMS_VCFS {
                 print;
             }' reheadered.vcf > annotated.vcf
 
+        # Coordinate-sort into BGZF VCF, build tabix index, and purge temporary intermediates
         bcftools sort annotated.vcf -o "\${sorted_gz}" -O z
         tabix -f -p vcf "\${sorted_gz}"
         rm -f "\$vcf_file" reheadered.vcf annotated.vcf sample_id.txt
@@ -503,6 +529,11 @@ process CONVERT_AND_INDEX_CLAMMS_VCFS {
 // SUB-WORKFLOW TO CHAIN THE PROCESSES TOGETHER
 // =====================================================================================
 
+/**
+ * End-to-end CLAMMS caller subworkflow (window annotation, coverage normalisation,
+ * Picard 7D QC + PCA k-NN panel selection, mixture-model fitting, sex-aware calling,
+ * and standardised BGZF/tabix VCF export) with optional microtask fusion enabled by default.
+ */
 workflow CLAMMS {
     take:
     bam_ch         // channel: tuple(sample_id, bam, bai)

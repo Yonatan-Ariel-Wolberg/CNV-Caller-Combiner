@@ -33,6 +33,7 @@ import math
 import argparse
 import logging
 import warnings
+# Configure headless Agg backend before importing pyplot so HPC nodes without X11 render plots cleanly.
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -57,7 +58,7 @@ from catboost import CatBoostClassifier
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 
 
-# Ignore warnings
+# Suppress noisy library deprecation warnings and configure timestamped INFO logging.
 warnings.filterwarnings('ignore')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -73,6 +74,7 @@ def parse_args():
             - output_dir (str): Directory to save plots and reports.
             - n_bootstraps (int): Number of bootstrap iterations.
     """
+    # Define required input/output paths and bootstrap resample count for 95% confidence intervals.
     parser = argparse.ArgumentParser(description="Compare 5 ML models for CNV classification.")
     parser.add_argument('--features-dir', required=True,
                         help="Directory containing per-sample feature TSVs (from EXTRACT_FEATURES).")
@@ -96,6 +98,7 @@ def load_map_file(map_file):
     Returns:
         dict: A dictionary mapping raw sample IDs (keys) to canonical sample IDs (values).
     """
+    # Read two-column raw-to-canonical sample ID pairs, ignoring malformed or blank lines.
     id_map = {}
     with open(map_file, 'r') as f:
         for line in f:
@@ -118,22 +121,27 @@ def load_truth_bed(truth_file):
         pd.DataFrame: Cleaned dataframe with columns:
             ['chr', 'start', 'end', 'cnv_type', 'sample'].
     """
+    # Preserve literal 'NA' tokens with keep_default_na=False and pad short BEDs to five columns.
     df = pd.read_csv(truth_file, sep='\t', header=None, comment='#', keep_default_na=False)
     if df.shape[1] < 5:
         for col_idx in range(df.shape[1], 5):
             df[col_idx] = ""
     df = df.iloc[:, [0, 1, 2, 3, 4]]
     df.columns = ['chr', 'start', 'end', 'cnv_type', 'sample']
+    # Coerce genomic coordinates to integers, dropping any header or non-numeric rows cleanly.
     df['start'] = pd.to_numeric(df['start'], errors='coerce')
     df['end'] = pd.to_numeric(df['end'], errors='coerce')
     df = df.dropna(subset=['start', 'end'])
     df['start'] = df['start'].astype(int)
     df['end'] = df['end'].astype(int)
+    # Normalise chromosome labels and trim surrounding whitespace from sample identifiers.
     df['chr'] = df['chr'].astype(str)
     df['sample'] = df['sample'].astype(str).str.strip()
     return df
 
 def _norm_chrom(chrom):
+    """Strip any leading 'chr' prefix from a chromosome name for uniform cross-file matching."""
+    # Remove case-insensitive UCSC 'chr' prefixes so Ensembl and UCSC contigs align directly.
     c = str(chrom).strip()
     if c.lower().startswith('chr'):
         c = c[3:]
@@ -141,6 +149,8 @@ def _norm_chrom(chrom):
 
 
 def _norm_cnv_type(sv_type):
+    """Normalise numeric, symbolic, or text CNV polarity labels into canonical DEL, DUP, or CNV."""
+    # Strip symbolic angle brackets and uppercase so '<DEL>', 'loss', and '0' map consistently.
     s = str(sv_type or '').strip().upper().replace('<', '').replace('>', '')
     if 'DEL' in s or s in ('LOSS', '0', '0.0', 'DELETION'):
         return 'DEL'
@@ -165,8 +175,10 @@ def map_calls_to_truth(calls_df, truth_df, id_map, is_one_based=True):
         t_type = _norm_cnv_type(t_row['cnv_type'])
         truth_lookup.setdefault((t_sample, t_chrom, t_type), []).append((int(t_row['start']), int(t_row['end'])))
 
+    # Detect whether the candidate feature table carries explicit CNV polarity labels.
     has_type_col = 'cnv_type' in calls_df.columns
     for _, row in calls_df.iterrows():
+        # Translate raw accession to canonical sample ID and align 1-based VCF start to 0-based BED.
         raw_sample_id = str(row['sample_id']).strip()
         canonical_id = id_map.get(raw_sample_id, raw_sample_id)
         chrom = _norm_chrom(row['chrom'])
@@ -174,6 +186,7 @@ def map_calls_to_truth(calls_df, truth_df, id_map, is_one_based=True):
         end0 = int(row['end'])
         call_type = _norm_cnv_type(row['cnv_type']) if has_type_col else 'CNV'
 
+        # Enforce strict DEL-to-DEL and DUP-to-DUP concordance while allowing generic 'CNV' truth records.
         candidate_truths = []
         if call_type in ('DEL', 'DUP'):
             candidate_truths.extend(truth_lookup.get((canonical_id, chrom, call_type), []))
@@ -182,6 +195,7 @@ def map_calls_to_truth(calls_df, truth_df, id_map, is_one_based=True):
             for tk in ('DEL', 'DUP', 'CNV'):
                 candidate_truths.extend(truth_lookup.get((canonical_id, chrom, tk), []))
 
+        # Mark the candidate call as a true positive if any polarity-matched truth interval overlaps it.
         is_tp = 0
         for t_start, t_end in candidate_truths:
             if t_start < end0 and t_end > start0:
@@ -198,13 +212,16 @@ def compute_bootstrap_metrics(y_true, y_pred, y_prob, groups=None, n_bootstraps=
     using stratified sample-clustered block bootstrap (when `groups` is provided)
     and exact step-function PR-AUC (`average_precision_score`).
     """
+    # Convert input vectors to typed NumPy arrays and initialise a seeded deterministic RNG.
     y_true = np.asarray(y_true, dtype=int)
     y_pred = np.asarray(y_pred, dtype=int)
     y_prob = np.asarray(y_prob, dtype=float)
     rng = np.random.default_rng(seed)
 
+    # Pre-allocate per-bootstrap metric accumulators across discrimination and clinical utility measures.
     metrics = {m: [] for m in ['sens', 'spec', 'prec', 'f2', 'f0.5', 'mcc', 'auc_roc', 'auc_pr']}
 
+    # Partition sample clusters into truth-carrying vs negative-only strata for stratified block resampling.
     if groups is not None:
         g_arr = np.asarray(groups, dtype=str)
         uniq_groups = np.unique(g_arr)
@@ -217,8 +234,10 @@ def compute_bootstrap_metrics(y_true, y_pred, y_prob, groups=None, n_bootstraps=
         pos_groups = None
         neg_groups = None
 
+    # Execute bootstrap resamples at the sample-cluster level to respect intra-patient call correlation.
     for _ in range(n_bootstraps):
         if uniq_groups is not None and len(uniq_groups) >= 2:
+            # Draw with replacement separately from positive and negative patient strata to avoid degenerate replicates.
             sampled = []
             if len(pos_groups) > 0:
                 sampled.extend(rng.choice(pos_groups, size=len(pos_groups), replace=True))
@@ -226,14 +245,16 @@ def compute_bootstrap_metrics(y_true, y_pred, y_prob, groups=None, n_bootstraps=
                 sampled.extend(rng.choice(neg_groups, size=len(neg_groups), replace=True))
             idx = np.concatenate([grp_to_idx[g] for g in sampled])
         else:
+            # Fall back to call-level resampling only when grouping metadata are unavailable.
             idx = rng.integers(0, len(y_true), size=len(y_true))
 
         y_t_b, y_pred_b, y_prob_b = y_true[idx], y_pred[idx], y_prob[idx]
 
-        # Confusion matrix
+        # Extract the 2x2 confusion matrix with fixed [0, 1] label ordering to guard single-class replicates.
         cm = confusion_matrix(y_t_b, y_pred_b, labels=[0, 1])
         tn, fp, fn, tp = cm.ravel()
 
+        # Compute thresholded classification metrics with zero-denominator protection.
         sens = tp / (tp + fn) if (tp + fn) > 0 else 0.0
         spec = tn / (tn + fp) if (tn + fp) > 0 else 0.0
         prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
@@ -247,9 +268,11 @@ def compute_bootstrap_metrics(y_true, y_pred, y_prob, groups=None, n_bootstraps=
             auc_roc = float(auc(fpr, tpr))
             auc_pr = float(average_precision_score(y_t_b, y_prob_b))
         else:
+            # Assign chance-level defaults when a bootstrap draw contains only one outcome class.
             auc_roc = 0.5
             auc_pr = 0.0
 
+        # Record replicate estimates for subsequent percentile confidence-interval aggregation.
         metrics['sens'].append(sens)
         metrics['spec'].append(spec)
         metrics['prec'].append(prec)
@@ -259,6 +282,7 @@ def compute_bootstrap_metrics(y_true, y_pred, y_prob, groups=None, n_bootstraps=
         metrics['auc_roc'].append(auc_roc)
         metrics['auc_pr'].append(auc_pr)
 
+    # Summarise each metric by its bootstrap mean and 2.5th-97.5th percentile 95% confidence interval.
     summary = {}
     for k, v in metrics.items():
         summary[k] = {
@@ -285,6 +309,8 @@ QUARANTINED_EXCLUDE_COLS = {
 
 def build_fold_classifiers(fold_scale_pos_weight):
     """Instantiate fresh leak-free classifiers strictly inside a training fold."""
+    # Wrap Random Forest in a Pipeline so mean imputation is fitted strictly on training folds.
+    # Boosted-tree estimators handle missing values natively and receive fold-internal class weights.
     return {
         'Random Forest': Pipeline([
             ('imputer', SimpleImputer(strategy='mean')),
@@ -315,6 +341,7 @@ def main():
       4. Resamples prediction vectors to compute 95% Confidence Intervals.
       5. Saves curves, Markdown reports, and evaluates SHAP feature importance.
     """
+    # Parse CLI flags and ensure the target output directory exists before reading inputs.
     args = parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
     
@@ -329,6 +356,7 @@ def main():
         logging.error(f"No feature files found in {args.features_dir}!")
         sys.exit(1)
         
+    # Load each non-empty per-sample feature table into memory before vertical concatenation.
     logging.info(f"Found {len(feature_files)} feature files. Concatenating and mapping truth labels...")
     dfs = []
     for f in feature_files:
@@ -336,6 +364,7 @@ def main():
         if not temp_df.empty:
             dfs.append(temp_df)
             
+    # Abort early if every discovered feature file contains only headers.
     if not dfs:
         logging.error("All feature files are empty!")
         sys.exit(1)
@@ -351,6 +380,7 @@ def main():
     neg_count = class_counts.get(0, 0)
     logging.info(f"Dataset summary: {len(master_df)} calls. Class 1 (TP)={pos_count}, Class 0 (FP)={neg_count}")
     
+    # Guard against unlabelled or mismatched cohorts where zero true positives align to truth.
     if pos_count == 0:
         logging.error("No True Positive calls found in the dataset! Model training cannot proceed.")
         sys.exit(1)
@@ -362,10 +392,12 @@ def main():
     ]
     logging.info(f"Training on {len(features_list)} leak-free numeric features: {features_list}")
 
+    # Cast feature matrix to float32 and extract integer labels plus patient-level grouping keys.
     X = master_df[features_list].astype(np.float32)
     y = master_df['label'].values.astype(int)
     groups = master_df['sample_id'].astype(str).values
 
+    # Fix canonical model evaluation order across CV, plotting, and Markdown reporting.
     model_names = ['Random Forest', 'HistGradientBoosting', 'XGBoost', 'LightGBM', 'CatBoost']
 
     # Initialize arrays to hold out-of-fold validation predictions
@@ -379,15 +411,18 @@ def main():
     gkf = GroupKFold(n_splits=n_splits)
 
     for fold, (train_idx, val_idx) in enumerate(gkf.split(X, y, groups=groups)):
+        # Slice strictly disjoint patient training and validation splits for the current fold.
         logging.info(f"Fold {fold + 1}/{n_splits}...")
         X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
         y_train, y_val = y[train_idx], y[val_idx]
 
+        # Derive class imbalance ratio strictly from training-fold labels to avoid validation leakage.
         fold_pos = int((y_train == 1).sum())
         fold_neg = int((y_train == 0).sum())
         fold_spw = float(fold_neg) / float(fold_pos) if fold_pos > 0 else 1.0
         fold_classifiers = build_fold_classifiers(fold_spw)
 
+        # Fit every candidate model on the training fold and store held-out validation predictions.
         for name, clf in fold_classifiers.items():
             clf.fit(X_train, y_train)
             oof_probs[name][val_idx] = clf.predict_proba(X_val)[:, 1]
@@ -404,6 +439,7 @@ def main():
     # Evaluate baseline heuristic: Concordance >= 2
     if 'concordance' in features_list:
         logging.info("Evaluating baseline model (concordance >= 2)...")
+        # Scale caller concordance counts onto [0, 1] to plot comparable ROC/PR curves.
         baseline_pred = (X['concordance'] >= 2.0).astype(int).values
         baseline_prob = X['concordance'].values / float(max(1.0, X['concordance'].max()))
         model_metrics['Baseline (Concordance >= 2)'] = compute_bootstrap_metrics(
@@ -414,6 +450,7 @@ def main():
     logging.info("Generating comparative ROC and Precision-Recall plots...")
     fig, axes = plt.subplots(1, 2, figsize=(16, 7))
     
+    # Assign distinct, colour-coded lines to each model and the concordance baseline.
     colors = {
         'Random Forest': '#4a86e8',
         'HistGradientBoosting': '#8e7cc3',
@@ -431,6 +468,7 @@ def main():
             fpr, tpr, _ = roc_curve(y, prob)
             roc_auc = auc(fpr, tpr)
             ax_roc.plot(fpr, tpr, label=f"{name} (AUC = {roc_auc:.3f})", color=colors[name], lw=2)
+    # Add diagonal chance reference line and format ROC panel axes.
     ax_roc.plot([0, 1], [0, 1], 'k--', lw=1.5)
     ax_roc.set_xlim([0.0, 1.0])
     ax_roc.set_ylim([0.0, 1.05])
@@ -447,6 +485,7 @@ def main():
             p, r, _ = precision_recall_curve(y, prob)
             pr_auc = average_precision_score(y, prob)
             ax_pr.step(r, p, where='post', label=f"{name} (AP = {pr_auc:.3f})", color=colors[name], lw=2)
+    # Apply matching axis bounds and titles to the Precision-Recall panel.
     ax_pr.set_xlim([0.0, 1.0])
     ax_pr.set_ylim([0.0, 1.05])
     ax_pr.set_xlabel('Recall')
@@ -454,6 +493,7 @@ def main():
     ax_pr.set_title('Precision-Recall Curves')
     ax_pr.legend(loc="lower left")
     
+    # Export the side-by-side validation curves figure and release matplotlib memory.
     plt.tight_layout()
     plt.savefig(os.path.join(args.output_dir, 'comparative_performance_curves.png'), dpi=150)
     plt.close()
@@ -462,6 +502,7 @@ def main():
     report_path = os.path.join(args.output_dir, 'ml_performance_comparison_report.md')
     logging.info(f"Writing performance comparison report to {report_path}...")
     with open(report_path, 'w') as fh:
+        # Write report overview and Markdown summary table header.
         fh.write("# Comparative Machine Learning CNV Classifier Report\n\n")
         fh.write("This report presents the cross-validation performance metrics of five machine learning classifiers compared to standard concordance-based filtering, evaluated using 95% Confidence Intervals derived from stratified sample-clustered block bootstrap resampling.\n\n")
         
@@ -469,6 +510,7 @@ def main():
         fh.write("| Model | Sensitivity (%) | Precision (%) | Specificity (%) | F2-Score | MCC | PR-AUC (AP) |\n")
         fh.write("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n")
         
+        # Format each classifier's bootstrap mean and 95% CI bounds into a table row.
         for name, metrics in model_metrics.items():
             fh.write(f"| **{name}** | "
                      f"{metrics['sens']['mean']*100:.2f} ({metrics['sens']['ci_lower']*100:.1f} - {metrics['sens']['ci_upper']*100:.1f}) | "
@@ -478,6 +520,7 @@ def main():
                      f"{metrics['mcc']['mean']:.4f} ({metrics['mcc']['ci_lower']:.3f} - {metrics['mcc']['ci_upper']:.3f}) | "
                      f"{metrics['auc_pr']['mean']:.4f} ({metrics['auc_pr']['ci_lower']:.3f} - {metrics['auc_pr']['ci_upper']:.3f}) |\n")
                      
+        # Embed the saved comparative ROC/PR PNG figure at the bottom of the Markdown report.
         fh.write("\n\n## 2. ROC & PR Curves Plot\n")
         fh.write("The comparative validation curves are plotted below:\n\n")
         fh.write("![Comparative Curves](comparative_performance_curves.png)\n")
@@ -489,9 +532,11 @@ def main():
     )
     logging.info(f"Best model identified based on MCC: {best_model_name}")
 
+    # Fit the winning architecture on the complete dataset using the global negative-to-positive ratio.
     full_spw = float(neg_count) / float(pos_count) if pos_count > 0 else 1.0
     best_clf = build_fold_classifiers(full_spw)[best_model_name]
     best_clf.fit(X, y)
+    # Unpack the Random Forest pipeline so TreeExplainer inspects the underlying forest on imputed features.
     if best_model_name == 'Random Forest':
         X_shap = pd.DataFrame(best_clf.named_steps['imputer'].transform(X), columns=features_list)
         explainer = shap.TreeExplainer(best_clf.named_steps['clf'])

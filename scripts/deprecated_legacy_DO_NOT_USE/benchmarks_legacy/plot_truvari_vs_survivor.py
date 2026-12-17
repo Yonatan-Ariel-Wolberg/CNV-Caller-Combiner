@@ -44,7 +44,7 @@ def main():
         'Specificity': (truv_spec, surv_spec, "merger_specificity.png")
     }
 
-    output_dir = "/spaces/ywolberg/cnv_caller_combiner_results_20260819"
+    output_dir = "/path/to/workspace/cnv_caller_combiner_results_20260819"
     artifact_dir = "benchmarks/output"
     
     # 1. Save 5 Separate Figures

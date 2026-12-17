@@ -63,6 +63,11 @@ include { ANALYZE_CNV_QUALITY_METRICS } from '../evaluation/quality-metric-evalu
 include { RUN_CATBOOST_PREDICT } from '../ml/modules-predict.nf'
 include { CONVERT_CRAM_TO_BAM_VERIFIED; CONVERT_BAM_TO_CRAM_VERIFIED; RUN_CRAM_TO_BAM_CONVERSION; RUN_BAM_TO_CRAM_CONVERSION; CONVERT_CRAM_TO_TARGET_PADDED_BAM; RUN_CRAM_TO_TARGET_PADDED_BAM_CONVERSION } from '../conversions/modules-conversions.nf'
 
+/**
+ * Standalone Stage 4 wrapper for CANOES (Negative Binomial HMM caller).
+ * Serialises `[sample_id, bam, bai]` inputs into a deterministic SampleID<TAB>BAM manifest,
+ * runs autosomal calling across `chroms`, and evaluates against `truth_bed` when supplied.
+ */
 workflow RUN_CANOES {
     take: 
         bams
@@ -82,6 +87,10 @@ workflow RUN_CANOES {
         }
 }
 
+/**
+ * Standalone Stage 4 wrapper for XHMM (PCA/SVD matrix-denoising HMM caller).
+ * Dispatches `XHMM` over staged BAM tuples and conditionally runs probe-level benchmarking.
+ */
 workflow RUN_XHMM {
     take: 
         bams
@@ -97,6 +106,11 @@ workflow RUN_XHMM {
         }
 }
 
+/**
+ * Standalone Stage 4 wrapper for CLAMMS (mappability-aware mixture-model caller).
+ * Emits a cohort sample-ID list for BED-to-VCF conversion, executes `CLAMMS`, and
+ * optionally benchmarks outputs against a supplied truth BED.
+ */
 workflow RUN_CLAMMS {
     take: 
         bams
@@ -114,6 +128,10 @@ workflow RUN_CLAMMS {
         }
 }
 
+/**
+ * Standalone Stage 4 wrapper for Illumina DRAGEN Germline Enrichment on ICAv2.
+ * Orchestrates cloud CRAM/CRAI staging, FPGA batch CNV+SV calling, and optional benchmarking.
+ */
 workflow RUN_DRAGEN {
     take: 
         cramPairs
@@ -129,6 +147,11 @@ workflow RUN_DRAGEN {
         }
 }
 
+/**
+ * Standalone Stage 4 wrapper for CNVkit (dual on-target and antitarget CBS segmentation).
+ * Enforces a non-empty BAM guard, selects an autobin representative, invokes `CNVKIT`,
+ * and optionally runs truthset performance evaluation.
+ */
 workflow RUN_CNVKIT {
     take: 
         bams
@@ -149,6 +172,10 @@ workflow RUN_CNVKIT {
         }
 }
 
+/**
+ * Standalone Stage 4 wrapper for GATK-gCNV (sharded hierarchical Bayesian CNV caller).
+ * Invokes `GATK_GCNV` with reference assets and target BED, then evaluates when truth BED is set.
+ */
 workflow RUN_GCNV {
     take: 
         bams
@@ -168,6 +195,11 @@ workflow RUN_GCNV {
         }
 }
 
+/**
+ * Standalone Stage 4 wrapper for ExomeDepth (Beta-Binomial dynamic reference caller).
+ * Builds a deterministic SampleID<TAB>BAM manifest, resolves target probes, runs `EXOMEDEPTH`,
+ * and conditionally executes truthset benchmarking.
+ */
 workflow RUN_EXOMEDEPTH {
     take:
         bams
@@ -187,6 +219,10 @@ workflow RUN_EXOMEDEPTH {
         }
 }
 
+/**
+ * Standalone Stage 15 wrapper computing probe-level TP/FP/FN, Recall, Precision, and F1
+ * for a labelled caller VCF channel against ground-truth and target-probe BED tracks.
+ */
 workflow RUN_EVALUATE {
     take:
         vcf_ch
@@ -197,6 +233,10 @@ workflow RUN_EVALUATE {
         EVALUATE(vcf_ch, truth_bed, probes_bed, caller_name)
 }
 
+/**
+ * Standalone Stage 7 intra-sample merger wrapper using SURVIVOR breakpoint-distance union.
+ * Deterministically groups per-sample caller VCFs before invoking `SURVIVOR`.
+ */
 workflow RUN_SURVIVOR {
     take: 
         vcf_ch
@@ -207,6 +247,10 @@ workflow RUN_SURVIVOR {
         union_vcf = SURVIVOR.out.union_vcf
 }
 
+/**
+ * Standalone Stage 7 intra-sample merger wrapper using Truvari reciprocal-overlap collapsing.
+ * Deterministically groups per-sample caller VCFs before invoking `TRUVARI`.
+ */
 workflow RUN_TRUVARI {
     take: 
         vcf_ch
@@ -217,6 +261,10 @@ workflow RUN_TRUVARI {
         merged_vcf = TRUVARI.out.merged_vcf
 }
 
+/**
+ * Standalone Stage 10 wrapper forwarding pre-assembled 10-element per-sample tuples into
+ * `FEATURE_EXTRACTION` for biophysical, coverage, and caller-concordance feature computation.
+ */
 workflow RUN_FEATURE_EXTRACTION {
     take:
         // Channel of tuples:
@@ -228,6 +276,10 @@ workflow RUN_FEATURE_EXTRACTION {
         FEATURE_EXTRACTION(feature_inputs_ch)
 }
 
+/**
+ * Standalone Stage 6 wrapper invoking unified Phred quality score normalisation over
+ * `[sample_name, vcf_path, caller_name]` tuples.
+ */
 workflow RUN_NORMALISE {
     take:
         // Channel of tuples: [ sample_name, vcf_path, caller_name ]
@@ -236,6 +288,10 @@ workflow RUN_NORMALISE {
         NORMALISE(vcf_ch)
 }
 
+/**
+ * Standalone Stage 12 wrapper dispatching supervised classifier training over extracted
+ * per-sample feature TSVs, truth labels, and optional probe BED coordinates.
+ */
 workflow RUN_TRAIN {
     take:
         // Channel of individual *_features.tsv file paths (one per sample).
@@ -250,6 +306,10 @@ workflow RUN_TRAIN {
         TRAIN(features_tsv_ch, truth_labels_ch, probes_bed_ch)
 }
 
+/**
+ * Combined Stage 7 + Stage 10 wrapper running SURVIVOR intra-sample merging immediately
+ * followed by multidimensional biophysical and concordance feature extraction.
+ */
 workflow RUN_SURVIVOR_WITH_FEATURES {
     take:
         vcf_ch
@@ -261,6 +321,10 @@ workflow RUN_SURVIVOR_WITH_FEATURES {
         FEATURE_EXTRACTION(feature_inputs_ch)
 }
 
+/**
+ * Combined Stage 7 + Stage 10 wrapper running Truvari intra-sample merging (retaining
+ * collapsed member VCFs for MatchId provenance) followed by feature extraction.
+ */
 workflow RUN_TRUVARI_WITH_FEATURES {
     take:
         vcf_ch
@@ -273,6 +337,11 @@ workflow RUN_TRUVARI_WITH_FEATURES {
         FEATURE_EXTRACTION(feature_inputs_ch)
 }
 
+/**
+ * Standalone Stage 2 target-aware cohort alignment QC subworkflow (`--workflow qc`).
+ * Branches BAM and CRAM inputs through Samtools QC, QualiMap (BAM-only), MultiQC aggregation,
+ * automated sex/ploidy inference, and polymorphic-locus cross-sample contamination estimation.
+ */
 workflow RUN_QC {
     take:
         input_dir
@@ -330,6 +399,11 @@ workflow RUN_QC {
         ESTIMATE_CONTAMINATION(all_alignments, all_indices, bed_ch, ref_ch)
 }
 
+/**
+ * End-to-end clinical consensus annotation subworkflow chaining Stage 9 inter-sample cohort
+ * merging, Stage 16 internal allele-frequency filtering, Stage 17 AnnotSV + ACMG tiering,
+ * Stage 18 independent ClassifyCNV scoring, and longitudinal quality/ACMG benchmarking.
+ */
 workflow RUN_CONSENSUS_ANNOTATION {
     take:
         run_name
@@ -340,11 +414,13 @@ workflow RUN_CONSENSUS_ANNOTATION {
         // Cohort-wide merge
         MERGE_CONSENSUS_COHORT(sample_vcfs_ch.collect())
         
+        // Pair cohort run label with merged VCF, flatten carriers, and apply cohort-internal AF filter
         cohort_ch = Channel.of(run_name).combine(MERGE_CONSENSUS_COHORT.out.merged_vcf)
         
         bcftoolsFlattenCohort(cohort_ch)
         filterRareCnvs(bcftoolsFlattenCohort.out.cohort_tsv)
         
+        // Slice rare cohort loci, annotate with AnnotSV, and stratify VCF/CSV outputs by ACMG tier
         slice_joined = cohort_ch.join(filterRareCnvs.out.rare_data)
         filterVcfByRareRegions(slice_joined.map { [ it[0], it[1], it[3] ] })
         

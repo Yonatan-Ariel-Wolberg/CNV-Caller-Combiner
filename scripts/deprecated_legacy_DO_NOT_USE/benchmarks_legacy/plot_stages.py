@@ -39,7 +39,7 @@ def main():
     plt.legend(loc='lower left', frameon=True, shadow=True, borderpad=1)
     plt.tight_layout()
 
-    output_dir = "/home/ywolberg/CNV-Caller-Combiner/results"
+    output_dir = "/path/to/CNV-Caller-Combiner/results"
     os.makedirs(output_dir, exist_ok=True)
     output_path = os.path.join(output_dir, "pipeline_stages_progression.png")
     plt.savefig(output_path, dpi=300)

@@ -47,6 +47,8 @@ include {
 } from '../modules/annotation/annotsv.nf'
 
 include { runClassifyCNV }                from '../modules/annotation/classifycnv.nf'
+include { SCORE_ANNOTSV_FUNCTIONAL }      from '../modules/annotation/functional-annotation-scoring.nf'
+include { PHEN2GENE_COHORT_PRIORITIZATION } from '../modules/annotation/phen2gene.nf'
 include { ANALYZE_CNV_QUALITY_METRICS }   from '../modules/evaluation/quality-metric-evaluation.nf'
 include { EVALUATE_ACMG_CSV; PLOT_EVALUATION_METRICS } from '../modules/evaluation/performance-metric-evaluation.nf'
 include { SEENV_BUILD_COHORT_DB; SEENV_GENERATE_INFOGRAPHICS } from '../modules/visualization/modules-seenv.nf'
@@ -67,7 +69,9 @@ workflow PHASE6_IAF_FILTER {
 
         def rare_vcf_out = filterVcfByRareRegions.out.rare_vcf
         if (params.get('quarantine_outlier_samples', false)) {
-            QUARANTINE_OUTLIER_SAMPLES(rare_vcf_out)
+            def qc_pen_param = params.get('sample_qc_penalties', null)
+            def qc_pen_ch = Channel.value(qc_pen_param && file(qc_pen_param).exists() ? file(qc_pen_param) : [])
+            QUARANTINE_OUTLIER_SAMPLES(rare_vcf_out, qc_pen_ch)
             rare_vcf_out = QUARANTINE_OUTLIER_SAMPLES.out.quarantined_vcf
         }
 
@@ -85,7 +89,7 @@ workflow PHASE7_ANNOTATE_AND_SCORE {
         rare_data_ch             // [ run_name, rare_csv, rare_bed, ... ] (may be empty if IAF skipped)
         ch_refined_intrasample   // [ sample_id, vcf ] (optional, for quality metrics; may be empty)
         has_rare_csv             // boolean: whether Stage 16 rare_data_ch is populated
-        sync_rare_csv            // boolean: true for Pathway A + CatBoost to prune CatBoost-rejected rows
+        sync_rare_csv            // boolean: true for Pathway IAF + CatBoost to prune CatBoost-rejected rows
 
     main:
         def annotsv_db_ch
@@ -103,6 +107,30 @@ workflow PHASE7_ANNOTATE_AND_SCORE {
 
         // Stage 18: Independent ClassifyCNV ACMG/ClinGen Scoring
         runClassifyCNV(stratifyVcfByAcmg.out.annotated_vcf)
+
+        // Stage 18b (Opt-in): Frequency-agnostic biological constraint scoring
+        // (Collins pHaplo/pTriplo, EBI DDG2P, StrVCTVRE, intrinsic pLI/LOEUF/HI/TS/OMIM)
+        // Strictly decoupled from Part 1 / Phase 4 CatBoost ML to prevent clinical-prior circularity.
+        def want_functional = (
+            params.get('enable_functional_scoring', false)
+            || params.get('strvctvre_tabix', null) != null
+            || params.get('strvctvre_script', null) != null
+            || params.get('dosage_scores_tsv', null) != null
+            || params.get('ddg2p_file', null) != null
+        )
+        def ch_prioritized_tsv = Channel.empty()
+        if (want_functional) {
+            SCORE_ANNOTSV_FUNCTIONAL(runAnnotSV.out.annotated_tsv)
+            ch_prioritized_tsv = SCORE_ANNOTSV_FUNCTIONAL.out.prioritized_tsv
+        }
+
+        // Stage 18c (Opt-in): Per-proband HPO clinical prioritisation via Phen2Gene
+        def ch_hpo_annotated = Channel.empty()
+        if (params.get('hpo_manifest', null)) {
+            def tsv_for_hpo = want_functional ? ch_prioritized_tsv : runAnnotSV.out.annotated_tsv
+            PHEN2GENE_COHORT_PRIORITIZATION(Channel.value(file(params.hpo_manifest, checkIfExists: true)), tsv_for_hpo)
+            ch_hpo_annotated = PHEN2GENE_COHORT_PRIORITIZATION.out.hpo_annotated
+        }
 
         // Stage 17b: Merge ACMG tables & optional post-annotation quality/ACMG evaluation
         if (has_rare_csv) {
@@ -137,10 +165,12 @@ workflow PHASE7_ANNOTATE_AND_SCORE {
         }
 
     emit:
-        annotated_tsv = runAnnotSV.out.annotated_tsv
-        annotated_vcf = stratifyVcfByAcmg.out.annotated_vcf
-        acmg_vcfs     = stratifyVcfByAcmg.out.acmg_vcfs
-        scored_vcf    = runClassifyCNV.out.scored_vcf
+        annotated_tsv   = runAnnotSV.out.annotated_tsv
+        annotated_vcf   = stratifyVcfByAcmg.out.annotated_vcf
+        acmg_vcfs       = stratifyVcfByAcmg.out.acmg_vcfs
+        scored_vcf      = runClassifyCNV.out.scored_vcf
+        prioritized_tsv = ch_prioritized_tsv
+        hpo_annotated   = ch_hpo_annotated
 }
 
 /**

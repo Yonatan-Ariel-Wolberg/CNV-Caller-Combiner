@@ -46,6 +46,13 @@ outdir = file(params.outdir, type: 'dir')
 // PROCESSES FOR TRUVARI
 // =====================================================================================
 
+/**
+ * Standardises sample column headers, injects missing `INFO/TOOL` caller provenance tags,
+ * concatenates all per-caller VCFs for a single sample (`bcftools concat -a`), splits
+ * multi-allelic sites (`bcftools norm -m -any`), filters strictly to called alternate alleles,
+ * and emits a coordinate-sorted, tabix-indexed input VCF for `COLLAPSE_VCFS`.
+ * Emits: `merged_data` tuple `(sample_id, merged_<sample_id>.vcf.gz, .tbi)`.
+ */
 process MERGE_VCFS {
     tag "${sample_id}"
     label 'bcftools'
@@ -63,7 +70,9 @@ process MERGE_VCFS {
     sorted_vcfs=""
     idx=0
 
+    # Prepare, sort, reheader, tag, and index each caller's VCF before concatenation
     for vcf in ${vcfs}; do
+        # Skip companion tabix/CSI indices staged alongside compressed VCFs
         [[ "\$vcf" == *.tbi || "\$vcf" == *.csi ]] && continue
         idx=\$((idx + 1))
         if [[ "\$vcf" == *.gz ]]; then
@@ -139,12 +148,19 @@ process MERGE_VCFS {
     """
 }
 
+/**
+ * Collapses redundant multi-caller calls within a single sample using `truvari collapse --intra`
+ * (50% reciprocal overlap, 50% size similarity, `--pctseq 0` for symbolic read-depth CNVs,
+ * retaining the highest-QUAL representative), then annotates caller provenance and concordance.
+ * Emits: `merged_vcf`, `merged_tbi`, `collapsed_vcf`, and raw `*_truvari_merged.vcf`.
+ */
 process COLLAPSE_VCFS {
     tag "${sample_id}"
     label 'truvari'
     publishDir "${outdir}/out_TRUVARI/${sample_id}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
+    // Concatenated per-sample multi-caller VCF and tabix index produced by MERGE_VCFS
     tuple val(sample_id), path(merged_vcf), path(merged_vcf_tbi)
 
     output:
@@ -154,6 +170,7 @@ process COLLAPSE_VCFS {
     path("${sample_id}_truvari_merged.vcf")
 
     script:
+    // Resolve maximum CNV span and exome-friendly breakpoint distance window for Truvari clustering
     def sizemax = params.get('truvari_sizemax', 50000000)
     def refdist = params.get('truvari_refdist', 100000)
     """
@@ -176,6 +193,7 @@ process COLLAPSE_VCFS {
         -o "${sample_id}_truvari_merged.vcf" \\
         -c "${sample_id}_truvari_collapsed.vcf"
 
+    # Stamp caller support (TOOLS, CONCORDANCE, per-caller QS/OQ/OAS) and BGZF/tabix-index output
     python3 ${projectDir}/bin/annotate_intra_merged_vcf.py \\
         --input-vcf "${sample_id}_truvari_merged.vcf" \\
         --output-vcf "${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz" \\
@@ -185,14 +203,20 @@ process COLLAPSE_VCFS {
     """
 }
 
-// Fused single-container per-sample merge + Truvari intra-sample collapse + provenance annotation
-// (eliminates 1 MERGE_VCFS SLURM micro-job hop per sample via pure-pysam merge inside the truvari image)
+/**
+ * Fused single-container equivalent of `MERGE_VCFS` + `COLLAPSE_VCFS`: runs pure-pysam
+ * per-sample VCF normalisation/concatenation, `truvari collapse --intra`, and provenance
+ * annotation inside one SLURM job to eliminate per-sample scheduler overhead when
+ * `params.fuse_microtasks` is enabled (default).
+ * Emits: `merged_vcf`, `merged_tbi`, `collapsed_vcf`, and raw `*_truvari_merged.vcf`.
+ */
 process TRUVARI_MERGE_AND_COLLAPSE {
     tag "${sample_id}"
     label 'truvari'
     publishDir "${outdir}/out_TRUVARI/${sample_id}", mode: params.get('publish_dir_mode', 'copy'), overwrite: true
 
     input:
+    // Sample ID paired with all per-caller VCF files for that sample
     tuple val(sample_id), path(vcfs)
 
     output:
@@ -202,15 +226,18 @@ process TRUVARI_MERGE_AND_COLLAPSE {
     path("${sample_id}_truvari_merged.vcf")
 
     script:
+    // Resolve maximum CNV span and exome-friendly breakpoint distance window for Truvari clustering
     def sizemax = params.get('truvari_sizemax', 50000000)
     def refdist = params.get('truvari_refdist', 100000)
     """
     set -euo pipefail
+    # Step 1: Normalise headers, tag caller provenance, split multi-allelics, and concatenate in pysam
     python3 ${projectDir}/bin/merge_sample_vcfs_pysam.py \\
         --sample-id "${sample_id}" \\
         --output "merged_${sample_id}.vcf.gz" \\
         ${vcfs}
 
+    # Step 2: Collapse concordant multi-caller calls on 50% reciprocal overlap and size similarity
     truvari collapse \\
         --intra \\
         --debug \\
@@ -226,6 +253,7 @@ process TRUVARI_MERGE_AND_COLLAPSE {
         -o "${sample_id}_truvari_merged.vcf" \\
         -c "${sample_id}_truvari_collapsed.vcf"
 
+    # Step 3: Attach caller provenance/concordance FORMAT fields, BGZF-compress, and tabix-index
     python3 ${projectDir}/bin/annotate_intra_merged_vcf.py \\
         --input-vcf "${sample_id}_truvari_merged.vcf" \\
         --output-vcf "${sample_id}.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz" \\
@@ -233,6 +261,7 @@ process TRUVARI_MERGE_AND_COLLAPSE {
         --collapsed-vcf "${sample_id}_truvari_collapsed.vcf" \\
         --merger-mode truvari
 
+    # Remove intermediate uncollapsed merged VCF and index to keep work directories lean
     rm -f "merged_${sample_id}.vcf.gz" "merged_${sample_id}.vcf.gz.tbi"
     """
 }
@@ -241,12 +270,19 @@ process TRUVARI_MERGE_AND_COLLAPSE {
 // SUB-WORKFLOW TO CHAIN THE PROCESSES TOGETHER
 // =====================================================================================
 
+/**
+ * Intra-sample Truvari subworkflow: dispatches either the fused single-task process
+ * (`TRUVARI_MERGE_AND_COLLAPSE`, default) or the legacy two-step `MERGE_VCFS` -> `COLLAPSE_VCFS`
+ * chain depending on `params.fuse_microtasks`.
+ */
 workflow TRUVARI {
     take:
         grouped_vcfs
 
     main:
+        // Fail loudly if upstream callers emitted zero sample VCF groups
         grouped_vcfs.ifEmpty { error "TRUVARI received no VCF groups. Check that callers have produced VCF output." }
+        // Route through the fused single-container path by default to halve SLURM micro-job overhead
         if (params.get('fuse_microtasks', true)) {
             TRUVARI_MERGE_AND_COLLAPSE(grouped_vcfs)
             ch_merged_vcf    = TRUVARI_MERGE_AND_COLLAPSE.out.merged_vcf

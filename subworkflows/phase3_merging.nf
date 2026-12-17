@@ -23,6 +23,13 @@ include { SURVIVOR }                  from '../modules/sv-mergers/modules-surviv
 include { RUN_BREAKPOINT_REFINEMENT } from '../modules/refinement/breakpoint-refinement.nf'
 include { MERGE_CONSENSUS_COHORT }    from '../modules/consensus/consensus-postprocess.nf'
 
+/**
+ * Part 1, Phase 3 subworkflow (Stages 7-9): Multi-caller intra-sample merging,
+ * SV-assisted breakpoint refinement, and inter-sample cohort consensus merging.
+ * Groups per-sample normalised VCFs deterministically by caller token, merges them via
+ * Truvari (default) or SURVIVOR, optionally refines exon-bounded CNV breakpoints with
+ * SvABA/DRAGEN split-read breakends, and aggregates the cohort into a unified multi-sample VCF.
+ */
 workflow PHASE3_MERGING {
     take:
         ch_normalised_vcfs   // [ sample_id, vcf ]
@@ -31,6 +38,7 @@ workflow PHASE3_MERGING {
         merger_mode          // 'truvari' | 'survivor'
 
     main:
+        // Group caller VCFs deterministically per sample so -resume hashes stay stable
         grouped_vcfs          = group_caller_vcfs(ch_normalised_vcfs)
         ch_intrasample_merged = Channel.empty()
         ch_intrasample_tbi    = Channel.empty()
@@ -40,11 +48,13 @@ workflow PHASE3_MERGING {
         // Stage 7: Intra-Sample, Inter-Tool CNV Merging (Truvari or SURVIVOR)
         // -------------------------------------------------------------------------
         if (merger_mode == 'truvari') {
+            // Truvari emits both merged representatives and collapsed member VCFs for provenance
             TRUVARI(grouped_vcfs)
             ch_intrasample_merged = TRUVARI.out.merged_vcf
             ch_intrasample_tbi    = TRUVARI.out.merged_tbi
             ch_collapsed_vcf      = TRUVARI.out.collapsed_vcf
         } else {
+            // SURVIVOR emits reciprocal-distance union VCFs with SUPP_VEC provenance bitmasks
             SURVIVOR(grouped_vcfs)
             ch_intrasample_merged = SURVIVOR.out.union_vcf
             ch_intrasample_tbi    = SURVIVOR.out.union_tbi
@@ -55,6 +65,7 @@ workflow PHASE3_MERGING {
         // -------------------------------------------------------------------------
         ch_refined_intrasample = ch_intrasample_merged
         if (params.get('run_refinement', true) && sv_ran) {
+            // Pair each sample's merged VCF+TBI with optional SV calls without dropping SV-absent samples
             def ch_to_refine = ch_intrasample_merged
                 .join(ch_intrasample_tbi)
                 .map { id, vcf, tbi -> [id, vcf, tbi] }
@@ -68,6 +79,7 @@ workflow PHASE3_MERGING {
         ch_cohort_merged     = Channel.empty()
         ch_cohort_merged_raw = Channel.empty()
         if (!params.get('skip_cohort_merge', false)) {
+            // Sort per-sample VCF list by filename before cohort RO merge for deterministic cache keys
             MERGE_CONSENSUS_COHORT(ch_refined_intrasample.map { it[1] }.toSortedList { a, b -> a.name <=> b.name })
             ch_cohort_merged_raw = MERGE_CONSENSUS_COHORT.out.merged_vcf
             ch_cohort_merged     = Channel.of('full_cohort').combine(ch_cohort_merged_raw)

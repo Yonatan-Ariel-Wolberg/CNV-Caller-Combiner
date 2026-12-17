@@ -49,8 +49,8 @@ def resolve_results_dir(requested_dir):
     if requested_dir:
         candidates.append(requested_dir)
     candidates.extend([
-        "/spaces/ywolberg/probe-length-harmonised-12-suites",
-        "/spaces/ywolberg/qc-gated-cnv-combiner",
+        "/path/to/workspace/probe-length-harmonised-12-suites",
+        "/path/to/workspace/qc-gated-cnv-combiner",
         os.path.abspath(os.path.join(os.path.dirname(__file__), "../data/pipeline_results")),
         os.path.abspath("data/pipeline_results")
     ])
@@ -157,7 +157,7 @@ def find_file_in_results(results_dir, subpaths):
     raise FileNotFoundError(f"None of {subpaths} found under {results_dir} or {repo_data}")
 
 
-def build_caller_detection_matrix(results_dir, truth_csv="/home/ywolberg/ddduk-ega-cnv-truthset.csv", samplesheet_path=None):
+def build_caller_detection_matrix(results_dir, truth_csv="/path/to/home/ddduk-ega-cnv-truthset.csv", samplesheet_path=None):
     """
     Constructs the empirical binary detection matrix:
     Shape: (N_certified_truth_variants) x (6 callers)
@@ -1133,7 +1133,7 @@ def sync_progress_report(report_path, df1, df2, df3, df4, df5):
 
 def main():
     parser = argparse.ArgumentParser(description="Dynamically generate Tables 1-5 and Figures 1-5 from empirical results.")
-    parser.add_argument("--results-dir", default="/spaces/ywolberg/probe-length-harmonised-12-suites",
+    parser.add_argument("--results-dir", default="/path/to/workspace/probe-length-harmonised-12-suites",
                         help="Path to pipeline results directory.")
     parser.add_argument("--output-tables-dir", default=os.path.abspath(os.path.join(os.path.dirname(__file__), "../docs/tables")),
                         help="Directory to save generated TSV tables.")

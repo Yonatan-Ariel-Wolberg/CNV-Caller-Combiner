@@ -1,7 +1,7 @@
 {
     "workflow": "truvari",
     "outdir": "./results",
-    "bind_paths": "/dataB/aux,/home/ywolberg,/dataG/ddd,/dataG/ddd-2023",
+    "bind_paths": "/path/to/aux,/path/to/home,/path/to/references/ddd,/path/to/references/ddd-2023",
     "runOptions": "",
     "canoes_dir": "./results/out_CANOES/vcfs",
     "clamms_dir": "./results/out_CLAMMS/vcfs",

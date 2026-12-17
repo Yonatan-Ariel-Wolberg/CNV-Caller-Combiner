@@ -31,16 +31,19 @@ import numpy as np
 import pandas as pd
 from itertools import combinations, product
 
+# Experimental factorial axes: 3 cohort QC regimes x 2 target BEDs x 2 mergers x 3 quality profiles.
 qc_modes = ["Cohort QC Enabled", "Cohort QC Disabled", "Cohort QC Penalised"]
 target_beds = ["Control", "Mosdepth"]
 mergers = ["SURVIVOR", "Truvari"]
 filtering_profiles = ["Balanced", "Max Sensitivity", "High Precision"]
+# Six open-source local CNV callers plus two standalone/ML comparator configurations.
 ensemble_callers = ["CANOES", "CLAMMS", "XHMM", "CNVkit", "GATK-gCNV", "ExomeDepth"]
 standalone_callers = [
     ("DRAGEN Germline Enrichment", 1, 1, "Standalone"),
     ("6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)", 6, 1, "ML-Prioritised")
 ]
 
+# Map each (Target_BED, Filtering_Profile, Merger) factorial cell to its thesis suite code (A1-A6, B1-B6).
 THESIS_SUITE_MAP = {
     ("Control", "Balanced", "Truvari"): "Suite A1",
     ("Control", "Balanced", "SURVIVOR"): "Suite A2",
@@ -56,6 +59,7 @@ THESIS_SUITE_MAP = {
     ("Mosdepth", "High Precision", "SURVIVOR"): "Suite B6",
 }
 
+# Enumerate the 12 suites with deterministic 1-based Suite_IDs.
 suites = [
     (suite_id, bed, profile, merger, THESIS_SUITE_MAP[(bed, profile, merger)])
     for suite_id, (bed, merger, profile) in enumerate(
@@ -63,6 +67,7 @@ suites = [
     )
 ]
 
+# Build all 192 local caller (subset, min_k) ensemble combinations followed by DRAGEN and CatBoost.
 caller_entries = []
 combo_id = 1
 for min_k in range(1, len(ensemble_callers) + 1):
@@ -71,15 +76,18 @@ for min_k in range(1, len(ensemble_callers) + 1):
             caller_entries.append((combo_id, ",".join(subset), subset_size, min_k, "Ensemble"))
             combo_id += 1
 
+# Append the two non-ensemble comparator entries (Combo_ID 193 and 194).
 for caller_name, subset_size, min_k, caller_type in standalone_callers:
     caller_entries.append((combo_id, caller_name, subset_size, min_k, caller_type))
     combo_id += 1
 
+# Define the 3 CNV polarity classes x 4 size strata = 12 evaluation buckets per configuration.
 cnv_types = ["DEL", "DUP", "Total CNVs"]
 size_strata = ["Small (<10 kb)", "Mid-Size (10-100 kb)", "Large (>=100 kb)", "Total CNVs"]
 strata_combinations = list(product(cnv_types, size_strata))
 
 def clean_prefix(c_type, s_stratum):
+    """Build a compact column prefix (e.g. DEL_Small, Total_Total) for wide-format metric tables."""
     c = 'Total' if 'Total' in c_type else c_type
     sz = s_stratum.split()[0].replace('-', '')
     if 'Mid' in sz: sz = 'Mid'
@@ -89,14 +97,16 @@ def clean_prefix(c_type, s_stratum):
     return f'{c}_{sz}'
 
 def main():
-    data_dir = "/home/ywolberg/CNV-Caller-Combiner/data"
+    """Generate empty factorial benchmark manifest TSVs and initialise the SQLite schema with indices."""
+    # Resolve output locations for the three TSV representations and master SQLite database.
+    data_dir = "/path/to/CNV-Caller-Combiner/data"
     manifest_tsv = os.path.join(data_dir, "cnv_benchmark_manifest.tsv")
     stratified_tsv = os.path.join(data_dir, "cnv_benchmark_manifest_stratified.tsv")
     wide_tsv = os.path.join(data_dir, "cnv_benchmark_manifest_wide_probes.tsv")
     db_path = os.path.join(data_dir, "cnv_benchmark_manifest.sqlite")
     os.makedirs(data_dir, exist_ok=True)
 
-    # 1. 6,984-row configuration manifest
+    # 1. Build the 6,984-row configuration manifest (3 QC modes x 12 suites x 194 caller configs).
     config_rows = []
     config_id = 1
     for qc_mode in qc_modes:
@@ -122,7 +132,7 @@ def main():
     df_manifest.to_csv(manifest_tsv, sep="\t", index=False)
     print(f"1. Wrote {len(df_manifest)} configurations to: {manifest_tsv}")
 
-    # 2. Expand across 12 Strata Buckets -> 83,808 rows
+    # 2. Expand every configuration across all 12 strata buckets -> 83,808 long-format evaluation rows.
     strat_rows = []
     eval_id = 1
     for c_type, s_stratum in strata_combinations:
@@ -138,6 +148,7 @@ def main():
             strat_rows.append(r)
             eval_id += 1
 
+    # Initialise all probe-count and derived metric columns as NULL until empirical ingestion populates them.
     df_strat = pd.DataFrame(strat_rows)
     metric_cols = ["TP_Probes", "FP_Probes", "FN_Probes", "TN_Probes", "Total_Probes",
                    "TP", "FP", "FN", "TN", "Recall", "Precision", "F2_Score", "F_2", "MCC",
@@ -146,6 +157,7 @@ def main():
     for mc in metric_cols:
         df_strat[mc] = None
 
+    # Enforce deterministic column ordering before exporting the stratified TSV.
     cols = ["Evaluation_ID", "Config_ID", "Cohort_QC_Mode", "Suite_ID", "Thesis_Suite_Code",
             "Target_BED", "Filtering_Profile", "Merger", "Combo_ID", "Caller_Type",
             "Callers", "Subset_Size", "Min_K", "CNV_Type", "Size_Stratum", "Stratum_Code"] + metric_cols
@@ -153,7 +165,7 @@ def main():
     df_strat.to_csv(stratified_tsv, sep="\t", index=False)
     print(f"2. Wrote {len(df_strat)} stratified evaluation cells to: {stratified_tsv}")
 
-    # 3. Create Wide Table (6,984 rows x 204 columns)
+    # 3. Create Wide Table (6,984 rows x 204 columns) by pivoting probe counts across the 12 prefixes.
     meta_cols = ["Config_ID", "Cohort_QC_Mode", "Suite_ID", "Thesis_Suite_Code",
                  "Target_BED", "Filtering_Profile", "Merger", "Combo_ID",
                  "Caller_Type", "Callers", "Subset_Size", "Min_K"]
@@ -167,7 +179,7 @@ def main():
     pivoted.columns = [f"{col[1]}_{col[0]}" for col in pivoted.columns]
     df_wide = df_meta.join(pivoted).reset_index()
 
-    # Dynamically calculate performance metrics for all 12 sub-categories
+    # Dynamically pre-allocate/calculate derived performance metric columns for all 12 sub-categories.
     subcategories = [
         "DEL_Large", "DEL_Mid", "DEL_Small", "DEL_Total",
         "DUP_Large", "DUP_Mid", "DUP_Small", "DUP_Total",
@@ -180,6 +192,7 @@ def main():
         fn_c = f"{sub}_FN_Probes"
         tn_c = f"{sub}_TN_Probes"
         if tp_c in df_wide.columns:
+            # Coerce counts to float64 and leave unpopulated rows as NaN via has_data mask.
             tp = pd.to_numeric(df_wide[tp_c], errors='coerce').fillna(0.0).to_numpy(dtype=float)
             fp = pd.to_numeric(df_wide[fp_c], errors='coerce').fillna(0.0).to_numpy(dtype=float)
             fn = pd.to_numeric(df_wide[fn_c], errors='coerce').fillna(0.0).to_numpy(dtype=float)
@@ -189,6 +202,7 @@ def main():
             prec_den = tp + fp
             f2_den = 5.0 * tp + 4.0 * fn + fp
             spec_den = tn + fp
+            # Guard every ratio against division by zero on empty confusion-matrix cells.
             rec = np.where(rec_den > 0, tp / rec_den, 0.0)
             prec = np.where(prec_den > 0, tp / prec_den, 0.0)
             f2 = np.where(f2_den > 0, (5.0 * tp) / f2_den, 0.0)
@@ -199,6 +213,7 @@ def main():
             mcc_den = np.sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
             mcc = np.where(mcc_den > 0, mcc_num / mcc_den, 0.0)
 
+            # Store canonical and aliased metric column names rounded to 6 decimal places.
             new_wide_cols[f"{sub}_Recall"] = np.where(has_data, np.round(rec, 6), np.nan)
             new_wide_cols[f"{sub}_Precision"] = np.where(has_data, np.round(prec, 6), np.nan)
             new_wide_cols[f"{sub}_F_2"] = np.where(has_data, np.round(f2, 6), np.nan)
@@ -211,23 +226,26 @@ def main():
             new_wide_cols[f"{sub}_False_Negative_Rate"] = np.where(has_data, np.round(fnr, 6), np.nan)
             new_wide_cols[f"{sub}_FNR"] = new_wide_cols[f"{sub}_False_Negative_Rate"]
 
+    # Join wide metric columns cleanly and write the wide TSV to disk.
     df_metrics = pd.DataFrame(new_wide_cols, index=df_wide.index)
     df_wide = pd.concat([df_wide, df_metrics], axis=1)
 
     df_wide.to_csv(wide_tsv, sep="\t", index=False)
     print(f"3. Wrote wide manifest ({df_wide.shape[0]} rows x {df_wide.shape[1]} cols) to: {wide_tsv}")
 
-    # 4. Save into SQLite
+    # 4. Save all three tables into SQLite and create indices on common query predicates.
     conn = sqlite3.connect(db_path)
     df_manifest.to_sql("manifest", conn, if_exists="replace", index=False)
     df_strat.to_sql("evaluation_grid", conn, if_exists="replace", index=False)
     df_wide.to_sql("manifest_wide_probes", conn, if_exists="replace", index=False)
 
+    # Index manifest lookup columns.
     cursor = conn.cursor()
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_config_id ON manifest(Config_ID);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_thesis_suite ON manifest(Thesis_Suite_Code);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_qc_mode ON manifest(Cohort_QC_Mode);")
     
+    # Index evaluation_grid stratification and caller columns.
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_id ON evaluation_grid(Evaluation_ID);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_config ON evaluation_grid(Config_ID);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_suite ON evaluation_grid(Thesis_Suite_Code);")
@@ -235,6 +253,7 @@ def main():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_size ON evaluation_grid(Size_Stratum);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_eval_callers ON evaluation_grid(Callers);")
 
+    # Index manifest_wide_probes keys for wide-table reporting queries.
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_wide_config ON manifest_wide_probes(Config_ID);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_wide_suite ON manifest_wide_probes(Thesis_Suite_Code);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_wide_callers ON manifest_wide_probes(Callers);")

@@ -3,7 +3,7 @@
 ingest_stage_stratification_to_sqlite.py
 
 Builds and populates the exhaustive Stage-Stratified Analytical Validity evaluation table
-(stage_evaluation_grid) inside /home/ywolberg/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite.
+(stage_evaluation_grid) inside /path/to/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite.
 
 STRICT INVARIANTS:
 1. Analytical Validity Exclusivity (Stages 1-12):
@@ -33,8 +33,8 @@ import sqlite3
 import numpy as np
 import pandas as pd
 
-DEFAULT_DB = "/home/ywolberg/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite"
-DEFAULT_TSV_OUT = "/home/ywolberg/CNV-Caller-Combiner/data/cnv_benchmark_stage_stratified.tsv"
+DEFAULT_DB = "/path/to/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite"
+DEFAULT_TSV_OUT = "/path/to/CNV-Caller-Combiner/data/cnv_benchmark_stage_stratified.tsv"
 
 STAGE_INFO = {
     3: ("Stage 3: Raw CNV Calling", "1_raw"),

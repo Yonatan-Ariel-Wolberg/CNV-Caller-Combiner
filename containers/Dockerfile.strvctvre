@@ -1,0 +1,72 @@
+# ==============================================================================
+# Dockerfile.strvctvre — Self-Contained StrVCTVRE v1.10 + Pysam/BEDTools Image
+# ==============================================================================
+# Purpose:
+#   100% containerised, air-gapped, population-frequency-agnostic exonic SV/CNV
+#   pathogenicity prediction via StrVCTVRE (Sharo et al., AJHG 2022) and tabix
+#   lookup via pysam, matching the exact scikit-learn 1.0.2 / joblib 1.1.1
+#   environment required by rfTrainedAllChromsPy3.joblib.
+#
+# Build:
+#   docker build -f containers/Dockerfile.strvctvre \
+#       -t ywolberg/cnv-caller-combiner:strvctvre-1.10 .
+#   apptainer build --fakeroot ywolberg-cnv-caller-combiner-strvctvre-1.10.img \
+#       containers/strvctvre.def
+# ==============================================================================
+FROM mambaorg/micromamba:1.5.8
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+LABEL org.opencontainers.image.title="CNV-Caller-Combiner StrVCTVRE" \
+      org.opencontainers.image.version="1.10" \
+      org.opencontainers.image.description="Tier A (Model-Locked) StrVCTVRE (Sharo et al., AJHG 2022) + pysam + bedtools pinned to scikit-learn 1.0.2 / joblib 1.1.1 for rfTrainedAllChromsPy3.joblib" \
+      org.opencontainers.image.authors="Yonatan Wolberg" \
+      org.opencontainers.image.source="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner"
+
+ARG STRVCTVRE_COMMIT=d84b33a8bfed33873c105b534c25f0f5f9ce8ecc
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl git procps \
+    && rm -rf /var/lib/apt/lists/*
+
+USER $MAMBA_USER
+RUN micromamba install -y -n base -c conda-forge -c bioconda \
+        python=3.8 \
+        numpy=1.21.6 \
+        pandas=1.3.5 \
+        scipy=1.7.3 \
+        scikit-learn=1.0.2 \
+        joblib=1.1.1 \
+        bedtools=2.30.0 \
+        pybedtools=0.9.0 \
+        cyvcf2 \
+        pybigwig \
+        pysam \
+    && micromamba clean --all --yes
+
+USER root
+RUN git clone https://github.com/andrewSharo/StrVCTVRE.git /opt/StrVCTVRE \
+    && cd /opt/StrVCTVRE \
+    && git checkout --detach "${STRVCTVRE_COMMIT}" \
+    && rm -rf /opt/StrVCTVRE/.git \
+    && chmod -R a+rX /opt/StrVCTVRE \
+    && printf '#!/bin/sh\nexec /opt/conda/bin/python3 /opt/StrVCTVRE/StrVCTVRE.py "$@"\n' > /usr/local/bin/strvctvre \
+    && chmod 0755 /usr/local/bin/strvctvre \
+    && groupadd -g 10001 appuser \
+    && useradd -u 10001 -g 10001 -m -s /bin/bash appuser \
+    && mkdir -p /workspace \
+    && chown -R 10001:10001 /workspace \
+    && chmod 0755 /workspace
+
+ENV PATH="/opt/conda/bin:/usr/local/bin:/opt/StrVCTVRE:${PATH}" \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    STRVCTVRE_HOME="/opt/StrVCTVRE"
+
+USER 10001:10001
+WORKDIR /workspace
+ENTRYPOINT []
+CMD ["strvctvre", "-h"]

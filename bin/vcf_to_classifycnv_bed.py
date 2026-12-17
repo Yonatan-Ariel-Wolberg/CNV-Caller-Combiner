@@ -15,12 +15,14 @@ import sys
 import pysam
 
 
+# Match symbolic copy-number ALT tags such as <CN0>, <CN=3>, or bare CN2.
 _CN_ALLELE_RE = re.compile(r"^<?CN=?(\d+)>?$", re.IGNORECASE)
 
 
 def _classify_single_allele_token(token, diploid_cn_mode=False):
     """Map a single ALT/SVTYPE token to 'DEL', 'DUP', or None."""
     s = str(token or "").strip().upper()
+    # Ignore reference-placeholder and gVCF spanning-deletion/non-ref symbols.
     if not s or s in (".", "N", "<NON_REF>", "*"):
         return None
     clean = s.replace("<", "").replace(">", "")
@@ -28,15 +30,18 @@ def _classify_single_allele_token(token, diploid_cn_mode=False):
         return "DEL"
     if "DUP" in clean or clean == "GAIN":
         return "DUP"
+    # Interpret symbolic CN alleles differently for diploid total-CN vs haploid per-allele CN encodings.
     m = _CN_ALLELE_RE.match(s)
     if m:
         cn = int(m.group(1))
         if diploid_cn_mode:
+            # Diploid copy-number encoding (e.g. CN=0/1 loss, CN=2 neutral, CN>=3 gain).
             if cn < 2:
                 return "DEL"
             if cn > 2:
                 return "DUP"
             return None
+        # Haploid per-allele encoding (CN0 deletion, CN1 reference, CN>=2 duplication).
         if cn == 0:
             return "DEL"
         if cn >= 2:
@@ -52,31 +57,35 @@ def resolve_classifycnv_svtypes(info_svtype, alts, sample_gts=None):
          sample GT indices when sample genotypes exist, else inspect all ALT alleles.
       3. Return an ordered list of unique resolved types subset of ['DEL', 'DUP'].
     """
+    # Step 1: Honour explicit non-generic INFO/SVTYPE before consulting multiallelic ALT lists.
     info_clean = str(info_svtype or "").strip().upper().replace("<", "").replace(">", "")
     if info_clean and info_clean not in ("CNV", "MCNV", "SV", "."):
         if "DEL" in info_clean or info_clean == "LOSS":
             return ["DEL"]
         if "DUP" in info_clean or info_clean == "GAIN":
             return ["DUP"]
-        # Explicit non-CNV SVTYPE (e.g. INS, INV, BND) -> skip
+        # Explicit non-CNV SVTYPE (e.g. INS, INV, BND) -> skip.
         return []
 
     alt_list = [str(a).strip() for a in (alts or []) if str(a).strip() and str(a).strip() != "."]
     if not alt_list:
         return []
 
+    # Detect diploid copy-number ALT conventions (e.g. <CN=1>,<CN=2> or simultaneous CN1+CN2 alleles).
     upper_alts = [a.upper() for a in alt_list]
     diploid_cn_mode = any("=" in a for a in upper_alts) or (
         any(_CN_ALLELE_RE.match(a) and int(_CN_ALLELE_RE.match(a).group(1)) == 1 for a in upper_alts)
         and any(_CN_ALLELE_RE.match(a) and int(_CN_ALLELE_RE.match(a).group(1)) == 2 for a in upper_alts)
     )
 
+    # Step 2: Use non-reference sample GT indices to pick the actually called ALT allele(s).
     resolved = []
     if sample_gts:
         called_indices = []
         for gt_raw in sample_gts:
             if gt_raw is None:
                 continue
+            # Support both pysam integer GT tuples and raw text GT strings from the fallback parser.
             if isinstance(gt_raw, (tuple, list)):
                 for a_idx in gt_raw:
                     if isinstance(a_idx, int) and a_idx > 0:
@@ -88,6 +97,7 @@ def resolve_classifycnv_svtypes(info_svtype, alts, sample_gts=None):
                 for tok in re.split(r"[/|]", gt_s):
                     if tok.isdigit() and int(tok) > 0:
                         called_indices.append(int(tok))
+        # Map 1-based ALT allele indices to canonical DEL/DUP labels while deduplicating.
         for a_idx in called_indices:
             if 1 <= a_idx <= len(alt_list):
                 t = _classify_single_allele_token(alt_list[a_idx - 1], diploid_cn_mode=diploid_cn_mode)
@@ -95,10 +105,11 @@ def resolve_classifycnv_svtypes(info_svtype, alts, sample_gts=None):
                     resolved.append(t)
         if resolved:
             return resolved
-        # If genotypes were explicitly present and all were reference/uncalled, do not emit
+        # If genotypes were explicitly present and all were reference/uncalled, do not emit.
         if any(g not in (None, "", ".", "./.", ".|.") for g in sample_gts):
             return []
 
+    # Step 3: For site-only VCFs lacking genotypes, classify every ALT allele token directly.
     for alt_tok in alt_list:
         t = _classify_single_allele_token(alt_tok, diploid_cn_mode=diploid_cn_mode)
         if t and t not in resolved:
@@ -123,6 +134,7 @@ def _extract_bed_fallback_text(vcf_path, bed_path):
                 pos = int(parts[1])
             except ValueError:
                 continue
+            # Parse ALT alleles and key=value INFO tags manually without relying on htslib schema checks.
             alts_list = parts[4].split(",") if parts[4] else []
             info_dict = {}
             for tok in parts[7].split(";"):
@@ -130,6 +142,7 @@ def _extract_bed_fallback_text(vcf_path, bed_path):
                     k, val = tok.split("=", 1)
                     info_dict[k] = val
 
+            # Extract GT strings across all sample columns when present.
             sample_gts = None
             if len(parts) >= 10:
                 fmt_keys = parts[8].split(":")
@@ -143,6 +156,7 @@ def _extract_bed_fallback_text(vcf_path, bed_path):
             if not svtypes:
                 skipped += 1
                 continue
+            # Convert 1-based VCF POS to 0-based BED start and reconstruct END from INFO/END or SVLEN.
             start0 = max(0, pos - 1)
             end = start0 + 1
             if "END" in info_dict:
@@ -159,6 +173,7 @@ def _extract_bed_fallback_text(vcf_path, bed_path):
                         end = start0 + abs(int(sf))
                 except (ValueError, TypeError, OverflowError):
                     pass
+            # Enforce positive half-open BED interval width (end >= start0 + 1).
             if end <= start0:
                 end = start0 + 1
             for svtype in svtypes:
@@ -170,6 +185,7 @@ def _extract_bed_fallback_text(vcf_path, bed_path):
 def _extract_raw_info_token(rec, key):
     """Read raw key=value token from str(rec) INFO when pysam hides reserved/undeclared tags."""
     prefix = f"{key}="
+    # Inspect the raw INFO column directly to bypass htslib's reserved-tag filtering.
     try:
         cols = str(rec).split("\t", 8)
         if len(cols) >= 8 and cols[7] and cols[7] != ".":
@@ -182,7 +198,9 @@ def _extract_raw_info_token(rec, key):
 
 
 def _extract_info_svtype(rec):
+    """Extract INFO/SVTYPE from a pysam VariantRecord, falling back to raw text when undeclared."""
     info_svtype = ""
+    # Prefer structured pysam INFO access when the header declares SVTYPE cleanly.
     try:
         if "SVTYPE" in rec.info:
             val = rec.info["SVTYPE"]
@@ -191,6 +209,7 @@ def _extract_info_svtype(rec):
             info_svtype = "" if val is None else val
     except (KeyError, ValueError):
         info_svtype = ""
+    # Fall back to raw INFO parsing when SVTYPE is missing from the VCF header definitions.
     if not info_svtype:
         raw_svt = _extract_raw_info_token(rec, "SVTYPE")
         if raw_svt:
@@ -199,6 +218,8 @@ def _extract_info_svtype(rec):
 
 
 def _extract_record_end(rec, start0):
+    """Determine exact 0-based BED end coordinate from INFO/END, raw END, SVLEN, or rec.stop."""
+    # Priority 1: Structured INFO/END tag when exposed by pysam.
     try:
         if "END" in rec.info and rec.info["END"] is not None:
             val = rec.info["END"]
@@ -210,7 +231,7 @@ def _extract_record_end(rec, start0):
                     return int(ef)
     except (KeyError, ValueError, TypeError, OverflowError):
         pass
-    # htslib hides reserved INFO/END from rec.info and may drift rec.stop via SVLEN
+    # Priority 2: Raw INFO/END token because htslib hides reserved END and may drift rec.stop via SVLEN.
     raw_end = _extract_raw_info_token(rec, "END")
     if raw_end is not None:
         first_end = raw_end.split(",", 1)[0].strip()
@@ -221,6 +242,7 @@ def _extract_record_end(rec, start0):
                     return int(ef)
             except (ValueError, TypeError, OverflowError):
                 pass
+    # Priority 3: Derive end from absolute INFO/SVLEN when END is genuinely absent.
     try:
         if "SVLEN" in rec.info and rec.info["SVLEN"] is not None:
             val = rec.info["SVLEN"]
@@ -232,10 +254,12 @@ def _extract_record_end(rec, start0):
                     return start0 + abs(int(sf))
     except (KeyError, ValueError, TypeError, OverflowError):
         pass
+    # Priority 4: Default to pysam's computed stop coordinate.
     return int(rec.stop)
 
 
 def main():
+    """Convert an input VCF/BCF into a 4-column 0-based DEL/DUP BED file for ClassifyCNV."""
     if len(sys.argv) < 3:
         sys.exit(f"Usage: {sys.argv[0]} <input.vcf.gz> <output.bed>")
 
@@ -244,6 +268,7 @@ def main():
 
     count = 0
     skipped = 0
+    # Stream through pysam first, falling back to the raw text parser if htslib rejects malformed headers.
     try:
         with pysam.VariantFile(vcf_path) as v, open(bed_path, "w", encoding="utf-8") as out:
             for rec in v:
@@ -258,10 +283,11 @@ def main():
                     skipped += 1
                     continue
 
-                # Strictly 0-based BED start (rec.start == rec.pos - 1)
+                # Strictly 0-based BED start (rec.start == rec.pos - 1).
                 start0 = max(0, int(rec.start))
                 end = _extract_record_end(rec, start0)
 
+                # Clamp degenerate intervals so ClassifyCNV never receives zero-length BED spans.
                 if end <= start0:
                     end = start0 + 1
 

@@ -7,7 +7,7 @@
 
 ## 1. Executive Scorecard: Statistical Significance Across 7 Dimensions
 
-All comparative tests were evaluated with False Discovery Rate (FDR) multiple-testing correction and documented in [`pipeline_statistical_significance_report.md`](file:///spaces/ywolberg/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_significance_report.md):
+All comparative tests were evaluated with False Discovery Rate (FDR) multiple-testing correction and documented in [`pipeline_statistical_significance_report.md`](file:///path/to/workspace/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_significance_report.md):
 
 | Dimension | Primary Comparison | Statistical Test | Test Statistic | Effect / Difference | 95% Confidence Interval | Odds Ratio (OR) | P-Value (FDR) | Clinical / Technical Interpretation |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -153,7 +153,7 @@ Analyzing probe discordance across support tiers confirms the power of ensemble 
 
 ## 7. Key Finding 6: Machine Learning In Silico Validation (CatBoost)
 
-The CatBoost gradient-boosted decision tree model ([`bin/train_predict_catboost.py`](file:///home/ywolberg/CNV-Caller-Combiner/bin/train_predict_catboost.py)) evaluates multi-caller feature vectors to reclassify borderline calls:
+The CatBoost gradient-boosted decision tree model ([`bin/train_predict_catboost.py`](file:///path/to/CNV-Caller-Combiner/bin/train_predict_catboost.py)) evaluates multi-caller feature vectors to reclassify borderline calls:
 
 ### Statistical Impact:
 * **Net Reclassification Improvement (NRI)**: **$+1.1674$** ($95\%\text{ CI: } [1.087, 1.247], p = 4.50 \times 10^{-16}$).
@@ -172,7 +172,7 @@ The CatBoost gradient-boosted decision tree model ([`bin/train_predict_catboost.
 
 ## 8. Key Finding 7: DRAGEN Post-Consensus Breakpoint Refinement
 
-Post-consensus breakpoint refinement ([`bin/refine_breakpoints.py`](file:///home/ywolberg/CNV-Caller-Combiner/bin/refine_breakpoints.py)) was executed across all 180 sample pairs (90 Mosdepth Consensus + 90 Standard Control):
+Post-consensus breakpoint refinement ([`bin/refine_breakpoints.py`](file:///path/to/CNV-Caller-Combiner/bin/refine_breakpoints.py)) was executed across all 180 sample pairs (90 Mosdepth Consensus + 90 Standard Control):
 
 ### Cohort Refinement Metrics
 
@@ -266,9 +266,9 @@ flowchart TD
 
 ## 11. Artifact & Data References
 
-* **Statistical Significance Engine Report**: [pipeline_statistical_significance_report.md](file:///spaces/ywolberg/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_significance_report.md)
-* **Comparative Statistics TSV**: [pipeline_statistical_comparisons.tsv](file:///spaces/ywolberg/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_comparisons.tsv)
-* **Mosdepth Consensus Refined VCFs**: `/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/consensus_refined/`
-* **Standard Control Refined VCFs**: `/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/control_refined/`
-* **Core Breakpoint Refinement Script**: [`bin/refine_breakpoints.py`](file:///home/ywolberg/CNV-Caller-Combiner/bin/refine_breakpoints.py)
-* **Machine Learning Validation Engine**: [`bin/train_predict_catboost.py`](file:///home/ywolberg/CNV-Caller-Combiner/bin/train_predict_catboost.py)
+* **Statistical Significance Engine Report**: [pipeline_statistical_significance_report.md](file:///path/to/workspace/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_significance_report.md)
+* **Comparative Statistics TSV**: [pipeline_statistical_comparisons.tsv](file:///path/to/workspace/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_comparisons.tsv)
+* **Mosdepth Consensus Refined VCFs**: `/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/consensus_refined/`
+* **Standard Control Refined VCFs**: `/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/control_refined/`
+* **Core Breakpoint Refinement Script**: [`bin/refine_breakpoints.py`](file:///path/to/CNV-Caller-Combiner/bin/refine_breakpoints.py)
+* **Machine Learning Validation Engine**: [`bin/train_predict_catboost.py`](file:///path/to/CNV-Caller-Combiner/bin/train_predict_catboost.py)

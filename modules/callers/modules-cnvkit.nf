@@ -54,6 +54,7 @@ outdir = file(params.outdir, type: 'dir')
 // =====================================================================================
 // HELPER FUNCTION
 // =====================================================================================
+// Return true for full-cohort or large (>50 sample) runs so memory directives scale up cleanly
 def is_large_run() {
     def size = params.get('test_size', -1).toInteger()
     return (size > 50 || size == -1)
@@ -63,6 +64,7 @@ def is_large_run() {
 // PROCESSES FOR CNVKIT
 // =====================================================================================
 
+// Step 1: Identify sequence-accessible genomic intervals by excluding N-gaps and centromeres
 process GENERATE_ACCESS {
     tag "Access"
     label 'cnvkit'
@@ -76,10 +78,12 @@ process GENERATE_ACCESS {
 
     script:
     """
+    # Build reference accessibility mask used to bound antitarget binning regions
     cnvkit.py access ${fasta} -o access.hg38.bed
     """
 }
 
+// Step 2: Estimate optimal on-target and ~100 kb off-target (antitarget) bin sizes from a representative BAM
 process AUTOBIN {
     tag "Autobin"
     label 'cnvkit'
@@ -98,6 +102,7 @@ process AUTOBIN {
 
     script:
     """
+    # Copy symlinked BAI locally before touching mtime so upstream source indices are never mutated
     if [ -e "${bai}" ] && [ "${bai.name}" != "NO_BAI" ]; then
         if [ -L "${bai}" ]; then
             real_bai=\$(readlink -f "${bai}")
@@ -106,10 +111,12 @@ process AUTOBIN {
         fi
         touch "${bai}"
     fi
+    # Compute gene-annotated target and off-target bin definitions
     cnvkit.py autobin -t ${targets} -g ${access} --fasta ${fasta} --annotate ${refflat} --short-names ${bam}
     """
 }
 
+// Step 3: Collect per-sample on-target and antitarget read depth in parallel with explicit exit checks
 process COVERAGE {
     tag "$sample_id"
     label 'cnvkit'
@@ -151,6 +158,7 @@ process COVERAGE {
     """
 }
 
+// Step 4B: Build a flat reference (N == 1 singleton) or cohort-pooled GC/edge-bias reference (N > 15)
 process CREATE_POOLED_REFERENCE {
     tag "Pooled_Ref"
     label 'cnvkit'
@@ -175,11 +183,13 @@ process CREATE_POOLED_REFERENCE {
         """
     } else {
         """
+        # Pool target and antitarget coverage across certified controls (or full cohort) into baseline .cnn
         cnvkit.py reference *.cnn --fasta "${fasta}" -o pooled_reference.cnn
         """
     }
 }
 
+// Step 4A: Build a per-sample leave-one-out reference baseline for small cohorts (2 <= N <= 15)
 process CREATE_LOO_REFERENCE {
     tag "LOO_Ref_${sample_id}"
     label 'cnvkit'
@@ -199,6 +209,7 @@ process CREATE_LOO_REFERENCE {
     """
 }
 
+// Step 5: Normalise log2 ratios (fix), run CBS segmentation (segment), call integer copy states, and plot QC
 process CALL_CNV {
     tag "$sample_id"
     label 'cnvkit'
@@ -215,6 +226,7 @@ process CALL_CNV {
 
     script:
     """
+    # Resolve optional sample sex metadata for sex-aware allosomal copy-number calling
     sex_flag=""
     if [ "${sexinfo_file.name}" != "NO_SEXINFO_FILE" ] && [ -f "${sexinfo_file}" ]; then
         raw_sex=\$(awk -v sid="${sample_id}" '
@@ -229,6 +241,7 @@ process CALL_CNV {
         esac
     fi
 
+    # Normalise bias-corrected log2 ratios (.cnr), segment (.cns), call integer CN (.call.cns), and render diagnostic PDFs
     cnvkit.py fix "${t_cov}" "${t_anticov}" "${reference}" -o "${sample_id}.cnr"
     cnvkit.py segment "${sample_id}.cnr" -o "${sample_id}.cns" -p ${task.cpus}
     cnvkit.py call "${sample_id}.cns" \$sex_flag -o "${sample_id}.call.cns"
@@ -237,6 +250,7 @@ process CALL_CNV {
     """
 }
 
+// Step 6 (unfused): Export sex-aware CNVkit VCF 4.2 with reference ##contig headers and BED intervals
 process EXPORT_RESULTS {
     tag "$sample_id"
     label 'cnvkit'
@@ -253,6 +267,7 @@ process EXPORT_RESULTS {
 
     script:
     """
+    # Match sample sex from optional sexinfo TSV so exported VCF genotypes reflect allosome ploidy
     sex_flag=""
     if [ "${sexinfo_file.name}" != "NO_SEXINFO_FILE" ] && [ -f "${sexinfo_file}" ]; then
         raw_sex=\$(awk -v sid="${sample_id}" '
@@ -300,6 +315,7 @@ process EXPORT_AND_INDEX_CNVKIT_RESULTS {
     script:
     def clean_sid = sample_id.toString().replaceAll(/(?i)\.md$/, '')
     """
+    # Resolve optional sample sex metadata for sex-aware VCF export
     sex_flag=""
     if [ "${sexinfo_file.name}" != "NO_SEXINFO_FILE" ] && [ -f "${sexinfo_file}" ]; then
         raw_sex=\$(awk -v sid="${sample_id}" '
@@ -314,6 +330,7 @@ process EXPORT_AND_INDEX_CNVKIT_RESULTS {
         esac
     fi
 
+    # Export VCF and BED intervals and inject reference ##contig lines from FASTA .fai
     cnvkit.py export vcf "${call_cns}" -i "${sample_id}" \$sex_flag -o temp.vcf
     cnvkit.py export bed "${call_cns}" -i "${sample_id}" -o "${sample_id}_calls.bed"
 
@@ -321,6 +338,7 @@ process EXPORT_AND_INDEX_CNVKIT_RESULTS {
     sed -e '/##fileformat/r contigs.hdr' temp.vcf > "${sample_id}_CNVKIT_output.vcf"
     rm -f temp.vcf contigs.hdr
 
+    # Standardise INFO/TOOL=CNVkit, coordinate-sort, BGZF-compress, and tabix-index in one task
     python3 ${projectDir}/bin/standardise_vcf_pysam.py \\
         --input-vcf "${sample_id}_CNVKIT_output.vcf" \\
         --output-vcf-gz "${clean_sid}.raw.cnvkit.cnv.vcf.gz" \\
@@ -334,6 +352,13 @@ process EXPORT_AND_INDEX_CNVKIT_RESULTS {
 // SUB-WORKFLOW TO CHAIN THE PROCESSES TOGETHER
 // =====================================================================================
 
+/**
+ * End-to-end CNVkit caller subworkflow for unsliced exome BAM alignments.
+ * Executes accessible-genome masking, deterministic autobinning, parallel on/off-target
+ * coverage extraction, anti-self-attenuation reference construction (flat / LOO / pooled),
+ * sex-aware CBS calling, and standardised BGZF/tabix VCF export while emitting `.cnr`
+ * depth-ratio profiles for downstream Phase 4 ML feature extraction.
+ */
 workflow CNVKIT {
     take:
     bam_ch              // channel: tuple(sample_id, bam, bai)

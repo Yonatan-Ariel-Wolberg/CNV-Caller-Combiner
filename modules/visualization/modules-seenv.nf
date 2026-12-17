@@ -19,12 +19,21 @@ nextflow.enable.dsl=2
  *      emitting infographics_summary.tsv.
  */
 
+/**
+ * Builds the cohort-wide SeeNV exonic read-depth reference database (`ReferenceDB`) from
+ * the cohort BAM samplesheet, target probes BED, and rare CNV calls table. Safely strips
+ * optional samplesheet headers without dropping Sample 1, normalises CSV/TSV/BED calls to
+ * 0-based 5-column BED, and degrades cleanly to a baseline panel directory if host BAM paths
+ * are not mounted inside the container.
+ * Emits: `reference_db` directory (`ReferenceDB`).
+ */
 process SEENV_BUILD_COHORT_DB {
     tag "cohort_db"
     label 'seenv_db'
     publishDir "${params.outdir}/seenv_reference_db", mode: params.get('publish_dir_mode', 'copy')
 
     input:
+    // Cohort sample-to-BAM map, capture probes BED, and cohort rare-CNV calls table/BED
     path samplesheet_bams
     path probes
     path calls_bed
@@ -45,6 +54,7 @@ process SEENV_BUILD_COHORT_DB {
         print \$1 "\\t" \$2;
     }' "${samplesheet_bams}" > cohort_sample_list.tsv
 
+    # Fail fast if the parsed samplesheet yields zero valid SampleID/BAM pairs
     if [ ! -s cohort_sample_list.tsv ]; then
         echo "ERROR: cohort_sample_list.tsv is empty after parsing ${samplesheet_bams}." >&2
         exit 1
@@ -59,6 +69,7 @@ import sys
 in_path, out_path = sys.argv[1], sys.argv[2]
 rows_written = 0
 
+# Emit an empty BED cleanly when no cohort calls file is present or the file is empty
 if not os.path.exists(in_path) or os.path.getsize(in_path) == 0:
     open(out_path, "w", encoding="utf-8").close()
     sys.exit(0)
@@ -66,10 +77,12 @@ if not os.path.exists(in_path) or os.path.getsize(in_path) == 0:
 with open(in_path, "r", encoding="utf-8", errors="replace", newline="") as fin:
     first_line = fin.readline()
     fin.seek(0)
+    # Detect comma-delimited CSV reports versus tab-delimited TSV/BED inputs
     is_csv = ("," in first_line and "\\t" not in first_line) or in_path.lower().endswith(".csv")
 
     with open(out_path, "w", encoding="utf-8") as fout:
         if is_csv:
+            # Map common VCF/AnnotSV CSV column names into 0-based [start, end) BED intervals
             reader = csv.DictReader(fin)
             for r in reader:
                 chrom = (r.get("CHROM") or r.get("SV_chrom") or r.get("chrom") or "").strip()
@@ -93,6 +106,7 @@ with open(in_path, "r", encoding="utf-8", errors="replace", newline="") as fin:
                 fout.write(f"{chrom}\\t{start0}\\t{end_i}\\t{svt}\\t{sid}\\n")
                 rows_written += 1
         else:
+            # Parse tab-delimited BED/TSV inputs, adjusting 1-based POS/SV_start headers to 0-based BED
             is_one_based_tsv = False
             for idx, line in enumerate(fin):
                 s = line.strip()
@@ -120,6 +134,7 @@ with open(in_path, "r", encoding="utf-8", errors="replace", newline="") as fin:
 print(f"[SEENV_BUILD_COHORT_DB] Prepared {rows_written} BED calls in {out_path}")
 PYEOF
 
+    # Verify every host BAM path referenced by the samplesheet is readable inside this container
     bams_accessible=true
     unreadable_bams=0
     first_unreadable=""
@@ -134,10 +149,13 @@ PYEOF
         fi
     done < cohort_sample_list.tsv
 
+    # Warn if container bind-mounts omit host BAM paths so operators know why fallback mode ran
     if [ "\${bams_accessible}" = "false" ]; then
         echo "[SeeNV WARNING] \${unreadable_bams} cohort BAM path(s) in samplesheet are unreadable inside the container (e.g. \${first_unreadable}). Verify --bind_paths includes the host BAM directory; falling back to baseline panel directory without official 'seenv -b' DB." >&2
     fi
 
+    # Build the official SeeNV depth database when binary, calls, and BAMs are all available;
+    # otherwise package a baseline ReferenceDB directory for render_cnv_infographics.py.
     if command -v seenv >/dev/null 2>&1 && [ -s seenv_calls.bed ] && [ "\${bams_accessible}" = "true" ]; then
         echo "[SeeNV] Building official cohort reference database..."
         seenv -b \\
@@ -158,17 +176,25 @@ PYEOF
 
     stub:
     """
+    # Create a minimal ReferenceDB marker directory for Nextflow -stub-run validation
     mkdir -p ReferenceDB
     touch ReferenceDB/cohort_reference_ready.marker
     """
 }
 
+/**
+ * Renders SeeNV-style cohort-contrast CNV infographic PNG cards and a summary TSV for a
+ * single sample, capping plotted calls at `params.seenv_max_calls` (default 50) to keep
+ * rendering fast on high-burden samples.
+ * Emits: optional `infographics` (`*.png`) and `summary_tsv` (`infographics_summary.tsv`).
+ */
 process SEENV_GENERATE_INFOGRAPHICS {
     tag "${sample_id}"
     label 'seenv'
     publishDir "${params.outdir}/infographics/${sample_id}", mode: params.get('publish_dir_mode', 'copy')
 
     input:
+    // Sample VCF/BAM/BAI tuple plus optional target probes, reference FASTA/FAI, and ReferenceDB
     tuple val(sample_id), path(vcf), path(bam), path(bai)
     path probes
     path ref_fasta
@@ -180,6 +206,7 @@ process SEENV_GENERATE_INFOGRAPHICS {
     tuple val(sample_id), path("infographics_summary.tsv"), emit: summary_tsv
 
     script:
+    // Assemble optional probe, reference genome, and cohort database flags
     def probes_arg = probes ? "--probes ${probes}" : ""
     def ref_arg    = ref_fasta ? "--ref ${ref_fasta}" : ""
     def ref_db_arg = reference_db ? "--ref_db ${reference_db}" : ""
@@ -187,6 +214,7 @@ process SEENV_GENERATE_INFOGRAPHICS {
     """
     #!/bin/bash
     set -euo pipefail
+    # Render per-CNV cohort-contrast infographics and always emit infographics_summary.tsv
     render_cnv_infographics.py \\
         --vcf "${vcf}" \\
         --bam "${bam}" \\
@@ -202,6 +230,7 @@ process SEENV_GENERATE_INFOGRAPHICS {
 
     stub:
     """
+    # Create placeholder summary TSV and PNG outputs for Nextflow -stub-run validation
     touch infographics_summary.tsv
     touch ${sample_id}_mock_cnv.png
     """

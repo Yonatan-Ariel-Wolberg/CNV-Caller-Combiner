@@ -7,7 +7,7 @@
 
 ## 1. Executive Scorecard: Statistical Significance Across 7 Dimensions
 
-All comparative tests were evaluated with False Discovery Rate (FDR) multiple-testing correction and documented in [`pipeline_statistical_significance_report.md`](file:///spaces/ywolberg/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_significance_report.md):
+All comparative tests were evaluated with False Discovery Rate (FDR) multiple-testing correction and documented in [`pipeline_statistical_significance_report.md`](file:///path/to/workspace/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_significance_report.md):
 
 | Dimension | Primary Comparison | Statistical Test | Test Statistic | Effect / Difference | 95% Confidence Interval | Odds Ratio (OR) | P-Value (FDR) | Clinical / Technical Interpretation |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -266,9 +266,9 @@ flowchart TD
 
 ## 11. Artifact & Data References
 
-* **Statistical Significance Engine Report**: [pipeline_statistical_significance_report.md](file:///spaces/ywolberg/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_significance_report.md)
-* **Comparative Statistics TSV**: [pipeline_statistical_comparisons.tsv](file:///spaces/ywolberg/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_comparisons.tsv)
-* **Mosdepth Consensus Refined VCFs**: `/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/consensus_refined/`
-* **Standard Control Refined VCFs**: `/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/control_refined/`
+* **Statistical Significance Engine Report**: [pipeline_statistical_significance_report.md](file:///path/to/workspace/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_significance_report.md)
+* **Comparative Statistics TSV**: [pipeline_statistical_comparisons.tsv](file:///path/to/workspace/qc-gated-cnv-combiner/benchmarks/pipeline_statistical_comparisons.tsv)
+* **Mosdepth Consensus Refined VCFs**: `/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/consensus_refined/`
+* **Standard Control Refined VCFs**: `/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/dragen-results/100x-run/control_refined/`
 * **Core Breakpoint Refinement Script**: [`bin/refine_breakpoints.py`](../bin/refine_breakpoints.py)
 * **Machine Learning Validation Engine**: [`bin/train_predict_catboost.py`](../bin/train_predict_catboost.py)

@@ -28,8 +28,10 @@ nextflow.enable.dsl=2
  * =================================================================================================
  */
 
+// Shared VCF provenance and autosome discovery utilities
 include { extract_sample_id_from_vcf; detect_autosomes } from '../modules/common/vcf_helpers.nf'
 
+// Stage 4 CNV and SV discovery modules (7 CNV callers + SvABA local assembly SV caller)
 include { CANOES }     from '../modules/callers/modules-canoes.nf'
 include { CLAMMS }     from '../modules/callers/modules-clamms.nf'
 include { XHMM }       from '../modules/callers/modules-xhmm.nf'
@@ -39,6 +41,7 @@ include { DRAGEN }     from '../modules/callers/modules-icav2-dragen.nf'
 include { EXOMEDEPTH } from '../modules/callers/modules-exomedepth.nf'
 include { SVABA }      from '../modules/callers/modules-svaba.nf'
 
+// Stage 5 caller-specific quality score filters (aliased separately for full vs standalone DAGs)
 include {
     FILTER_CANOES_QUALITY;
     FILTER_CLAMMS_QUALITY;
@@ -56,6 +59,7 @@ include {
     FILTER_EXOMEDEPTH_QUALITY as FILTER_EXOMEDEPTH_FULL
 } from '../modules/filters/quality-filters.nf'
 
+// Stage 6 adjusted Lander-Waterman Phred quality normalisers (full vs gather aliases)
 include {
     NORMALISE_CNV_QUALITY_SCORES as NORM_CANOES_FULL;
     NORMALISE_CNV_QUALITY_SCORES as NORM_CLAMMS_FULL;
@@ -73,6 +77,7 @@ include {
     NORMALISE_CNV_QUALITY_SCORES as NORM_EXOMEDEPTH_GATHER
 } from '../modules/normalise/normalise-quality.nf'
 
+// Shared SV VCF indexing and caller-independent target coverage fallback
 include { BGZIP_SORT_INDEX_SV_VCF } from '../modules/common/bgzip-sort-index.nf'
 include { COMPUTE_TARGET_COVERAGE } from '../modules/ml/modules-feature-extraction.nf'
 
@@ -99,6 +104,13 @@ def discover_prebuilt_raw_vcfs(String root_dir, String subdir, String caller_tok
     return raw_files.isEmpty() ? null : raw_files.sort { it.name }
 }
 
+/**
+ * Part 1, Phase 2 orchestrator subworkflow (Stages 4-6).
+ * Executes all enabled local and cloud CNV callers (or ingests pre-built Stage 4 raw VCFs
+ * via `--prebuilt_caller_vcfs`), chains caller-specific quality score filtering (Stage 5)
+ * and unified Phred quality normalisation (Stage 6), extracts fallback target coverage when
+ * CNVkit `.cnr` tracks are absent, and gathers prioritised SV VCFs for Stage 8 refinement.
+ */
 workflow PHASE2_CALLING {
     take:
         ch_samplesheet_bams
@@ -108,6 +120,7 @@ workflow PHASE2_CALLING {
         workflow_mode
 
     main:
+        // Accumulators for normalised per-sample caller VCFs, evaluation checkpoints, and auxiliary tracks
         caller_vcf_channels  = []
         raw_vcfs_comp        = Channel.empty()
         filtered_vcfs_comp   = Channel.empty()
@@ -118,6 +131,7 @@ workflow PHASE2_CALLING {
         has_cnvkit_cnr       = false
         sv_ran               = false
 
+        // Stage 5/6 bypass toggles and optional Stage 4 prebuilt VCF reuse directory
         def skip_filter = params.get('skip_quality_filtering', false)
         def skip_norm   = params.get('skip_normalisation', false) || params.get('skip_quality_normalisation', false)
         def prebuilt    = params.get('prebuilt_caller_vcfs', null)?.toString()?.trim() ?: null
@@ -142,6 +156,7 @@ workflow PHASE2_CALLING {
                 CANOES(canoes_bam_list, file(WorkflowUtils.resolveParam(params, 'fai') ?: "${ref_fa_common}.fai"), Channel.fromList(chroms))
                 canoes_raw = CANOES.out.sorted_vcf.flatten()
             }
+            // Stage 4 -> Stage 5 quality filtering -> Stage 6 Lander-Waterman normalisation (CANOES)
             raw_vcfs_comp = raw_vcfs_comp.mix(canoes_raw.map { f -> ["CANOES_raw", f] })
             def canoes_for_norm = canoes_raw
             if (!skip_filter) {
@@ -150,6 +165,7 @@ workflow PHASE2_CALLING {
                 filtered_vcfs_comp = filtered_vcfs_comp.mix(canoes_for_norm.map { f -> ["CANOES_filtered", f] })
             }
             if (!skip_norm) {
+                // Normalise CANOES Q_SOME scores onto unified [0, 1000] Phred scale
                 NORM_CANOES_FULL(canoes_for_norm, 'CANOES', 'out_CANOES')
                 caller_vcf_channels << NORM_CANOES_FULL.out.normalised_vcf.map { f -> [extract_sample_id_from_vcf(f), f] }
                 normalised_vcfs_comp = normalised_vcfs_comp.mix(NORM_CANOES_FULL.out.normalised_vcf.map { f -> ["CANOES", f] })
@@ -169,10 +185,12 @@ workflow PHASE2_CALLING {
             if (clamms_prebuilt) {
                 clamms_raw = Channel.fromList(clamms_prebuilt.collect { file(it.absolutePath) })
             } else {
+                // Emit deterministic sorted sample ID list required for CLAMMS cohort BED-to-VCF export
                 def clamms_sample_list = ch_samplesheet_bams.map { it -> it[0] + '\n' }.collectFile(name: 'clamms_sample_list.txt', sort: true)
                 CLAMMS(ch_samplesheet_bams, file(WorkflowUtils.resolveParam(params, 'fai') ?: "${ref_fa_common}.fai"), clamms_sample_list)
                 clamms_raw = CLAMMS.out.sorted_vcf.flatten()
             }
+            // Record raw checkpoint and chain Stage 5 filtering + Stage 6 quality normalisation (CLAMMS)
             raw_vcfs_comp = raw_vcfs_comp.mix(clamms_raw.map { f -> ["CLAMMS_raw", f] })
             def clamms_for_norm = clamms_raw
             if (!skip_filter) {
@@ -181,6 +199,7 @@ workflow PHASE2_CALLING {
                 filtered_vcfs_comp = filtered_vcfs_comp.mix(clamms_for_norm.map { f -> ["CLAMMS_filtered", f] })
             }
             if (!skip_norm) {
+                // Normalise CLAMMS Q_SOME / Q_EXACT metrics onto unified Phred scale
                 NORM_CLAMMS_FULL(clamms_for_norm, 'CLAMMS', 'out_CLAMMS')
                 caller_vcf_channels << NORM_CLAMMS_FULL.out.normalised_vcf.map { f -> [extract_sample_id_from_vcf(f), f] }
                 normalised_vcfs_comp = normalised_vcfs_comp.mix(NORM_CLAMMS_FULL.out.normalised_vcf.map { f -> ["CLAMMS", f] })
@@ -203,6 +222,7 @@ workflow PHASE2_CALLING {
                 XHMM(ch_samplesheet_bams)
                 xhmm_raw = XHMM.out.sorted_vcf.flatten()
             }
+            // Record raw checkpoint and chain Stage 5 filtering + Stage 6 quality normalisation (XHMM)
             raw_vcfs_comp = raw_vcfs_comp.mix(xhmm_raw.map { f -> ["XHMM_raw", f] })
             def xhmm_for_norm = xhmm_raw
             if (!skip_filter) {
@@ -211,6 +231,7 @@ workflow PHASE2_CALLING {
                 filtered_vcfs_comp = filtered_vcfs_comp.mix(xhmm_for_norm.map { f -> ["XHMM_filtered", f] })
             }
             if (!skip_norm) {
+                // Normalise XHMM Q_SOME / mean_RD scores onto unified Phred scale
                 NORM_XHMM_FULL(xhmm_for_norm, 'XHMM', 'out_XHMM')
                 caller_vcf_channels << NORM_XHMM_FULL.out.normalised_vcf.map { f -> [extract_sample_id_from_vcf(f), f] }
                 normalised_vcfs_comp = normalised_vcfs_comp.mix(NORM_XHMM_FULL.out.normalised_vcf.map { f -> ["XHMM", f] })
@@ -275,6 +296,7 @@ workflow PHASE2_CALLING {
                 ch_coverage_cnn = CNVKIT.out.cnr
                 has_cnvkit_cnr  = true
             }
+            // Record raw checkpoint and chain Stage 5 filtering + Stage 6 normalisation (CNVkit)
             raw_vcfs_comp = raw_vcfs_comp.mix(cnvkit_raw.map { f -> ["CNVKIT_raw", f] })
             def cnvkit_for_norm = cnvkit_raw
             if (!skip_filter) {
@@ -283,6 +305,7 @@ workflow PHASE2_CALLING {
                 filtered_vcfs_comp = filtered_vcfs_comp.mix(cnvkit_for_norm.map { f -> ["CNVKIT_filtered", f] })
             }
             if (!skip_norm) {
+                // Convert CNVkit segment log2/probe evidence onto unified Phred quality scale
                 NORM_CNVKIT_FULL(cnvkit_for_norm, 'CNVKIT', 'out_CNVKIT')
                 caller_vcf_channels << NORM_CNVKIT_FULL.out.normalised_vcf.map { f -> [extract_sample_id_from_vcf(f), f] }
                 normalised_vcfs_comp = normalised_vcfs_comp.mix(NORM_CNVKIT_FULL.out.normalised_vcf.map { f -> ["CNVKIT", f] })
@@ -308,6 +331,7 @@ workflow PHASE2_CALLING {
             if (gcnv_prebuilt) {
                 gcnv_raw = Channel.fromList(gcnv_prebuilt.collect { file(it.absolutePath) })
             } else {
+                // Resolve either explicit glob (--samples_path) or Phase 1 staged BAM/CRAM channel
                 def ch_bams_gcnv_resolved
                 if (params.get('samples_path', false)) {
                     ch_bams_gcnv_resolved = Channel.fromPath(params.samples_path)
@@ -328,6 +352,7 @@ workflow PHASE2_CALLING {
                 )
                 gcnv_raw = GATK_GCNV.out.sorted_vcf.flatten()
             }
+            // Record raw checkpoint; exclude per-interval VCFs before segment quality filtering
             raw_vcfs_comp = raw_vcfs_comp.mix(gcnv_raw.map { f -> ["GCNV_raw", f] })
             def gcnv_for_norm = gcnv_raw
             if (!skip_filter) {
@@ -337,6 +362,7 @@ workflow PHASE2_CALLING {
                 filtered_vcfs_comp = filtered_vcfs_comp.mix(gcnv_for_norm.map { f -> ["GCNV_filtered", f] })
             }
             if (!skip_norm) {
+                // Normalise GATK-gCNV QS/QA segment posteriors onto unified Phred scale
                 NORM_GCNV_FULL(gcnv_for_norm, 'GATK', 'out_GCNV')
                 caller_vcf_channels << NORM_GCNV_FULL.out.normalised_vcf.map { f -> [extract_sample_id_from_vcf(f), f] }
                 normalised_vcfs_comp = normalised_vcfs_comp.mix(NORM_GCNV_FULL.out.normalised_vcf.map { f -> ["GCNV", f] })
@@ -351,8 +377,10 @@ workflow PHASE2_CALLING {
         // -------------------------------------------------------------------------
         def should_run_dragen = WorkflowUtils.isCallerEnabled(params, 'dragen', workflow_mode)
         def dragen_prebuilt   = prebuilt ? discover_prebuilt_raw_vcfs(prebuilt, 'out_DRAGEN', 'dragen') : null
+        // Strictly bypass cloud DRAGEN execution under sovereign local and diagnostic modes
         if (should_run_dragen && workflow_mode != 'local' && workflow_mode != 'diagnostic') {
             if (dragen_prebuilt) {
+                // Reuse pre-downloaded Stage 4 DRAGEN CNV VCFs and run Stages 5-6 locally
                 def dragen_raw = Channel.fromList(dragen_prebuilt.collect { file(it.absolutePath) })
                 raw_vcfs_comp  = raw_vcfs_comp.mix(dragen_raw.map { f -> ["DRAGEN_raw", f] })
                 def dragen_for_norm = dragen_raw
@@ -370,6 +398,7 @@ workflow PHASE2_CALLING {
                     normalised_vcfs_comp = normalised_vcfs_comp.mix(dragen_for_norm.map { f -> ["DRAGEN", f] })
                 }
             } else if (params.get('cramFilePairsUploadPath', false)) {
+                // Discover indexed un-surjected CRAM/BAM pairs for ICAv2 FPGA cloud calling
                 Channel.fromPath(params.cramFilePairsUploadPath, checkIfExists: true)
                     .filter { f -> f.name.endsWith('.cram') || f.name.endsWith('.bam') }
                     .map { primary ->
@@ -380,6 +409,7 @@ workflow PHASE2_CALLING {
                     .filter { sampleId, pair -> pair[1] != null }
                     .ifEmpty { error "DRAGEN path: no indexed CRAM/BAM pairs found in '${params.cramFilePairsUploadPath}'." }
                     .set { ch_cramPairs_full_dragen }
+                // Dispatch cloud DRAGEN batch and capture both CNV and Manta-derived SV channels
                 DRAGEN(ch_cramPairs_full_dragen)
                 dragen_ran   = true
                 dragen_sv_ch = DRAGEN.out.sv_vcf_tuple
@@ -414,10 +444,12 @@ workflow PHASE2_CALLING {
             if (exomedepth_prebuilt) {
                 exomedepth_raw = Channel.fromList(exomedepth_prebuilt.collect { file(it.absolutePath) })
             } else {
+                // Build deterministic SampleID<TAB>BAM manifest so ExomeDepth preserves exact IDs
                 def exomedepth_bam_list = ch_samplesheet_bams.collectFile(sort: true) { item -> [ 'exomedepth_bam_list.txt', "${item[0]}\t${item[1]}\n" ] }
                 EXOMEDEPTH(exomedepth_bam_list, file(exomedepth_probes_path), file(WorkflowUtils.resolveParam(params, 'fai') ?: "${ref_fa_common}.fai"))
                 exomedepth_raw = EXOMEDEPTH.out.sorted_vcf.flatten()
             }
+            // Record raw checkpoint and chain Stage 5 Bayes-Factor filtering + Stage 6 normalisation
             raw_vcfs_comp = raw_vcfs_comp.mix(exomedepth_raw.map { f -> ["EXOMEDEPTH_raw", f] })
             def exomedepth_for_norm = exomedepth_raw
             if (!skip_filter) {
@@ -447,12 +479,14 @@ workflow PHASE2_CALLING {
         // -------------------------------------------------------------------------
         // Stage 4b: Parallel SV Calling (SvABA local / DRAGEN SV cloud) for Stage 8
         // -------------------------------------------------------------------------
+        // Collect candidate SV VCFs with explicit priority rank: 1=SvABA, 2=live DRAGEN SV, 3=dragen_sv_dir
         def ch_sv_ranked = Channel.empty()
         def svaba_prebuilt_dir = prebuilt ? new File("${prebuilt}/out_SVABA") : null
         def svaba_prebuilt_vcfs = (svaba_prebuilt_dir && svaba_prebuilt_dir.exists()) ?
             (svaba_prebuilt_dir.listFiles()?.findAll { it.isFile() && (it.name.endsWith('.vcf.gz') || it.name.endsWith('.vcf')) && !it.name.endsWith('.tbi') } ?: []) : []
 
         if (params.get('run_svaba', false) && !svaba_prebuilt_vcfs.isEmpty()) {
+            // Partition prebuilt SvABA VCFs into already tabix-indexed vs unindexed files
             def indexed_svaba   = svaba_prebuilt_vcfs.findAll { new File("${it.absolutePath}.tbi").exists() }
             def unindexed_svaba = svaba_prebuilt_vcfs.findAll { !new File("${it.absolutePath}.tbi").exists() }
             if (!indexed_svaba.isEmpty()) {
@@ -469,16 +503,19 @@ workflow PHASE2_CALLING {
             }
             sv_ran = true
         } else if (params.get('run_svaba', false) && (params.get('samplesheet_bams', false) || params.get('samplesheet_crams', false)) && WorkflowUtils.resolveParam(params, 'ref')) {
+            // Run SvABA local de novo assembly SV caller directly on staged alignments
             def svaba_bed_p = params.get('probes_bed', null) ?: WorkflowUtils.resolveParam(params, 'probes_bed')
             SVABA(ch_samplesheet_bams, file(WorkflowUtils.resolveParam(params, 'ref')), file(WorkflowUtils.resolveParam(params, 'fai')), file(svaba_bed_p))
             ch_sv_ranked = ch_sv_ranked.mix(SVABA.out.sv_vcf.map { id, vcf, tbi -> [id, [1, vcf, tbi]] })
             sv_ran = true
         }
         if (dragen_ran) {
+            // Register live ICAv2 DRAGEN SV output at priority rank 2
             ch_sv_ranked = ch_sv_ranked.mix(dragen_sv_ch.map { id, vcf, tbi -> [id, [2, vcf, tbi]] })
             sv_ran = true
         }
         if (params.get('dragen_sv_dir', false)) {
+            // Standardise externally supplied DRAGEN SV VCFs at priority rank 3
             def dragen_sv_raw = Channel.fromPath("${params.dragen_sv_dir}/*.sv.vcf*")
                 .filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
             BGZIP_SORT_INDEX_SV_VCF(dragen_sv_raw, 'DRAGEN', 'out_DRAGEN/sv_vcfs')
@@ -486,6 +523,7 @@ workflow PHASE2_CALLING {
             sv_ran = true
         }
 
+        // Deterministically select the single highest-priority SV VCF per sample for Stage 8
         ch_sv_vcfs = ch_sv_ranked
             .groupTuple()
             .map { id, entries ->
@@ -493,6 +531,7 @@ workflow PHASE2_CALLING {
                 [id, best[1], best[2]]
             }
 
+        // Union all active caller VCF channels into a single [sample_id, vcf] stream
         ch_all_vcfs = Channel.empty()
         if (caller_vcf_channels.size() >= 1) {
             ch_all_vcfs = caller_vcf_channels[0]
@@ -516,11 +555,13 @@ workflow PHASE2_CALLING {
  */
 workflow PHASE2_FILTER_NORMALISE {
     main:
+        // Output accumulators: unified [sample_id, vcf] stream and stage-labeled evaluation stream
         ch      = Channel.empty()
         ch_comp = Channel.empty()
         def skip_filter = params.get('skip_quality_filtering', false)
         def skip_norm   = params.get('skip_normalisation', false) || params.get('skip_quality_normalisation', false)
 
+        // Caller 1/7: CANOES directory ingestion -> Stage 5 filter -> Stage 6 normalisation
         if (params.get('canoes_dir', false)) {
             def canoes_raw   = Channel.fromPath(params.canoes_dir + "/*.vcf*").filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
             def vcf_filtered = canoes_raw
@@ -536,6 +577,7 @@ workflow PHASE2_FILTER_NORMALISE {
             ch      = ch.mix(vcf_norm.map { f -> [extract_sample_id_from_vcf(f), f] })
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["CANOES_filtered", f] })
         }
+        // Caller 2/7: CLAMMS directory ingestion -> Stage 5 filter -> Stage 6 normalisation
         if (params.get('clamms_dir', false)) {
             def clamms_raw   = Channel.fromPath(params.clamms_dir + "/*.vcf*").filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
             def vcf_filtered = clamms_raw
@@ -551,6 +593,7 @@ workflow PHASE2_FILTER_NORMALISE {
             ch      = ch.mix(vcf_norm.map { f -> [extract_sample_id_from_vcf(f), f] })
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["CLAMMS_filtered", f] })
         }
+        // Caller 3/7: XHMM directory ingestion -> Stage 5 filter -> Stage 6 normalisation
         if (params.get('xhmm_dir', false)) {
             def xhmm_raw     = Channel.fromPath(params.xhmm_dir + "/*.vcf*").filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
             def vcf_filtered = xhmm_raw
@@ -566,6 +609,7 @@ workflow PHASE2_FILTER_NORMALISE {
             ch      = ch.mix(vcf_norm.map { f -> [extract_sample_id_from_vcf(f), f] })
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["XHMM_filtered", f] })
         }
+        // Caller 4/7: CNVkit directory ingestion -> Stage 5 filter -> Stage 6 normalisation
         if (params.get('cnvkit_dir', false)) {
             def cnvkit_raw   = Channel.fromPath(params.cnvkit_dir + "/*.vcf*").filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
             def vcf_filtered = cnvkit_raw
@@ -581,6 +625,7 @@ workflow PHASE2_FILTER_NORMALISE {
             ch      = ch.mix(vcf_norm.map { f -> [extract_sample_id_from_vcf(f), f] })
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["CNVKIT_filtered", f] })
         }
+        // Caller 5/7: GATK-gCNV directory ingestion (skipping per-interval VCFs) -> Stage 5 -> Stage 6
         if (params.get('gcnv_dir', false)) {
             def gcnv_raw     = Channel.fromPath(params.gcnv_dir + "/*.vcf*").filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
             def vcf_filtered = gcnv_raw
@@ -597,6 +642,7 @@ workflow PHASE2_FILTER_NORMALISE {
             ch      = ch.mix(vcf_norm.map { f -> [extract_sample_id_from_vcf(f), f] })
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["GCNV_filtered", f] })
         }
+        // Caller 6/7: DRAGEN directory ingestion -> Stage 5 filter -> Stage 6 normalisation
         if (params.get('dragen_dir', false)) {
             def dragen_raw   = Channel.fromPath(params.dragen_dir + "/*.vcf*").filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
             def vcf_filtered = dragen_raw
@@ -612,6 +658,7 @@ workflow PHASE2_FILTER_NORMALISE {
             ch      = ch.mix(vcf_norm.map { f -> [extract_sample_id_from_vcf(f), f] })
             ch_comp = ch_comp.mix(vcf_filtered.map { f -> ["DRAGEN_filtered", f] })
         }
+        // Caller 7/7: ExomeDepth directory ingestion -> Stage 5 filter -> Stage 6 normalisation
         if (params.get('exomedepth_dir', false)) {
             def exomedepth_raw = Channel.fromPath(params.exomedepth_dir + "/*.vcf*").filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
             def vcf_filtered   = exomedepth_raw

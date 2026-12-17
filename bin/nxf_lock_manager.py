@@ -53,6 +53,7 @@ SIF_MAGIC_SIGNATURES = (
     b"sqsh",  # big-endian SquashFS
 )
 
+# Default location of the repository's canonical container manifest lockfile
 DEFAULT_MANIFEST_PATH = str(
     Path(__file__).resolve().parent.parent / "containers" / "container_manifest.lock.json"
 )
@@ -62,11 +63,13 @@ def is_cnv_caller_combiner_repo(project_dir: str) -> tuple[bool, str]:
     """Verify project_dir is a genuine CNV-Caller-Combiner checkout before mutating locks."""
     root = Path(project_dir).resolve()
     manifest = root / "containers" / "container_manifest.lock.json"
+    # Require both a recognised Nextflow entrypoint and the pipeline container manifest
     has_entry = (root / "cnv-caller-combiner.nf").is_file() or (root / "main.nf").is_file()
     if not has_entry:
         return False, f"Missing main.nf / cnv-caller-combiner.nf in {root}"
     if not manifest.is_file():
         return False, f"Missing containers/container_manifest.lock.json in {root}"
+    # Parse the manifest and assert its pipeline identifier matches this workflow
     try:
         meta = json.loads(manifest.read_text(encoding="utf-8"))
         if meta.get("pipeline") != "CNV-Caller-Combiner":
@@ -78,12 +81,14 @@ def is_cnv_caller_combiner_repo(project_dir: str) -> tuple[bool, str]:
 
 def load_manifest_sif_whitelist(manifest_path: str | None = None) -> set[str]:
     """Return the exact set of .img and .sif filenames owned by CNV-Caller-Combiner."""
+    # Refuse to operate on missing or third-party container manifests
     mpath = Path(manifest_path or DEFAULT_MANIFEST_PATH)
     if not mpath.is_file():
         raise FileNotFoundError(f"CNV-Caller-Combiner container manifest not found: {mpath}")
     data = json.loads(mpath.read_text(encoding="utf-8"))
     if data.get("pipeline") != "CNV-Caller-Combiner":
         raise ValueError(f"Refusing non-CNV-Caller-Combiner manifest: {mpath}")
+    # Include both .img and .sif extensions because Apptainer/Singularity caches vary by version
     allowed: set[str] = set()
     for entry in (data.get("containers") or {}).values():
         sif_name = (entry.get("sif_filename") or "").strip()
@@ -103,8 +108,10 @@ def _match_manifest_scoped_name(filename: str, allowed_sifs: set[str]) -> tuple[
     Returns (category, owner_sif) where category is one of:
       'image', 'lock', 'partial', or (None, None) if foreign/unscoped.
     """
+    # Exact match for a final container image owned by this pipeline
     if filename in allowed_sifs:
         return "image", filename
+    # Match lock files or staging temp files tied explicitly to a whitelisted container name
     for sif in allowed_sifs:
         if filename == f".{sif}.lock" or filename == f"{sif}.lock":
             return "lock", sif
@@ -114,25 +121,31 @@ def _match_manifest_scoped_name(filename: str, allowed_sifs: set[str]) -> tuple[
             or (filename.startswith(f".sync.{sif}.") and filename.endswith(".tmp"))
         ):
             return "partial", sif
+    # Anything not explicitly anchored to the manifest is treated as foreign and ignored
     return None, None
 
 
 def is_file_flock_held(path: str) -> bool:
     """Probe via non-blocking POSIX flock() / lockf() whether another process holds a kernel lock."""
+    # Reject missing files before attempting to open a file descriptor.
     if not os.path.isfile(path):
         return False
     fd = None
     try:
+        # Open read-write when possible (required by lockf on Linux), falling back to read-only.
         try:
             fd = os.open(path, os.O_RDWR)
         except OSError:
             fd = os.open(path, os.O_RDONLY)
+        # First probe BSD flock() exclusive contention (non-blocking).
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError as exc:
+            # EACCES/EAGAIN/EWOULDBLOCK indicates another live process owns the lock.
             if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                 return True
+        # Next probe POSIX fcntl/lockf() exclusive contention (used by Java/LevelDB).
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.lockf(fd, fcntl.LOCK_UN)
@@ -143,6 +156,7 @@ def is_file_flock_held(path: str) -> bool:
     except OSError:
         return False
     finally:
+        # Always release the descriptor to avoid leaking open handles during directory scans.
         if fd is not None:
             try:
                 os.close(fd)
@@ -152,6 +166,7 @@ def is_file_flock_held(path: str) -> bool:
 
 def is_valid_sif_image(path: str, min_bytes: int = MIN_VALID_SIF_BYTES) -> tuple[bool, str]:
     """Verify a .img/.sif file is non-empty, >= min_bytes, and contains SIF/SquashFS magic bytes."""
+    # Reject missing paths, directories, and truncated stubs below the 1 MiB threshold.
     try:
         st = os.stat(path)
     except OSError as exc:
@@ -160,11 +175,13 @@ def is_valid_sif_image(path: str, min_bytes: int = MIN_VALID_SIF_BYTES) -> tuple
         return False, "not_a_regular_file"
     if st.st_size < min_bytes:
         return False, f"too_small:{st.st_size}_bytes"
+    # Inspect the first 4 KiB for Singularity/Apptainer SIF or SquashFS magic headers.
     try:
         with open(path, "rb") as fh:
             head = fh.read(4096)
     except OSError as exc:
         return False, f"read_error:{exc.errno}"
+    # Require at least one recognised container header signature to reject HTML/JSON error downloads.
     if any(sig in head for sig in SIF_MAGIC_SIGNATURES):
         return True, "valid_sif"
     return False, "unrecognised_header"
@@ -174,6 +191,7 @@ def get_active_nextflow_pids() -> list[int]:
     """Detect local running Nextflow / Java master processes for current user."""
     pids: list[int] = []
     my_pid = os.getpid()
+    # Query pgrep scoped to the current user and exclude this helper script's own PID
     try:
         current_user = os.getenv("USER", "")
         cmd = ["pgrep", "-u", current_user, "-f", r"nextflow.*\.jar|nextflow run"]
@@ -192,6 +210,7 @@ def get_active_container_pull_pids() -> list[int]:
     """Detect local running apptainer/singularity pull or build processes for current user."""
     pids: list[int] = []
     my_pid = os.getpid()
+    # Detect active pull/build/oci commands so in-flight partial blobs are never deleted
     try:
         current_user = os.getenv("USER", "")
         cmd = ["pgrep", "-u", current_user, "-f", r"(apptainer|singularity)\s+(pull|build|oci)"]
@@ -214,15 +233,18 @@ def get_active_slurm_jobs(exclude_job_id: str | None = None) -> list[dict[str, s
         return jobs
     excl = str(exclude_job_id).strip() if exclude_job_id else ""
     try:
+        # Request job ID, name, state, reason, and submission working directory (%Z)
         cmd = ["squeue", "-u", current_user, "-h", "-o", "%i|%j|%T|%R|%Z"]
         out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)
         for line in out.strip().splitlines():
             parts = line.strip().split("|")
             if len(parts) >= 3:
                 job_id, job_name, state = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                # Exclude the calling SLURM job (or matching array parent) to avoid self-blocking
                 if excl and (job_id == excl or job_id.split("_")[0] == excl.split("_")[0]):
                     continue
                 if state in ("RUNNING", "CONFIGURING", "COMPLETING"):
+                    # Ignore interactive login shells so users can clean locks from interactive nodes
                     name_lower = job_name.lower()
                     if name_lower in ("bash", "sh", "zsh", "tcsh", "login", "interactive"):
                         continue
@@ -245,9 +267,11 @@ def _slurm_jobs_matching_project(slurm_jobs: list[dict[str, str]], project_dir: 
     matched: list[dict[str, str]] = []
     for job in slurm_jobs:
         wd = (job.get("workdir") or "").strip()
+        # Conservatively retain jobs with unknown working directories to prevent false-positive cleans
         if not wd:
             matched.append(job)
             continue
+        # Match exact, nested child, or enclosing parent paths after resolving symlinks
         norm_wd = os.path.realpath(wd)
         if norm_wd == norm_proj or norm_wd.startswith(norm_proj + os.sep) or norm_proj.startswith(norm_wd + os.sep):
             matched.append(job)
@@ -256,6 +280,7 @@ def _slurm_jobs_matching_project(slurm_jobs: list[dict[str, str]], project_dir: 
 
 def find_nxf_locks(project_dir: str) -> list[str]:
     """Find all LevelDB LOCK files strictly inside project_dir/.nextflow/cache."""
+    # Canonicalise cache root before scanning session subdirectories
     cache_root = os.path.realpath(os.path.join(project_dir, ".nextflow", "cache"))
     if not os.path.isdir(cache_root):
         return []
@@ -272,6 +297,7 @@ def find_nxf_locks(project_dir: str) -> list[str]:
 
 def parse_session_from_lock(lock_path: str) -> str:
     """Extract session UUID from lock path."""
+    # Expect layout .../.nextflow/cache/<session_uuid>/db/LOCK
     parts = lock_path.split(os.sep)
     try:
         db_idx = parts.index("db")
@@ -287,22 +313,27 @@ def inspect_locks(
     exclude_job_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Analyze all Nextflow LevelDB lock files under project_dir and classify as ACTIVE or ORPHANED."""
+    # Gather lock files alongside live local Nextflow PIDs and project-scoped SLURM jobs
     lock_files = find_nxf_locks(project_dir)
     local_pids = get_active_nextflow_pids()
     if exclude_job_id is None:
         exclude_job_id = os.getenv("SLURM_JOB_ID")
+    # Support older monkeypatched test doubles that accept zero arguments
     try:
         slurm_jobs = get_active_slurm_jobs(exclude_job_id=exclude_job_id)
     except TypeError:
         slurm_jobs = get_active_slurm_jobs()
     project_slurm_jobs = _slurm_jobs_matching_project(slurm_jobs, project_dir)
 
+    # Treat any live local PID or project-scoped SLURM job as an active Nextflow session.
     is_nextflow_running = bool(local_pids or project_slurm_jobs)
     results: list[dict[str, Any]] = []
     now = time.time()
 
+    # Evaluate every discovered LevelDB LOCK file for age and kernel-level lock ownership.
     for l_path in lock_files:
         session_id = parse_session_from_lock(l_path)
+        # Compute human-readable modification timestamp and age in minutes.
         try:
             mtime = os.path.getmtime(l_path)
             age_sec = max(0.0, now - mtime)
@@ -312,6 +343,7 @@ def inspect_locks(
             age_sec = 0.0
             mtime_str = "unknown"
 
+        # Probe POSIX/BSD locks directly on the file descriptor to catch remote or same-node writers.
         flock_held = is_file_flock_held(l_path)
 
         # NEVER classify a lock as ORPHANED purely because age >= 24h while a kernel flock,
@@ -330,6 +362,7 @@ def inspect_locks(
             status = "ORPHANED"
             reason = "No kernel lock, active Nextflow PID, or SLURM job holds this lock"
 
+        # Record structured status fields for both CLI table formatting and --json output.
         results.append(
             {
                 "path": l_path,
@@ -348,6 +381,7 @@ def inspect_locks(
 def resolve_default_cache_dirs(explicit_dirs: str | None = None) -> list[str]:
     """Return deduplicated container cache directories in priority order."""
     raw: list[str] = []
+    # Prefer CLI-supplied paths; otherwise read Nextflow Apptainer/Singularity environment defaults
     if explicit_dirs:
         for tok in explicit_dirs.replace(":", ",").split(","):
             if tok.strip():
@@ -358,6 +392,7 @@ def resolve_default_cache_dirs(explicit_dirs: str | None = None) -> list[str]:
             if val:
                 raw.append(os.path.expanduser(val))
         raw.append(os.path.expanduser("~/.apptainer/cache"))
+    # Deduplicate normalised absolute paths while preserving priority order
     seen: set[str] = set()
     out: list[str] = []
     for d in raw:
@@ -378,6 +413,7 @@ def inspect_container_cache(
     Foreign pipeline images, foreign locks, and unscoped generic temp files are counted
     as `foreign_ignored_count` and NEVER flagged for modification or deletion.
     """
+    # Load the strict filename whitelist before touching or inspecting the cache directory
     allowed_sifs = load_manifest_sif_whitelist(manifest_path)
     cache_path = Path(cache_dir)
     report: dict[str, Any] = {
@@ -393,21 +429,26 @@ def inspect_container_cache(
         "reclaimable_bytes": 0,
         "reclaimable_mb": 0.0,
     }
+    # Return an empty exists=False audit cleanly when the cache directory has not been created yet.
     if not cache_path.is_dir():
         return report
 
+    # Snapshot active container pull PIDs once so in-flight pulls are never flagged as orphans.
     pull_pids = get_active_container_pull_pids()
     now = time.time()
 
+    # Classify each top-level file strictly against the pipeline manifest whitelist.
     for entry in sorted(cache_path.iterdir(), key=lambda p: p.name):
         if entry.is_dir():
             continue
         name = entry.name
+        # Skip and count foreign files without ever inspecting or deleting them.
         category, owner_sif = _match_manifest_scoped_name(name, allowed_sifs)
         if category is None:
             report["foreign_ignored_count"] += 1
             continue
 
+        # Capture file size and modification age safely against concurrent removals.
         try:
             st = entry.stat()
             size = st.st_size
@@ -415,6 +456,7 @@ def inspect_container_cache(
         except OSError:
             continue
 
+        # Categorise lock files as active vs stale using flock() plus recent pull heuristics
         if category == "lock":
             held = is_file_flock_held(str(entry)) or (bool(pull_pids) and age_min < min_age_min)
             rec = {
@@ -428,6 +470,7 @@ def inspect_container_cache(
                 report["active_locks"].append(rec)
             else:
                 report["stale_locks"].append(rec)
+        # Categorise partial download blobs and mark safe for removal once pulls finish or age out
         elif category == "partial":
             rec = {
                 "path": str(entry),
@@ -441,6 +484,7 @@ def inspect_container_cache(
             report["orphan_partials"].append(rec)
             if rec["safe_to_remove"]:
                 report["reclaimable_bytes"] += size
+        # Validate manifest-owned SIF/IMG images via size floor and magic bytes
         elif category == "image":
             ok, reason = is_valid_sif_image(str(entry))
             rec = {
@@ -467,11 +511,13 @@ def clean_container_cache(
     force: bool = False,
 ) -> dict[str, Any]:
     """Remove ONLY CNV-Caller-Combiner manifest-owned stale locks, partial pulls, and optional corrupt stubs."""
+    # Run a read-only audit first so all removals stay strictly within manifest scope
     audit = inspect_container_cache(cache_dir, manifest_path=manifest_path, min_age_min=min_age_min)
     removed: list[str] = []
     skipped: list[str] = []
     reclaimed = 0
 
+    # Step 1: Purge stale pull lock files (active locks are never touched)
     for lock in audit["stale_locks"]:
         if dry_run:
             removed.append(f"[DRY-RUN] {lock['path']}")
@@ -482,6 +528,7 @@ def clean_container_cache(
             except OSError:
                 skipped.append(lock["path"])
 
+    # Step 2: Purge orphaned partial pull/sync temp files unless protected by an active pull
     for partial in audit["orphan_partials"]:
         if not partial["safe_to_remove"] and not force:
             skipped.append(partial["path"])
@@ -497,6 +544,7 @@ def clean_container_cache(
             except OSError:
                 skipped.append(partial["path"])
 
+    # Step 3: Optionally purge corrupt/truncated manifest-owned .img/.sif stubs
     if purge_corrupt:
         for bad in audit["corrupt_images"]:
             if dry_run:
@@ -508,6 +556,7 @@ def clean_container_cache(
                 except OSError:
                     skipped.append(bad["path"])
 
+    # Return a clean summary dict with removed/skipped inventories and reclaimed space.
     return {
         "cache_dir": cache_dir,
         "manifest": audit["manifest"],
@@ -528,6 +577,7 @@ def sync_container_cache(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Atomically sync ONLY CNV-Caller-Combiner manifest-owned valid SIF/IMG images from src_dir to dst_dir."""
+    # Enforce strict manifest whitelisting before reading source mirror or creating destination dir.
     allowed_sifs = load_manifest_sif_whitelist(manifest_path)
     src_path = Path(src_dir)
     dst_path = Path(dst_dir)
@@ -546,18 +596,21 @@ def sync_container_cache(
     if not dry_run:
         dst_path.mkdir(parents=True, exist_ok=True)
 
+    # Copy each verified manifest-owned image via a PID-scoped temp file and atomic os.replace()
     for entry in sorted(src_path.iterdir(), key=lambda p: p.name):
         if entry.is_dir():
             continue
         if entry.name not in allowed_sifs:
             summary["foreign_ignored_count"] += 1
             continue
+        # Validate the resolved source image before copying to avoid propagating corrupt mirrors
         real_src = entry.resolve()
         ok_src, reason_src = is_valid_sif_image(str(real_src))
         if not ok_src:
             summary["skipped_invalid_src"].append({"name": entry.name, "reason": reason_src})
             continue
 
+        # Skip images that already exist and pass validation at the destination
         target = dst_path / entry.name
         if target.exists():
             ok_dst, _ = is_valid_sif_image(str(target))
@@ -569,6 +622,7 @@ def sync_container_cache(
             summary["synced"].append(f"[DRY-RUN] {entry.name}")
             continue
 
+        # Stage to a temporary filename in the destination directory for POSIX atomic rename
         tmp_target = dst_path / f".sync.{entry.name}.{os.getpid()}.tmp"
         try:
             shutil.copy2(str(real_src), str(tmp_target))
@@ -578,6 +632,7 @@ def sync_container_cache(
             os.replace(str(tmp_target), str(target))
             summary["synced"].append(entry.name)
         finally:
+            # Clean up any leftover staging file if the copy or validation raised an exception
             if tmp_target.exists():
                 try:
                     tmp_target.unlink()
@@ -592,6 +647,7 @@ def preflight_manifest(
     required_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     """Check CNV-Caller-Combiner container_manifest.lock.json entries across cache_dirs."""
+    # Verify manifest identity before scanning cache directories
     data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     if data.get("pipeline") != "CNV-Caller-Combiner":
         raise ValueError(f"Refusing non-CNV-Caller-Combiner manifest: {manifest_path}")
@@ -600,6 +656,7 @@ def preflight_manifest(
     missing: list[dict[str, Any]] = []
     corrupt: list[dict[str, Any]] = []
 
+    # Check every required container across all candidate cache roots (trying both .img and .sif)
     for name, entry in sorted(containers.items()):
         if required_keys and name not in required_keys:
             continue
@@ -621,6 +678,7 @@ def preflight_manifest(
             if found_valid:
                 break
 
+        # Record the container status as valid, corrupt, or missing
         if found_valid:
             present.append({"name": name, "path": found_valid, "uri": entry.get("uri", "")})
         elif found_corrupt:
@@ -645,10 +703,12 @@ def preflight_manifest(
 
 
 def cmd_status(project_dir: str, as_json: bool = False) -> int:
+    """Print the current Nextflow LevelDB lock status report for project_dir."""
     results, is_running = inspect_locks(project_dir)
     if as_json:
         print(json.dumps({"project_dir": project_dir, "is_running": is_running, "locks": results}, indent=2))
         return 0
+    # Render a formatted human-readable lock status table
     print("=" * 80)
     print(f" NEXTFLOW LOCK STATUS REPORT (CNV-Caller-Combiner): {project_dir}")
     print("=" * 80)
@@ -680,6 +740,8 @@ def cmd_clean(
     cache_dir: str | None = None,
     manifest_path: str | None = None,
 ) -> int:
+    """Safely remove orphaned Nextflow LevelDB locks (and optionally stale cache artefacts)."""
+    # Hard guardrail: refuse to touch any directory that is not a verified pipeline checkout
     ok_repo, info = is_cnv_caller_combiner_repo(project_dir)
     if not ok_repo:
         print(
@@ -694,11 +756,13 @@ def cmd_clean(
     removed_count = 0
     preserved_count = 0
 
+    # Iterate over discovered locks, strictly protecting live kernel locks and active runs
     if not results:
         print("✓ No CNV-Caller-Combiner Nextflow LOCK files found. Nothing to clean.")
     else:
         for r in results:
             lock_file = r["path"]
+            # Live kernel flock() overrides even --force; only --unsafe-force can bypass it
             if r.get("flock_held") and not unsafe_force:
                 print(
                     f"⚠️  PROTECTED: Live kernel flock held on session {r['session']} "
@@ -727,6 +791,7 @@ def cmd_clean(
         print("-" * 80)
         print(f"Clean complete: {removed_count} lock(s) removed, {preserved_count} active lock(s) preserved.")
 
+    # Optionally follow up by cleaning manifest-scoped container locks and partial blobs
     if include_cache:
         for cdir in resolve_default_cache_dirs(cache_dir):
             res = clean_container_cache(cdir, manifest_path=resolved_manifest, dry_run=dry_run, force=force)
@@ -738,6 +803,8 @@ def cmd_clean(
 
 
 def main() -> None:
+    """Parse CLI subcommands and dispatch lock or container cache management actions."""
+    # Register top-level options and all six operational subcommands
     parser = argparse.ArgumentParser(
         description="CNV-Caller-Combiner Scoped Nextflow & Apptainer Cache/Lock Manager."
     )
@@ -748,9 +815,11 @@ def main() -> None:
     )
     subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
 
+    # Subcommand: status
     st_p = subparsers.add_parser("status", help="List CNV-Caller-Combiner Nextflow locks and kernel/SLURM liveness.")
     st_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    # Subcommand: clean
     clean_p = subparsers.add_parser("clean", help="Safely purge orphaned CNV-Caller-Combiner locks.")
     clean_p.add_argument("--force", action="store_true", help="Override SLURM/PID check (still protects live kernel flock).")
     clean_p.add_argument("--unsafe-force", action="store_true", help="Override even live kernel flock (expert recovery only).")
@@ -759,11 +828,13 @@ def main() -> None:
     clean_p.add_argument("--cache-dir", default=None, help="Container cache directory for --include-cache.")
     clean_p.add_argument("--manifest", default=None, help="Path to CNV-Caller-Combiner container_manifest.lock.json.")
 
+    # Subcommand: cache-status
     cs_p = subparsers.add_parser("cache-status", help="Audit CNV-Caller-Combiner manifest containers inside cache dir.")
     cs_p.add_argument("--cache-dir", default=None, help="Container cache directory (default: env or ~/.apptainer/cache).")
     cs_p.add_argument("--manifest", default=None, help="Path to CNV-Caller-Combiner container_manifest.lock.json.")
     cs_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    # Subcommand: cache-clean
     cc_p = subparsers.add_parser("cache-clean", help="Clean ONLY CNV-Caller-Combiner manifest-owned stale locks/partials.")
     cc_p.add_argument("--cache-dir", default=None, help="Container cache directory (default: env or ~/.apptainer/cache).")
     cc_p.add_argument("--manifest", default=None, help="Path to CNV-Caller-Combiner container_manifest.lock.json.")
@@ -772,12 +843,14 @@ def main() -> None:
     cc_p.add_argument("--dry-run", action="store_true", help="Preview deletions without removing files.")
     cc_p.add_argument("--force", action="store_true", help="Clean manifest-owned partial blobs regardless of age.")
 
+    # Subcommand: cache-sync
     sy_p = subparsers.add_parser("cache-sync", help="Atomically sync ONLY CNV-Caller-Combiner manifest SIFs from mirror cache.")
     sy_p.add_argument("--src", required=True, help="Source mirror cache directory.")
     sy_p.add_argument("--dst", required=True, help="Destination active cache directory.")
     sy_p.add_argument("--manifest", default=None, help="Path to CNV-Caller-Combiner container_manifest.lock.json.")
     sy_p.add_argument("--dry-run", action="store_true", help="Preview sync without copying.")
 
+    # Subcommand: preflight
     pf_p = subparsers.add_parser("preflight", help="Verify CNV-Caller-Combiner manifest containers exist locally.")
     pf_p.add_argument("--manifest", default=None, help="Path to container_manifest.lock.json.")
     pf_p.add_argument("--cache-dirs", default=None, help="Comma- or colon-separated cache directories to search.")
@@ -785,14 +858,17 @@ def main() -> None:
     pf_p.add_argument("--strict", action="store_true", help="Exit 2 if any container is missing or corrupt.")
     pf_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    # Default to read-only status inspection when no subcommand is supplied.
     args = parser.parse_args()
     project_dir = os.path.abspath(args.project_dir)
     manifest_arg = getattr(args, "manifest", None) or DEFAULT_MANIFEST_PATH
 
+    # Dispatch the chosen operational subcommand and exit with its status code.
     cmd = args.command or "status"
     if cmd == "status":
         sys.exit(cmd_status(project_dir, as_json=getattr(args, "json", False)))
     elif cmd == "clean":
+        # Purge orphaned LevelDB locks (and optionally stale manifest-owned cache artefacts).
         sys.exit(
             cmd_clean(
                 project_dir,
@@ -805,11 +881,13 @@ def main() -> None:
             )
         )
     elif cmd == "cache-status":
+        # Inspect all resolved cache directories and append manifest preflight summary if available.
         cdirs = resolve_default_cache_dirs(args.cache_dir)
         audits = [inspect_container_cache(d, manifest_path=manifest_arg) for d in cdirs]
         payload: dict[str, Any] = {"caches": audits}
         if os.path.isfile(manifest_arg):
             payload["preflight"] = preflight_manifest(manifest_arg, cdirs)
+        # Emit machine-readable JSON or a human-friendly per-cache summary block.
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
@@ -823,6 +901,7 @@ def main() -> None:
                 print(f"  Stale pull locks          : {len(a['stale_locks'])}")
                 print(f"  Manifest partial blobs    : {len(a['orphan_partials'])} ({a['reclaimable_mb']:.2f} MB)")
                 print(f"  Foreign files untouched   : {a['foreign_ignored_count']}")
+                # Print individual stale locks, orphaned partial blobs, and corrupt stubs.
                 for item in a["stale_locks"]:
                     print(f"    [STALE LOCK] {item['name']} (age {item['age_min']}m)")
                 for item in a["orphan_partials"]:
@@ -831,6 +910,7 @@ def main() -> None:
                     print(f"    [CORRUPT]    {item['name']} ({item['reason']})")
         sys.exit(0)
     elif cmd == "cache-clean":
+        # Clean each configured cache directory and emit structured JSON summaries.
         for cdir in resolve_default_cache_dirs(args.cache_dir):
             res = clean_container_cache(
                 cdir,
@@ -843,10 +923,12 @@ def main() -> None:
             print(json.dumps(res, indent=2))
         sys.exit(0)
     elif cmd == "cache-sync":
+        # Mirror manifest-owned containers atomically from source to destination.
         res = sync_container_cache(args.src, args.dst, manifest_path=manifest_arg, dry_run=args.dry_run)
         print(json.dumps(res, indent=2))
         sys.exit(0)
     elif cmd == "preflight":
+        # Verify offline container availability and exit 2 under --strict if any image is missing/corrupt.
         if not os.path.isfile(manifest_arg):
             print(f"ERROR: Manifest not found: {manifest_arg}", file=sys.stderr)
             sys.exit(2)
@@ -856,6 +938,7 @@ def main() -> None:
         if args.json:
             print(json.dumps(res, indent=2))
         else:
+            # Summarise present, missing, and corrupt images with an exact recovery command.
             print(
                 f"CNV-Caller-Combiner preflight: {res['present_count']}/{res['total_checked']} valid, "
                 f"{res['missing_count']} missing, {res['corrupt_count']} corrupt."
@@ -873,5 +956,6 @@ def main() -> None:
         sys.exit(1)
 
 
+# Run CLI dispatcher when invoked directly.
 if __name__ == "__main__":
     main()

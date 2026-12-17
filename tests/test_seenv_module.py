@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""Unit tests for `bin/render_cnv_infographics.py` (SeeNV infographic module).
+
+Verifies CLI help output and end-to-end SeeNV-style PNG infographic and summary TSV
+generation from mock ACMG-annotated VCF and coordinate-sorted BAM inputs.
+"""
+
 import os
 import shutil
 import subprocess

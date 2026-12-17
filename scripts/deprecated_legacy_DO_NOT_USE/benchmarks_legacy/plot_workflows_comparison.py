@@ -73,7 +73,7 @@ def main():
         'Specificity': (spec_1, spec_2, spec_3, spec_4, spec_5, spec_6, "workflows_progression_specificity.png")
     }
 
-    output_dir = "/spaces/ywolberg/cnv_caller_combiner_results_20260819"
+    output_dir = "/path/to/workspace/cnv_caller_combiner_results_20260819"
     artifact_dir = "benchmarks/output"
     
     # Stylized labels and markers

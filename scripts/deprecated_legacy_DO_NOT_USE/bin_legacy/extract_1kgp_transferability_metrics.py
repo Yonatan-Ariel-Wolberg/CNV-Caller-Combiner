@@ -18,18 +18,18 @@ import pandas as pd
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Extract 1KGP African Exome Transferability Metrics")
-    parser.add_argument("--results-dir", default="/spaces/ywolberg/1kgp_transferability_results/cnv_calling",
+    parser.add_argument("--results-dir", default="/path/to/workspace/1kgp_transferability_results/cnv_calling",
                         help="Path to Nextflow CNV-Caller-Combiner output directory")
-    parser.add_argument("--truthset-vcf", default="/spaces/ywolberg/1kgp_exomes_fastq/truthset/ALL.wgs.mergedSV.v8.20130502.svs.genotypes.vcf.gz",
+    parser.add_argument("--truthset-vcf", default="/path/to/workspace/1kgp_exomes_fastq/truthset/ALL.wgs.mergedSV.v8.20130502.svs.genotypes.vcf.gz",
                         help="Path to 1KGP Phase 3 SV truthset VCF")
-    parser.add_argument("--target-bed", default="/spaces/ywolberg/1kgp_exomes_fastq/20130108.exome.targets.bed",
+    parser.add_argument("--target-bed", default="/path/to/workspace/1kgp_exomes_fastq/20130108.exome.targets.bed",
                         help="Path to consensus target capture BED")
-    parser.add_argument("--output-dir", default="/spaces/ywolberg/1kgp_transferability_results/metrics",
+    parser.add_argument("--output-dir", default="/path/to/workspace/1kgp_transferability_results/metrics",
                         help="Output directory for reports and LaTeX table")
     return parser.parse_args()
 
 def check_progress():
-    data_dir = "/spaces/ywolberg/1kgp_exomes_fastq"
+    data_dir = "/path/to/workspace/1kgp_exomes_fastq"
     r1_files = [f for f in os.listdir(data_dir) if f.endswith("_1.fastq.gz")] if os.path.exists(data_dir) else []
     print(f"[STATUS] Staged FASTQ R1 pairs: {len(r1_files)}/50")
     return len(r1_files)

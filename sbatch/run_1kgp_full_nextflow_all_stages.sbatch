@@ -22,8 +22,8 @@
 # =============================================================================
 
 #SBATCH --job-name=nf-1kgp-allstages-ablat
-#SBATCH --output=/spaces/ywolberg/slurm-%x-%j.out
-#SBATCH --error=/spaces/ywolberg/slurm-%x-%j.err
+#SBATCH --output=/path/to/workspace/slurm-%x-%j.out
+#SBATCH --error=/path/to/workspace/slurm-%x-%j.err
 #SBATCH --partition=batch
 #SBATCH --time=48:00:00
 #SBATCH --cpus-per-task=8
@@ -59,19 +59,19 @@ CKPT_STAGE="${CKPT_STAGE:-run_1kgp_full_nextflow_all_stages}"
 fi
 # <<< CNV-CALLER-COMBINER CHECKPOINT GUARD <<<
 
-REPO="/home/ywolberg/CNV-Caller-Combiner"
+REPO="/path/to/CNV-Caller-Combiner"
 CACHE_DIR="/spaces/${USER}/nxf_cache"
 FAMILY_MAP="${REPO}/data/1kgp_family_map.tsv"
-DDDUK_PG_MODEL="/spaces/ywolberg/ddduk_pangenome_90/stage2_local/catboost_prediction/predicted_vcfs/catboost_model.cbm"
-ABLATION_ROOT="/spaces/ywolberg/nextflow_catboost_ablation_path_b"
+DDDUK_PG_MODEL="/path/to/workspace/ddduk_pangenome_90/stage2_local/catboost_prediction/predicted_vcfs/catboost_model.cbm"
+ABLATION_ROOT="/path/to/workspace/nextflow_catboost_ablation_path_b"
 
 if [ -f /etc/profile.d/modules.sh ]; then
     source /etc/profile.d/modules.sh
 fi
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
 export PATH="/opt/exp_soft/bioinf/nextflow/25.10:${PATH}"
-if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
-    source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+if [ -f "${CNV_VENV_DIR:-$PWD/test_env}/bin/activate" ]; then
+    source ${CNV_VENV_DIR:-$PWD/test_env}/bin/activate
 fi
 
 mkdir -p "${CACHE_DIR}" "${ABLATION_ROOT}"
@@ -134,38 +134,38 @@ run_cohort_full_nf() {
 run_cohort_full_nf \
     "1/4 1KGP-EUR 20 Pangenome (All Stages)" \
     "${REPO}/params/1kgp/params-1kgp-eur-pangenome-stage2-local.json" \
-    "/spaces/ywolberg/1kgp_eur_pangenome_20/stage2_local" \
-    "/spaces/ywolberg/1kgp_eur_pangenome_20/stage2_full_nf" \
-    "/spaces/ywolberg/1kgp_eur_pangenome_20/work_full_nf" \
+    "/path/to/workspace/1kgp_eur_pangenome_20/stage2_local" \
+    "/path/to/workspace/1kgp_eur_pangenome_20/stage2_full_nf" \
+    "/path/to/workspace/1kgp_eur_pangenome_20/work_full_nf" \
     20 \
-    "/spaces/ywolberg/1kgp_work/1kgp_exclude.config"
+    "/path/to/workspace/1kgp_work/1kgp_exclude.config"
 
 run_cohort_full_nf \
     "2/4 1KGP-EUR 20 Linear (All Stages)" \
     "${REPO}/params/1kgp/params-1kgp-eur-control.json" \
-    "/spaces/ywolberg/1kgp_eur_control_results/cnv_calling" \
-    "/spaces/ywolberg/1kgp_eur_control_results/cnv_calling_full_nf" \
-    "/spaces/ywolberg/1kgp_eur_work/work_full_nf" \
+    "/path/to/workspace/1kgp_eur_control_results/cnv_calling" \
+    "/path/to/workspace/1kgp_eur_control_results/cnv_calling_full_nf" \
+    "/path/to/workspace/1kgp_eur_work/work_full_nf" \
     20 \
-    "/spaces/ywolberg/1kgp_work/1kgp_exclude.config"
+    "/path/to/workspace/1kgp_work/1kgp_exclude.config"
 
 run_cohort_full_nf \
     "3/4 1KGP-AFR 100 Pangenome (All Stages)" \
     "${REPO}/params/1kgp/params-1kgp-afr-pangenome-stage2-local.json" \
-    "/spaces/ywolberg/1kgp_afr_pangenome_100/stage2_local" \
-    "/spaces/ywolberg/1kgp_afr_pangenome_100/stage2_full_nf" \
-    "/spaces/ywolberg/1kgp_afr_pangenome_100/work_full_nf" \
+    "/path/to/workspace/1kgp_afr_pangenome_100/stage2_local" \
+    "/path/to/workspace/1kgp_afr_pangenome_100/stage2_full_nf" \
+    "/path/to/workspace/1kgp_afr_pangenome_100/work_full_nf" \
     25 \
-    "/spaces/ywolberg/1kgp_work/1kgp_exclude.config"
+    "/path/to/workspace/1kgp_work/1kgp_exclude.config"
 
 run_cohort_full_nf \
     "4/4 1KGP-AFR 100 Linear (All Stages)" \
     "${REPO}/params/1kgp/params-1kgp-transferability.json" \
-    "/spaces/ywolberg/1kgp_transferability_results/cnv_calling" \
-    "/spaces/ywolberg/1kgp_transferability_results/cnv_calling_full_nf" \
-    "/spaces/ywolberg/1kgp_work/work_full_nf_afr_linear" \
+    "/path/to/workspace/1kgp_transferability_results/cnv_calling" \
+    "/path/to/workspace/1kgp_transferability_results/cnv_calling_full_nf" \
+    "/path/to/workspace/1kgp_work/work_full_nf_afr_linear" \
     25 \
-    "/spaces/ywolberg/1kgp_work/1kgp_exclude.config"
+    "/path/to/workspace/1kgp_work/1kgp_exclude.config"
 
 # --- PART B: Native Nextflow --workflow ablation (8-Arm Linear vs. Pangenome + Zero-Shot) ---
 
@@ -208,7 +208,7 @@ run_ablation_nf() {
         --ablation_n_folds 5 \
         --ablation_bootstrap_n 1000 \
         --ablation_seed 42 \
-        --bind_paths "/spaces,/dataG,/home/ywolberg,/dataB/aux,/dataG/ddd,/dataG/ddd-2023" \
+        --bind_paths "/spaces,/path/to/references,/path/to/home,/path/to/aux,/path/to/references/ddd,/path/to/references/ddd-2023" \
         "${opt_args[@]}" \
         -w "${ABLATION_ROOT}/work_${cohort}" \
         -resume
@@ -219,30 +219,30 @@ run_ablation_nf() {
 
 run_ablation_nf \
     "DDDUK_90_PathB" \
-    "/spaces/ywolberg/ddduk_pangenome_90/stage2_local/out_FEATURES" \
-    "/spaces/ywolberg/asymmetric-penalised-12-suites-90samples/control/balanced_truvari/out_FEATURES" \
-    "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/truth_labels.tsv" \
-    "/dataG/ddd/data/resources/canoes/probes_sanger.bed" \
+    "/path/to/workspace/ddduk_pangenome_90/stage2_local/out_FEATURES" \
+    "/path/to/workspace/asymmetric-penalised-12-suites-90samples/control/balanced_truvari/out_FEATURES" \
+    "/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/truth_labels.tsv" \
+    "/path/to/references/ddd/data/resources/canoes/probes_sanger.bed" \
     "" \
     "" \
     ""
 
 run_ablation_nf \
     "1KGP_EUR_20_PathB_FullNF" \
-    "/spaces/ywolberg/1kgp_eur_pangenome_20/stage2_full_nf/out_FEATURES" \
-    "/spaces/ywolberg/1kgp_eur_control_results/cnv_calling_full_nf/out_FEATURES" \
-    "/spaces/ywolberg/1kgp_eur_control_fastq/truthset/1kgp-20-ceu-exome-cnv-truthset.hg38.bed" \
-    "/spaces/ywolberg/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed" \
+    "/path/to/workspace/1kgp_eur_pangenome_20/stage2_full_nf/out_FEATURES" \
+    "/path/to/workspace/1kgp_eur_control_results/cnv_calling_full_nf/out_FEATURES" \
+    "/path/to/workspace/1kgp_eur_control_fastq/truthset/1kgp-20-ceu-exome-cnv-truthset.hg38.bed" \
+    "/path/to/workspace/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed" \
     "" \
     "${FAMILY_MAP}" \
     "${DDDUK_PG_MODEL}"
 
 run_ablation_nf \
     "1KGP_AFR_100_PathB_FullNF" \
-    "/spaces/ywolberg/1kgp_afr_pangenome_100/stage2_full_nf/out_FEATURES" \
-    "/spaces/ywolberg/1kgp_transferability_results/cnv_calling_full_nf/out_FEATURES" \
-    "/spaces/ywolberg/1kgp_exomes_fastq/truthset/1kgp-100-exome-cnv-truthset.hg38.bed" \
-    "/spaces/ywolberg/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed" \
+    "/path/to/workspace/1kgp_afr_pangenome_100/stage2_full_nf/out_FEATURES" \
+    "/path/to/workspace/1kgp_transferability_results/cnv_calling_full_nf/out_FEATURES" \
+    "/path/to/workspace/1kgp_exomes_fastq/truthset/1kgp-100-exome-cnv-truthset.hg38.bed" \
+    "/path/to/workspace/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed" \
     "" \
     "${FAMILY_MAP}" \
     "${DDDUK_PG_MODEL}"

@@ -34,14 +34,17 @@ import sqlite3
 import pandas as pd
 import numpy as np
 
+# Add the sibling bin/ directory to sys.path so shared helper libraries can be imported reliably.
 _BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
+# Use the accelerated IntervalIndex when present; fall back gracefully to linear scanning if unavailable.
 try:
     from lib.interval_utils import IntervalIndex
 except Exception:
     IntervalIndex = None
 
+# Canonical display names and filename tokens for the six local exome CNV callers.
 CANONICAL_CALLERS = ["CANOES", "CLAMMS", "XHMM", "CNVkit", "GATK-gCNV", "ExomeDepth"]
 CALLER_TO_RAW_KEY = {
     "CANOES": "CANOES",
@@ -52,6 +55,7 @@ CALLER_TO_RAW_KEY = {
     "ExomeDepth": "EXOMEDEPTH",
 }
 RAW_CALLERS = ["CANOES", "CLAMMS", "CNVKIT", "EXOMEDEPTH", "GCNV", "XHMM"]
+# Size-bin boundaries (in base pairs) and corresponding human-readable report labels.
 SIZE_BINS = {
     "small": (0, 10000),
     "mid": (10000, 100000),
@@ -68,33 +72,44 @@ STRATA_LIST = ["small", "mid", "large", "total"]
 
 
 def norm_chrom(c):
+    """Strip whitespace and leading chr/CHR prefixes for uniform contig matching."""
     return str(c).strip().replace("chr", "").replace("CHR", "")
 
 
 def norm_type(t):
     """Normalise CNV polarity consistently with feature_extraction.py (0=DEL, 1=DUP; AUD-027)."""
+    # Treat missing or NaN annotations as ambiguous generic CNV records.
     if t is None or (isinstance(t, float) and math.isnan(t)):
         return "CNV"
     s = str(t).strip().upper()
+    # Map gain/duplication aliases and numeric encodings to canonical DUP.
     if "DUP" in s or s in ("1", "1.0", "3", "4", "GAIN", "DUPLICATION"):
         return "DUP"
+    # Map loss/deletion aliases and numeric encodings to canonical DEL.
     if "DEL" in s or s in ("0", "0.0", "LOSS", "DELETION"):
         return "DEL"
     return "CNV"
 
 
 def size_bin_of(length_bp):
+    """Classify a CNV span in base pairs into small, mid, or large size strata."""
+    # Events shorter than 10 kb fall in the small-CNV stratum.
     if length_bp < 10000:
         return "small"
+    # Events from 10 kb up to 100 kb fall in the mid-size stratum.
     if length_bp < 100000:
         return "mid"
+    # Events of 100 kb or longer fall in the large-CNV stratum.
     return "large"
 
 
 def load_map_file(map_file):
+    """Load a whitespace-delimited sample ID translation map (raw ID to canonical ID)."""
+    # Return an empty mapping when no file path is provided or the file is absent.
     if not map_file or not os.path.exists(map_file):
         return {}
     id_map = {}
+    # Read two-column mappings tolerantly while ignoring malformed short lines.
     with open(map_file, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             parts = line.strip().split()
@@ -105,12 +120,14 @@ def load_map_file(map_file):
 
 def load_probes(bed_file):
     """Load capture target BED into exact IntervalIndex structures (AUD-082)."""
+    # Read the first three BED columns (chrom, start, end), ignoring comment headers.
     df = pd.read_csv(bed_file, sep="\t", header=None, comment="#", usecols=[0, 1, 2])
     df.columns = ["chr", "start", "end"]
     df["chr"] = df["chr"].apply(norm_chrom)
     df["start"] = pd.to_numeric(df["start"]).astype(int)
     df["end"] = pd.to_numeric(df["end"]).astype(int)
 
+    # Index target probes per chromosome for fast interval overlap queries.
     probes_lookup = {}
     idx_to_coord = {}
     for chrom, grp in df.groupby("chr"):
@@ -119,22 +136,28 @@ def load_probes(bed_file):
         ends = sorted_p["end"].tolist()
         indices = sorted_p["index"].tolist()
         ivs = list(zip(starts, ends))
+        # Prefer the binary-search IntervalIndex; fall back to sorted parallel lists if unavailable.
         if IntervalIndex is not None:
             probes_lookup[chrom] = IntervalIndex(ivs, payloads=indices)
         else:
             probes_lookup[chrom] = {"starts": starts, "ends": ends, "indices": indices}
+        # Record a reverse lookup from integer probe index back to genomic coordinates.
         for p_idx, st, en in zip(indices, starts, ends):
             idx_to_coord[p_idx] = (chrom, st, en)
     return len(df), probes_lookup, idx_to_coord
 
 
 def get_probe_indices(chrom, start, end, probes_lookup):
+    """Return the set of capture probe indices overlapping [start, end) on chrom."""
     c_str = str(chrom)
+    # Short-circuit unknown contigs or degenerate zero/negative-width intervals.
     if c_str not in probes_lookup or end <= start:
         return set()
     p = probes_lookup[c_str]
+    # Use O(log N + k) IntervalIndex queries when available.
     if IntervalIndex is not None and isinstance(p, IntervalIndex):
         return set(p.query_payloads(start, end))
+    # Fallback sorted linear scan: break as soon as probe starts pass the query end.
     out = set()
     for st, en, pid in zip(p["starts"], p["ends"], p["indices"]):
         if st >= end:
@@ -145,13 +168,17 @@ def get_probe_indices(chrom, start, end, probes_lookup):
 
 
 def compute_probe_metrics(tp, fp, fn, tn, beta=2.0):
+    """Compute Track 1 probe-level classification metrics (Recall, Precision, F2, MCC, Specificity)."""
+    # Guard every ratio against zero denominators to avoid ZeroDivisionError on empty strata.
     sens = tp / (tp + fn) if (tp + fn) > 0 else 0.0
     prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
     spec = tn / (tn + fp) if (tn + fp) > 0 else 0.0
     fpr = fp / (tn + fp) if (tn + fp) > 0 else 0.0
     fnr = fn / (tp + fn) if (tp + fn) > 0 else 0.0
+    # F-beta emphasises recall over precision when beta = 2.0 (clinical screening priority).
     f_beta_denom = (beta ** 2 * prec) + sens
     f_beta = (1.0 + beta ** 2) * (prec * sens) / f_beta_denom if f_beta_denom > 0 else 0.0
+    # Cast confusion-matrix margins to float before multiplying to prevent integer overflow.
     mcc_denom = math.sqrt(float(tp + fp) * float(tp + fn) * float(tn + fp) * float(tn + fn))
     mcc = ((tp * tn) - (fp * fn)) / mcc_denom if mcc_denom > 0 else 0.0
     return {
@@ -168,7 +195,10 @@ def compute_probe_metrics(tp, fp, fn, tn, beta=2.0):
 
 
 def compute_variant_metrics(tp_calls, fp_calls, detected_truth, total_truth, beta=2.0):
+    """Compute Track 2 discrete variant-level recall, precision, F1, and F2 metrics."""
+    # False negatives equal the number of truth variants missed by every called interval.
     fn_truth = max(0, total_truth - detected_truth)
+    # Variant recall is measured over truth variants; precision is measured over called intervals.
     sens = detected_truth / total_truth if total_truth > 0 else 0.0
     prec = tp_calls / (tp_calls + fp_calls) if (tp_calls + fp_calls) > 0 else 0.0
     f1 = (2.0 * prec * sens) / (prec + sens) if (prec + sens) > 0 else 0.0
@@ -195,9 +225,11 @@ def parse_callset_bed_multi(bed_file, id_map, probes_lookup):
     """
     probe_cache = {}
     call_intervals = {}
+    # Return empty caches immediately when the BED file is missing or zero-byte.
     if not bed_file or not os.path.exists(bed_file) or os.path.getsize(bed_file) == 0:
         return probe_cache, call_intervals
 
+    # Track exact (sample, chrom, start, end, type) keys to deduplicate repeated BED rows.
     seen = set()
     with open(bed_file, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -207,15 +239,18 @@ def parse_callset_bed_multi(bed_file, id_map, probes_lookup):
             if len(parts) < 5:
                 continue
             chrom = norm_chrom(parts[0])
+            # Skip malformed coordinate lines and zero/negative-length intervals.
             try:
                 start, end = int(parts[1]), int(parts[2])
             except ValueError:
                 continue
             if end <= start:
                 continue
+            # Retain strictly canonical DEL/DUP calls.
             c_type = norm_type(parts[3])
             if c_type not in ("DEL", "DUP"):
                 continue
+            # Normalise the sample identifier through the EGA/cohort ID map.
             s_raw = parts[4].strip()
             s_norm = id_map.get(s_raw, s_raw)
             rec_key = (s_norm, chrom, start, end, c_type)
@@ -223,17 +258,20 @@ def parse_callset_bed_multi(bed_file, id_map, probes_lookup):
                 continue
             seen.add(rec_key)
 
+            # Restrict evaluation to calls intersecting at least one capture target probe.
             p_ov = get_probe_indices(chrom, start, end, probes_lookup)
             if not p_ov:
                 continue
             sz = size_bin_of(end - start)
 
+            # Initialise per-sample probe and interval containers on first sight.
             if s_norm not in probe_cache:
                 probe_cache[s_norm] = {
                     "DEL": {b: set() for b in STRATA_LIST},
                     "DUP": {b: set() for b in STRATA_LIST},
                 }
                 call_intervals[s_norm] = {"DEL": [], "DUP": []}
+            # Populate both the specific size stratum and the aggregate total bin.
             probe_cache[s_norm][c_type][sz].update(p_ov)
             probe_cache[s_norm][c_type]["total"].update(p_ov)
             call_intervals[s_norm][c_type].append((chrom, start, end, sz, frozenset(p_ov)))
@@ -250,9 +288,11 @@ def parse_per_sample_raw_beds(comp_dir, id_map, probes_lookup, allowed_samples=N
     p_cache = {c: {} for c in RAW_CALLERS}
     iv_cache = {c: {} for c in RAW_CALLERS}
     stage_used = {}
+    # Discover and load raw BED callsets independently for each of the six callers.
     for c in RAW_CALLERS:
         pattern = os.path.join(comp_dir, f"1_raw_{c}_*.bed")
         bed_files = sorted(f for f in glob.glob(pattern) if not f.endswith("callset.bed"))
+        # Fall back to the combined multi-sample callset BED if per-sample files are absent.
         if not bed_files:
             cand = sorted(glob.glob(os.path.join(comp_dir, f"1_raw_{c}_*_callset.bed")))
             if cand and os.path.getsize(cand[0]) > 0:
@@ -274,12 +314,14 @@ def parse_per_sample_raw_beds(comp_dir, id_map, probes_lookup, allowed_samples=N
             if s_norm not in by_sample:
                 by_sample[s_norm] = bf
 
+        # Parse each selected per-sample BED file into Track 1 probe sets and Track 2 intervals.
         for s_norm, bf in by_sample.items():
             p_cache[c][s_norm] = {
                 "DEL": {b: set() for b in STRATA_LIST},
                 "DUP": {b: set() for b in STRATA_LIST},
             }
             iv_cache[c][s_norm] = {"DEL": [], "DUP": []}
+            # Preserve empty-file samples in the dict so 0-call samples stay in the cohort denominator.
             if os.path.getsize(bf) == 0:
                 continue
             seen = set()
@@ -301,10 +343,12 @@ def parse_per_sample_raw_beds(comp_dir, id_map, probes_lookup, allowed_samples=N
                         continue
                     if end <= start:
                         continue
+                    # Deduplicate identical calls within the same sample file.
                     rec_key = (chrom, start, end, c_type)
                     if rec_key in seen:
                         continue
                     seen.add(rec_key)
+                    # Ignore off-target intervals that do not overlap any capture probe.
                     p_ov = get_probe_indices(chrom, start, end, probes_lookup)
                     if not p_ov:
                         continue
@@ -320,6 +364,7 @@ def parse_pipeline_merged_bed(comp_dir, id_map, probes_lookup):
     Loads the suite's actual Stage 4/6 pipeline-merged callset (`4_merged_intrasample_*_callset.bed`)
     so Truvari vs SURVIVOR suites reflect true algorithmic merger differences (AUD-032).
     """
+    # Select the first non-empty Stage 4 intra-sample merged callset BED in lexicographic order.
     cand = sorted(glob.glob(os.path.join(comp_dir, "4_merged_intrasample*_callset.bed")))
     if cand and os.path.getsize(cand[0]) > 0:
         p_m, iv_m = parse_callset_bed_multi(cand[0], id_map, probes_lookup)
@@ -336,6 +381,7 @@ def parse_suite_callers(comp_dir, id_map, probes_lookup, prefer_stage2=True, all
     truncating the cohort). When prefer_stage2=False, uses canonical Track A Stage-1
     per-sample raw BEDs.
     """
+    # Route Track A Stage-1 requests straight to the per-sample raw BED loader.
     if not prefer_stage2:
         return parse_per_sample_raw_beds(comp_dir, id_map, probes_lookup, allowed_samples=allowed_samples)
 
@@ -353,6 +399,7 @@ def parse_suite_callers(comp_dir, id_map, probes_lookup, prefer_stage2=True, all
                 p_cache[c], iv_cache[c] = p2, iv2
                 stage_used[c] = "2_quality_filtered"
                 continue
+        # Fall back to Stage 1 raw multi-sample callset BED when Stage 2 is missing or incomplete.
         if cand1 and os.path.getsize(cand1[0]) > 0:
             p_c, iv_c = parse_callset_bed_multi(cand1[0], id_map, probes_lookup)
             p_cache[c], iv_cache[c] = p_c, iv_c
@@ -369,10 +416,12 @@ def parse_dragen_csv(csv_path, id_map, probes_lookup):
     """
     p_cache = {}
     iv_cache = {}
+    # Return empty structures cleanly if the DRAGEN benchmark CSV is absent or empty.
     if not csv_path or not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0:
         return p_cache, iv_cache
     df = pd.read_csv(csv_path)
     seen = set()
+    # Convert each rare DRAGEN call to 0-based half-open coordinates and index by target probes.
     for _, r in df.iterrows():
         s_raw = str(r["SAMPLE"]).strip()
         s_norm = id_map.get(s_raw, s_raw)
@@ -384,11 +433,13 @@ def parse_dragen_csv(csv_path, id_map, probes_lookup):
         end = int(r["END"])
         if end <= start:
             continue
+        # Deduplicate repeated sample/coordinate entries from cohort-merged exports.
         rec_key = (s_norm, chrom, start, end, c_type)
         if rec_key in seen:
             continue
         seen.add(rec_key)
 
+        # Keep only calls overlapping at least one bait target in the evaluated BED.
         p_ov = get_probe_indices(chrom, start, end, probes_lookup)
         if not p_ov:
             continue
@@ -413,6 +464,7 @@ def parse_catboost_outputs(suite_dir, id_map, probes_lookup):
       3. catboost_prediction/predicted_vcfs/cohort.catboost-validated.*.vcf.gz (if non-empty)
     Returns (probe_cache, iv_cache, has_data). Never synthesizes fake DEL/DUP splits.
     """
+    # Priority 1: scored candidate TSV retaining positive CatBoost predictions (pred_label == 1).
     cb_dir = os.path.join(suite_dir, "catboost_prediction", "predicted_vcfs")
     scored_tsv = os.path.join(cb_dir, "catboost_scored_candidates.tsv")
     if os.path.exists(scored_tsv) and os.path.getsize(scored_tsv) > 0:
@@ -452,6 +504,7 @@ def parse_catboost_outputs(suite_dir, id_map, probes_lookup):
         if p_cache:
             return p_cache, iv_cache, True
 
+    # Priority 2: pre-exported Stage 7 multi-sample BED from comparative evaluation.
     comp_dir = os.path.join(suite_dir, "evaluate-results", "comparative")
     cb_beds = sorted(glob.glob(os.path.join(comp_dir, "7_insilico_validated_*_callset.bed")))
     if cb_beds and os.path.getsize(cb_beds[0]) > 0:
@@ -459,7 +512,7 @@ def parse_catboost_outputs(suite_dir, id_map, probes_lookup):
         if p_c:
             return p_c, iv_c, True
 
-    # Check non-empty CatBoost validated VCFs: accumulate across ALL matching VCFs before returning (AUD-090)
+    # Priority 3: Check non-empty CatBoost validated VCFs: accumulate across ALL matching VCFs before returning (AUD-090)
     for pat in ("cohort.catboost-validated.*.vcf.gz", "*_predicted.vcf.gz"):
         p_c, iv_c = {}, {}
         seen = set()
@@ -478,6 +531,7 @@ def parse_catboost_outputs(suite_dir, id_map, probes_lookup):
                             continue
                         chrom = norm_chrom(parts[0])
                         start = max(0, int(parts[1]) - 1)
+                        # Extract END and SVTYPE from key=value INFO fields.
                         info = dict(kv.split("=", 1) for kv in parts[7].split(";") if "=" in kv)
                         end = int(info.get("END", start + 1))
                         svtype = norm_type(info.get("SVTYPE", parts[4]))
@@ -487,6 +541,7 @@ def parse_catboost_outputs(suite_dir, id_map, probes_lookup):
                         if not p_ov:
                             continue
                         sz = size_bin_of(end - start)
+                        # Identify carrier samples via non-reference GT, or fallback TY when GT is missing.
                         called_samples = []
                         if len(parts) > 9 and samples:
                             fmt_keys = parts[8].split(":") if len(parts) > 8 else []
@@ -500,6 +555,7 @@ def parse_catboost_outputs(suite_dir, id_map, probes_lookup):
                                 elif gt in (".", "./.", ".|.") and ty_idx >= 0 and ty_idx < len(fparts):
                                     if norm_type(fparts[ty_idx]) in ("DEL", "DUP"):
                                         called_samples.append(id_map.get(s_name, s_name))
+                        # Record each deduplicated carrier call across both Track 1 and Track 2 caches.
                         for s_norm in called_samples:
                             rec_key = (s_norm, chrom, start, end, svtype)
                             if rec_key in seen:
@@ -512,10 +568,12 @@ def parse_catboost_outputs(suite_dir, id_map, probes_lookup):
                             p_c[s_norm][svtype]["total"].update(p_ov)
                             iv_c[s_norm][svtype].append((chrom, start, end, sz, frozenset(p_ov)))
             except Exception:
+                # Skip corrupt or truncated gzipped VCFs without aborting sibling files.
                 continue
         if p_c:
             return p_c, iv_c, True
 
+    # Signal absence explicitly so downstream SQLite fields remain NULL rather than fabricated.
     return {}, {}, False
 
 
@@ -529,6 +587,7 @@ def match_intervals_to_truth(call_intervals, truth_intervals, min_ro=0.50, min_u
     truth_intervals: list of (chrom, start, end, sz, probe_frozenset, truth_idx)
     Returns dict by stratum -> (tp_calls, fp_calls, detected_truth_set)
     """
+    # Partition truth intervals by chromosome to avoid cross-chromosome comparisons.
     t_by_chr = collections.defaultdict(list)
     for chrom, t_start, t_end, t_sz, t_probes, t_idx in truth_intervals:
         t_by_chr[chrom].append((t_start, t_end, t_sz, t_probes, t_idx))
@@ -537,6 +596,7 @@ def match_intervals_to_truth(call_intervals, truth_intervals, min_ro=0.50, min_u
     fp_by_sz = {b: 0 for b in STRATA_LIST}
     det_by_sz = {b: set() for b in STRATA_LIST}
 
+    # Evaluate every called interval against truth intervals on the same chromosome.
     for chrom, c_start, c_end, c_sz, c_probes in call_intervals:
         c_len = max(1, c_end - c_start)
         matched = False
@@ -547,13 +607,16 @@ def match_intervals_to_truth(call_intervals, truth_intervals, min_ro=0.50, min_u
             t_len = max(1, t_end - t_start)
             ro_c = ov / c_len
             ro_t = ov / t_len
+            # Accept a match via bilateral RO, unilateral exome containment, or shared target probes.
             is_bilat = (ro_c >= min_ro and ro_t >= min_ro)
             is_unilat = (ro_c >= min_unilat and (t_len >= c_len or ro_t >= 0.10))
             is_probe = bool(c_probes & t_probes) and (ro_c >= 0.20)
             if is_bilat or is_unilat or is_probe:
                 matched = True
+                # Attribute detected truth IDs to the truth variant's own size stratum.
                 det_by_sz[t_sz].add(t_idx)
                 det_by_sz["total"].add(t_idx)
+        # Attribute TP/FP call counts to the called interval's size stratum.
         if matched:
             tp_by_sz[c_sz] += 1
             tp_by_sz["total"] += 1
@@ -564,6 +627,7 @@ def match_intervals_to_truth(call_intervals, truth_intervals, min_ro=0.50, min_u
     return tp_by_sz, fp_by_sz, det_by_sz
 
 
+# Precomputed popcount lookup table for all 6-bit caller subset bitmasks (0..63).
 POPCNT = [bin(i).count("1") for i in range(64)]
 
 
@@ -574,6 +638,7 @@ def _exact_k_consensus_segments(per_caller_intervals, min_k):
     strictly the contiguous sub-intervals supported by >= min_k distinct callers.
     """
     events = []
+    # Step 1: Collapse overlapping or abutting intervals within each individual caller.
     for ivs in per_caller_intervals:
         if not ivs:
             continue
@@ -595,6 +660,7 @@ def _exact_k_consensus_segments(per_caller_intervals, min_k):
         return []
     # Process end (-1) before start (+1) at equal coordinates so abutting [a,b) and [b,c) do not fuse
     events.sort(key=lambda x: (x[0], x[1]))
+    # Step 2: Sweep across coordinates and open/close segments when active caller count crosses min_k.
     active = 0
     seg_start = None
     segments = []
@@ -621,12 +687,14 @@ def eval_discrete_fast(subset, min_k, c_ivs_by_chr, c_ivs_flat, p_to_iv, k_suppo
     fp_by_sz = {b: 0 for b in STRATA_LIST}
     det_by_sz = {b: set() for b in STRATA_LIST}
 
+    # Fast path for union consensus (min_k == 1): merge overlapping calls per chromosome.
     if min_k == 1:
         chroms = set()
         for c in subset:
             chroms.update(c_ivs_by_chr[c].keys())
         for chrom in chroms:
             has_truth = chrom in t_by_chr
+            # On chromosomes with no truth variants, every merged union interval is a false positive.
             if not has_truth:
                 coords = []
                 for c in subset:
@@ -650,6 +718,7 @@ def eval_discrete_fast(subset, min_k, c_ivs_by_chr, c_ivs_flat, p_to_iv, k_suppo
                 fp_by_sz[sz] += 1
                 fp_by_sz["total"] += 1
             else:
+                # Merge overlapping intervals alongside their unioned target probe sets before truth matching.
                 ivs = []
                 for c in subset:
                     lst = c_ivs_by_chr[c].get(chrom)
@@ -669,6 +738,7 @@ def eval_discrete_fast(subset, min_k, c_ivs_by_chr, c_ivs_flat, p_to_iv, k_suppo
                         merged.append((chrom, cur_s, cur_e, size_bin_of(cur_e - cur_s), frozenset(cur_p)))
                         cur_s, cur_e, cur_p = st, en, set(pset)
                 merged.append((chrom, cur_s, cur_e, size_bin_of(cur_e - cur_s), frozenset(cur_p)))
+                # Score merged union intervals against chromosome-local truth calls.
                 tp_c, fp_c, det_c = match_intervals_to_truth(merged, t_by_chr[chrom])
                 for sz in STRATA_LIST:
                     tp_by_sz[sz] += tp_c[sz]
@@ -679,6 +749,7 @@ def eval_discrete_fast(subset, min_k, c_ivs_by_chr, c_ivs_flat, p_to_iv, k_suppo
     # min_k >= 2: exact >= min_k clipped consensus segments via sweep-line (AUD-032)
     if not k_supported_probes:
         return tp_by_sz, fp_by_sz, {sz: 0 for sz in STRATA_LIST}
+    # Gather only caller intervals touching at least one probe supported by >= min_k callers.
     by_chr_callers = collections.defaultdict(lambda: collections.defaultdict(list))
     for c in subset:
         idx_map = p_to_iv[c]
@@ -694,12 +765,14 @@ def eval_discrete_fast(subset, min_k, c_ivs_by_chr, c_ivs_flat, p_to_iv, k_suppo
             chrom, st, en, sz, pset = ivs_c[idx]
             by_chr_callers[chrom][c].append((st, en))
 
+    # Run the per-chromosome sweep-line consensus and score resulting clipped segments.
     for chrom, caller_dict in by_chr_callers.items():
         if len(caller_dict) < min_k:
             continue
         segs = _exact_k_consensus_segments(list(caller_dict.values()), min_k)
         if not segs:
             continue
+        # Fast FP accounting when the chromosome carries no truth calls.
         if chrom not in t_by_chr:
             for st, en in segs:
                 if probes_lookup is not None:
@@ -710,6 +783,7 @@ def eval_discrete_fast(subset, min_k, c_ivs_by_chr, c_ivs_flat, p_to_iv, k_suppo
                 fp_by_sz[sz] += 1
                 fp_by_sz["total"] += 1
         else:
+            # Retain only consensus segments backed by at least one k-supported capture probe.
             merged = []
             for st, en in segs:
                 p_ov = (
@@ -730,6 +804,7 @@ def eval_discrete_fast(subset, min_k, c_ivs_by_chr, c_ivs_flat, p_to_iv, k_suppo
 
 
 def _hash_full_file(h, path):
+    """Stream an entire file into a hashlib digest object in 1 MiB chunks."""
     with open(path, "rb") as fh:
         while True:
             blk = fh.read(1 << 20)
@@ -741,6 +816,7 @@ def _hash_full_file(h, path):
 def suite_stage2_fingerprint(comp_dir, is_mos, id_map=None, allowed_samples=None, prefer_stage2=True, merger=""):
     """Computes an exact full-file SHA-256 content fingerprint of a suite's caller + Stage 4 merged BEDs (AUD-032)."""
     h = hashlib.sha256()
+    # Salt the digest with target-BED mode, stage preference, and merger name to avoid cache collisions.
     h.update((b"MOS:" if is_mos else b"CTRL:") + (b"S2:" if prefer_stage2 else b"S1:") + f"M={merger}:".encode())
     for c in RAW_CALLERS:
         if prefer_stage2:
@@ -762,6 +838,7 @@ def suite_stage2_fingerprint(comp_dir, is_mos, id_map=None, allowed_samples=None
                 if len(s_seen) >= 10 or not cand1:
                     chosen = cand2[0]
                     tag = "S2"
+            # Fall back to Stage 1 multi-sample BED when Stage 2 failed the sample-coverage guard.
             if chosen is None and cand1 and os.path.getsize(cand1[0]) > 0:
                 chosen = cand1[0]
                 tag = "S1"
@@ -771,6 +848,7 @@ def suite_stage2_fingerprint(comp_dir, is_mos, id_map=None, allowed_samples=None
             else:
                 h.update(f"{c}:MISSING".encode())
         else:
+            # Stage-1 mode: hash every selected per-sample BED file in deterministic sample order.
             cand = sorted(f for f in glob.glob(os.path.join(comp_dir, f"1_raw_{c}_*.bed")) if not f.endswith("callset.bed"))
             if cand:
                 by_sample = {}
@@ -788,6 +866,7 @@ def suite_stage2_fingerprint(comp_dir, is_mos, id_map=None, allowed_samples=None
                     if os.path.getsize(bf) > 0:
                         _hash_full_file(h, bf)
             else:
+                # Fallback when only a combined Stage-1 multi-sample callset BED exists.
                 cand = sorted(glob.glob(os.path.join(comp_dir, f"1_raw_{c}_*_callset.bed")))
                 if cand and os.path.exists(cand[0]):
                     h.update(f"{c}:CS:{os.path.getsize(cand[0])}:".encode())
@@ -827,6 +906,7 @@ def evaluate_suite_all_combos(
     Stage 4 `4_merged_intrasample` callsets so Truvari vs SURVIVOR suites reflect true merger output.
     """
     comp_dir = os.path.join(suite_dir, "evaluate-results", "comparative")
+    # Build a content-addressed cache key so suites with byte-identical caller inputs skip recomputation.
     allowed_fp = set(truth_probe_cache.keys()) if restrict_to_truth_samples else None
     fp_key = (
         suite_stage2_fingerprint(
@@ -837,6 +917,7 @@ def evaluate_suite_all_combos(
     ) if ensemble_memo is not None else None
 
     if fp_key is not None and fp_key in ensemble_memo:
+        # Reuse cached ensemble, DRAGEN, and Stage 4 metrics; CatBoost is still parsed per suite below.
         cached = ensemble_memo[fp_key]
         acc_p = cached["ensemble_p"]
         acc_v = cached["ensemble_v"]
@@ -848,6 +929,7 @@ def evaluate_suite_all_combos(
         truth_counts = cached["truth_counts"]
         stage_used = cached["stage_used"]
     else:
+        # Parse all six callers and determine the exact evaluated sample universe for this suite.
         allowed = set(truth_probe_cache.keys()) if restrict_to_truth_samples else None
         p_cache, iv_cache, stage_used = parse_suite_callers(comp_dir, id_map, probes_lookup, prefer_stage2=prefer_stage2, allowed_samples=allowed)
         called_samples = set().union(*[set(p_cache[c].keys()) for c in RAW_CALLERS])
@@ -860,6 +942,7 @@ def evaluate_suite_all_combos(
         if not cohort_samples:
             return None
 
+        # Count ground-truth discrete CNVs across the active cohort samples for every (type, stratum).
         truth_counts = collections.defaultdict(int)
         for s in cohort_samples:
             for t in ("DEL", "DUP"):
@@ -869,12 +952,15 @@ def evaluate_suite_all_combos(
                     truth_counts[("Total CNVs", t_sz)] += 1
                     truth_counts[("Total CNVs", "total")] += 1
 
+        # Accumulators hold [TP, FP, FN, TN] for Track 1 probes and [TP_calls, FP_calls, Det_truth, Tot_truth] for Track 2.
         acc_p = collections.defaultdict(lambda: [0, 0, 0, 0])
         acc_v = collections.defaultdict(lambda: [0, 0, 0, 0])
 
+        # Assign one bit per canonical caller and precompute each subset's 6-bit mask.
         caller_bit = {c: (1 << i) for i, c in enumerate(CANONICAL_CALLERS)}
         subset_bitmask = {sub: sum(caller_bit[c] for c in sub) for sub in all_subsets}
 
+        # Evaluate every sample and CNV polarity (DEL, DUP) independently across all 192 combinations.
         for s in cohort_samples:
             for t in ("DEL", "DUP"):
                 c_sets_total = {c: p_cache[CALLER_TO_RAW_KEY[c]].get(s, {}).get(t, {}).get("total", set()) for c in CANONICAL_CALLERS}
@@ -888,6 +974,7 @@ def evaluate_suite_all_combos(
                     for p in c_sets_total[c]:
                         tot_mask[p] = tot_mask.get(p, 0) | b
 
+                # Fetch ground-truth probes and discrete truth intervals indexed by chromosome.
                 t_p_total = truth_probe_cache.get(s, {}).get(t, {}).get("total", set())
                 t_p_sz = {sz: truth_probe_cache.get(s, {}).get(t, {}).get(sz, set()) for sz in STRATA_LIST}
                 t_ivs = truth_iv_cache.get(s, {}).get(t, [])
@@ -895,6 +982,7 @@ def evaluate_suite_all_combos(
                 for iv in t_ivs:
                     t_by_chr[iv[0]].append(iv)
 
+                # Compress probe bitmasks into compact histograms for instant Track 1 TP/FP aggregation.
                 tp_hist = {}
                 tp_len = {}
                 fp_hist = {}
@@ -907,6 +995,7 @@ def evaluate_suite_all_combos(
                             th[m] += 1
                     tp_hist[sz] = list(th.items())
 
+                    # False-positive probes are counted per call size stratum excluding any truth-covered probe.
                     if sz == "total":
                         sz_mask = tot_mask
                     else:
@@ -938,6 +1027,7 @@ def evaluate_suite_all_combos(
                     c_ivs_by_chr[c] = byc
                     p_to_iv[c] = imap
 
+                # Memoise Track 2 results by active (non-empty) caller tuple to skip redundant merges.
                 var_memo = {}
 
                 for subset in all_subsets:
@@ -958,7 +1048,7 @@ def evaluate_suite_all_combos(
                             row_p[2] += fn
                             row_p[3] += tn
 
-                        # Exact Track 2 (Discrete Variants)
+                        # Exact Track 2 (Discrete Variants): skip when fewer than min_k callers made any call.
                         if len(active_sub) < min_k:
                             continue
                         vkey = (active_sub, min_k)
@@ -979,10 +1069,12 @@ def evaluate_suite_all_combos(
                                         tp_sz, fp_sz, det_sz = match_intervals_to_truth(c_ivs[active_sub[0]], t_ivs)
                                         det_cnt_sz = {b: len(det_sz[b]) for b in STRATA_LIST}
                                 else:
+                                    # Multi-caller union path: collapse overlapping calls across active callers.
                                     tp_sz, fp_sz, det_cnt_sz = eval_discrete_fast(
                                         active_sub, 1, c_ivs_by_chr, c_ivs, p_to_iv, None, t_by_chr, probes_lookup=probes_lookup
                                     )
                             else:
+                                # Consensus path (min_k >= 2): restrict to probes supported by >= min_k callers.
                                 k_supp = {p for p, m in multi_probes if POPCNT[m & smask] >= min_k}
                                 tp_sz, fp_sz, det_cnt_sz = eval_discrete_fast(
                                     active_sub, min_k, c_ivs_by_chr, c_ivs, p_to_iv, k_supp, t_by_chr, probes_lookup=probes_lookup
@@ -1002,6 +1094,7 @@ def evaluate_suite_all_combos(
         merged_p_cache, merged_iv_cache, merged_bed_path = parse_pipeline_merged_bed(comp_dir, id_map, probes_lookup)
         acc_stage4_p = None
         acc_stage4_v = None
+        # Only score Stage 4 merged BEDs that cover the active cohort adequately.
         if merged_p_cache and len(set(merged_p_cache.keys()) & set(cohort_samples)) >= min(10, len(cohort_samples)):
             acc_stage4_p = collections.defaultdict(lambda: [0, 0, 0, 0])
             acc_stage4_v = collections.defaultdict(lambda: [0, 0, 0, 0])
@@ -1026,6 +1119,7 @@ def evaluate_suite_all_combos(
                         row_p[1] += fp
                         row_p[2] += fn
                         row_p[3] += tn
+                    # Score Stage 4 discrete merged calls against sample truth intervals.
                     tp_sz, fp_sz, det_sz = match_intervals_to_truth(
                         merged_iv_cache.get(s, {}).get(t, []),
                         truth_iv_cache.get(s, {}).get(t, []),
@@ -1035,6 +1129,7 @@ def evaluate_suite_all_combos(
                         row_v[0] += tp_sz[sz]
                         row_v[1] += fp_sz[sz]
                         row_v[2] += len(det_sz[sz])
+            # Combine DEL and DUP accumulators into Total CNVs for Stage 4 telemetry.
             for sz in STRATA_LIST:
                 dp, up = acc_stage4_p[("DEL", sz)], acc_stage4_p[("DUP", sz)]
                 acc_stage4_p[("Total CNVs", sz)] = [dp[i] + up[i] for i in range(4)]
@@ -1044,6 +1139,7 @@ def evaluate_suite_all_combos(
                 acc_stage4_v[("Total CNVs", sz)] = [dv[0] + uv[0], dv[1] + uv[1], dv[2] + uv[2], truth_counts[("Total CNVs", sz)]]
             stage_used["4_merged_intrasample"] = os.path.basename(merged_bed_path)
 
+        # Sum DEL and DUP counts into Total CNVs across all 192 ensemble configurations.
         for subset in all_subsets:
             for min_k in range(1, len(subset) + 1):
                 for sz in STRATA_LIST:
@@ -1058,6 +1154,7 @@ def evaluate_suite_all_combos(
                         dv[0] + uv[0], dv[1] + uv[1], dv[2] + uv[2], truth_counts[("Total CNVs", sz)]
                     ]
 
+        # Evaluate DRAGEN Germline Enrichment strictly on the exact same cohort samples and probes.
         acc_drag_p = collections.defaultdict(lambda: [0, 0, 0, 0])
         acc_drag_v = collections.defaultdict(lambda: [0, 0, 0, 0])
         for s in cohort_samples:
@@ -1080,6 +1177,7 @@ def evaluate_suite_all_combos(
                     acc_drag_p[(t, sz)][1] += fp
                     acc_drag_p[(t, sz)][2] += fn
                     acc_drag_p[(t, sz)][3] += tn
+                # Evaluate DRAGEN discrete variant overlap against ground truth.
                 tp_sz, fp_sz, det_sz = match_intervals_to_truth(
                     dragen_iv_cache.get(s, {}).get(t, []),
                     truth_iv_cache.get(s, {}).get(t, []),
@@ -1089,6 +1187,7 @@ def evaluate_suite_all_combos(
                     acc_drag_v[(t, sz)][1] += fp_sz[sz]
                     acc_drag_v[(t, sz)][2] += len(det_sz[sz])
 
+        # Roll up DRAGEN DEL and DUP results into Total CNVs.
         for sz in STRATA_LIST:
             dp, up = acc_drag_p[("DEL", sz)], acc_drag_p[("DUP", sz)]
             acc_drag_p[("Total CNVs", sz)] = [dp[i] + up[i] for i in range(4)]
@@ -1097,6 +1196,7 @@ def evaluate_suite_all_combos(
             uv[3] = truth_counts[("DUP", sz)]
             acc_drag_v[("Total CNVs", sz)] = [dv[0] + uv[0], dv[1] + uv[1], dv[2] + uv[2], truth_counts[("Total CNVs", sz)]]
 
+        # Store computed cohort-level accumulators in the memo table for identical sibling suites.
         if fp_key is not None:
             ensemble_memo[fp_key] = {
                 "ensemble_p": acc_p,
@@ -1137,6 +1237,7 @@ def evaluate_suite_all_combos(
                     acc_cb_p[(t, sz)][1] += fp
                     acc_cb_p[(t, sz)][2] += fn
                     acc_cb_p[(t, sz)][3] += tn
+                # Evaluate discrete CatBoost calls against sample ground truth.
                 tp_sz, fp_sz, det_sz = match_intervals_to_truth(
                     cb_iv_cache.get(s, {}).get(t, []),
                     truth_iv_cache.get(s, {}).get(t, []),
@@ -1145,6 +1246,7 @@ def evaluate_suite_all_combos(
                     acc_cb_v[(t, sz)][0] += tp_sz[sz]
                     acc_cb_v[(t, sz)][1] += fp_sz[sz]
                     acc_cb_v[(t, sz)][2] += len(det_sz[sz])
+        # Combine DEL and DUP CatBoost metrics into Total CNVs.
         for sz in STRATA_LIST:
             dp, up = acc_cb_p[("DEL", sz)], acc_cb_p[("DUP", sz)]
             acc_cb_p[("Total CNVs", sz)] = [dp[i] + up[i] for i in range(4)]
@@ -1168,6 +1270,7 @@ def evaluate_suite_all_combos(
 
 
 def clean_prefix(c_type, s_stratum):
+    """Build a compact SQL column prefix from CNV category and size stratum labels."""
     c = "Total" if "Total" in c_type else c_type
     sz = s_stratum.split()[0].replace("-", "")
     if "Mid" in sz:
@@ -1187,6 +1290,7 @@ def rebuild_sqlite_integer_schema(conn):
     (eliminating legacy TEXT-typed count strings) and dedicated Track 2 discrete variant columns.
     """
     cur = conn.cursor()
+    # Inspect existing evaluation_grid column affinities to see whether migration is required.
     cur.execute("PRAGMA table_info(evaluation_grid)")
     existing_cols = {r[1]: r[2] for r in cur.fetchall()}
 
@@ -1198,6 +1302,7 @@ def rebuild_sqlite_integer_schema(conn):
     if not needs_rebuild:
         return
 
+    # Snapshot all existing rows before dropping and recreating evaluation_grid.
     print("Migrating evaluation_grid schema to strict INTEGER counts + Track 2 Variant columns...")
     df_old = pd.read_sql_query("SELECT * FROM evaluation_grid", conn)
 
@@ -1224,6 +1329,7 @@ def rebuild_sqlite_integer_schema(conn):
     ):
         cur.execute(f"DROP VIEW IF EXISTS {v}")
 
+    # Recreate evaluation_grid with explicit INTEGER/REAL SQLite column affinities.
     cur.execute("DROP TABLE IF EXISTS evaluation_grid")
     cur.execute("""
         CREATE TABLE evaluation_grid (
@@ -1277,6 +1383,7 @@ def rebuild_sqlite_integer_schema(conn):
         )
     """)
 
+    # Align old DataFrame columns with the newly created schema order and convert NaN/NA to SQL NULL.
     target_cols = [r[1] for r in cur.execute("PRAGMA table_info(evaluation_grid)").fetchall()]
     for col in target_cols:
         if col not in df_old.columns:
@@ -1287,6 +1394,7 @@ def rebuild_sqlite_integer_schema(conn):
     for tup in df_old.itertuples(index=False, name=None):
         rows.append(tuple(None if pd.isna(v) else (int(v) if isinstance(v, (np.integer,)) else (float(v) if isinstance(v, (np.floating,)) else v)) for v in tup))
 
+    # Bulk-reinsert rows and recreate lookup indices for fast stratified queries.
     placeholders = ",".join(["?"] * len(target_cols))
     cur.executemany(f"INSERT INTO evaluation_grid ({','.join(target_cols)}) VALUES ({placeholders})", rows)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_eval_lookup ON evaluation_grid(Thesis_Suite_Code, Cohort_QC_Mode, Callers, Min_K, Size_Stratum, CNV_Type)")
@@ -1296,6 +1404,7 @@ def rebuild_sqlite_integer_schema(conn):
 
 
 def _drop_object(cur, name: str):
+    """Drop an existing SQLite table or view by name, regardless of object type."""
     row = cur.execute("SELECT type FROM sqlite_master WHERE name = ?", (name,)).fetchone()
     if row:
         if row[0] == "view":
@@ -1308,6 +1417,7 @@ def rebuild_wide_and_views(db_path: str):
     """Regenerates manifest_wide_probes, genuine manifest_wide_variants, and dual-track SQL views."""
     conn = sqlite3.connect(db_path)
     cur = conn.cursor()
+    # Load long-format evaluation metrics and configuration metadata for pivoting.
     df_grid = pd.read_sql_query("SELECT * FROM evaluation_grid", conn)
     df_manifest = pd.read_sql_query("SELECT * FROM manifest", conn)
     meta_cols = [
@@ -1318,11 +1428,12 @@ def rebuild_wide_and_views(db_path: str):
     df_meta = df_manifest[meta_cols].set_index("Config_ID")
     df_grid["Prefix"] = df_grid.apply(lambda r: clean_prefix(r["CNV_Type"], r["Size_Stratum"]), axis=1)
 
-    # Wide probes
+    # Wide probes: pivot Track 1 probe counts across all 12 (CNV_Type x Size_Stratum) prefixes.
     piv_p = df_grid.pivot(index="Config_ID", columns="Prefix", values=["TP_Probes", "FP_Probes", "FN_Probes", "TN_Probes", "Total_Probes"])
     piv_p.columns = [f"{col[1]}_{col[0]}" for col in piv_p.columns]
     df_wide_p = df_meta.join(piv_p).reset_index()
 
+    # Recompute derived probe-level rates vectorially from pivoted confusion-matrix counts.
     subcategories = [
         "DEL_Large", "DEL_Mid", "DEL_Small", "DEL_Total",
         "DUP_Large", "DUP_Mid", "DUP_Small", "DUP_Total",
@@ -1337,6 +1448,7 @@ def rebuild_wide_and_views(db_path: str):
                 fp = pd.to_numeric(df_wide_p[f"{sub}_FP_Probes"], errors="coerce").to_numpy(dtype=float)
                 fn = pd.to_numeric(df_wide_p[f"{sub}_FN_Probes"], errors="coerce").to_numpy(dtype=float)
                 tn = pd.to_numeric(df_wide_p[f"{sub}_TN_Probes"], errors="coerce").to_numpy(dtype=float)
+                # Preserve NaN/NULL for unevaluated configurations (e.g. suites without CatBoost output).
                 has_d = np.isfinite(tp) & np.isfinite(fp) & np.isfinite(fn) & np.isfinite(tn) & ((tp + fp + fn + tn) > 0)
                 tp0, fp0, fn0, tn0 = np.nan_to_num(tp), np.nan_to_num(fp), np.nan_to_num(fn), np.nan_to_num(tn)
                 rec = np.where((tp0 + fn0) > 0, tp0 / (tp0 + fn0), 0.0)
@@ -1348,6 +1460,7 @@ def rebuild_wide_and_views(db_path: str):
                 fnr = np.where((tp0 + fn0) > 0, fn0 / (tp0 + fn0), 0.0)
                 mcc_den = np.sqrt((tp0 + fp0) * (tp0 + fn0) * (tn0 + fp0) * (tn0 + fn0))
                 mcc = np.where(mcc_den > 0, ((tp0 * tn0) - (fp0 * fn0)) / mcc_den, 0.0)
+                # Populate both verbose and shorthand metric column names for backward query compatibility.
                 extra_p[f"{sub}_Recall"] = np.where(has_d, np.round(rec, 6), np.nan)
                 extra_p[f"{sub}_Precision"] = np.where(has_d, np.round(prec, 6), np.nan)
                 extra_p[f"{sub}_F_2"] = np.where(has_d, np.round(f2, 6), np.nan)
@@ -1359,13 +1472,16 @@ def rebuild_wide_and_views(db_path: str):
                 extra_p[f"{sub}_FPR"] = extra_p[f"{sub}_False_Positive_Rate"]
                 extra_p[f"{sub}_False_Negative_Rate"] = np.where(has_d, np.round(fnr, 6), np.nan)
                 extra_p[f"{sub}_FNR"] = extra_p[f"{sub}_False_Negative_Rate"]
+
     def _write_strict_wide(df_in, tbl_name):
+        """Materialise a wide DataFrame into SQLite with explicit INTEGER/REAL/TEXT DDL."""
         int_exact = {"Config_ID", "Suite_ID", "Combo_ID", "Subset_Size", "Min_K"}
         int_suffixes = (
             "_TP_Probes", "_FP_Probes", "_FN_Probes", "_TN_Probes", "_Total_Probes",
             "_TP_Variants", "_FP_Variants", "_FN_Variants",
             "_Detected_Truth_Variants", "_Total_Truth_Variants",
         )
+        # Classify each column into INTEGER, REAL, or TEXT affinity before creating the table.
         col_defs = []
         col_is_int = []
         for col in df_in.columns:
@@ -1380,6 +1496,7 @@ def rebuild_wide_and_views(db_path: str):
                 col_is_int.append(False)
         _drop_object(cur, tbl_name)
         cur.execute(f'CREATE TABLE "{tbl_name}" ({", ".join(col_defs)})')
+        # Normalise NumPy scalars and NaN values into pure Python SQLite types.
         rows = []
         for tup in df_in.itertuples(index=False, name=None):
             clean = []
@@ -1412,6 +1529,7 @@ def rebuild_wide_and_views(db_path: str):
     df_wide_v = df_meta.join(piv_v).reset_index()
     _write_strict_wide(df_wide_v, "manifest_wide_variants")
 
+    # Index wide tables by Config_ID and Thesis_Suite_Code for downstream thesis reporting queries.
     cur.execute("CREATE INDEX IF NOT EXISTS idx_wide_config ON manifest_wide_probes(Config_ID)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_wide_suite ON manifest_wide_probes(Thesis_Suite_Code)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_wide_v_config ON manifest_wide_variants(Config_ID)")
@@ -1425,15 +1543,19 @@ def rebuild_wide_and_views(db_path: str):
 
 
 def main():
+    """Run the dual-track stratified evaluation across all suites and synchronise SQLite + TSV outputs."""
     start_total = time.time()
+    # Resolve repository, data, and benchmark SQLite paths with environment overrides.
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     data_dir = os.environ.get("CNV_DATA_DIR", os.path.join(repo_root, "data"))
     db_path = os.path.join(data_dir, "cnv_benchmark_manifest.sqlite")
+    # Support a fast maintenance mode that rebuilds wide tables and SQL views without re-evaluating BEDs.
     if "--rebuild-views-only" in sys.argv:
         rebuild_wide_and_views(db_path)
         print(f"Rebuilt wide tables & dual-track views in {time.time() - start_total:.2f}s")
         return
 
+    # Locate DDD-UK truth set, sample ID map, and both Sanger Control and Mosdepth capture probe BEDs.
     scratch_root = os.environ.get("CNV_SCRATCH_ROOT", os.path.join(repo_root, "scratch"))
     ddd_root = os.environ.get("DDD_UK_DATA_ROOT", os.path.join(scratch_root, "DECIPHERING_DD_DATA", "DDD_UK_DATA"))
     map_file = os.environ.get(
@@ -1446,12 +1568,13 @@ def main():
         "DDD_TRUTH_BED",
         os.path.join(ddd_root, "ddduk-truthset-cnvs", "hg38-ddduk-ega-cnv-truthset.bed"),
     )
-    probes_ctrl_bed = os.environ.get("PROBES_CTRL_BED", "/dataG/ddd/data/resources/canoes/probes_sanger.bed")
+    probes_ctrl_bed = os.environ.get("PROBES_CTRL_BED", "/path/to/references/ddd/data/resources/canoes/probes_sanger.bed")
     probes_mos_bed = os.environ.get(
         "PROBES_MOS_BED",
         os.path.join(scratch_root, "qc-gated-cnv-combiner", "mosdepth_consensus", "consensus_bed", "ddduk_karyotypic_consensus.bed"),
     )
 
+    # Prepare the output directory for the master stratified dual-track TSV.
     out_dir = os.path.join(data_dir, "pipeline_results")
     os.makedirs(out_dir, exist_ok=True)
     out_tsv = os.path.join(out_dir, "all_suites_combinations_stratified_metrics.tsv")
@@ -1464,6 +1587,7 @@ def main():
     n_mos, mos_lookup, _ = load_probes(probes_mos_bed)
     print(f"Loaded Sanger Control BED ({n_ctrl:,} probes) & Mosdepth BED ({n_mos:,} probes)")
 
+    # Load and normalise the gold-standard DDD-UK truth set BED.
     truth_df = pd.read_csv(truth_bed, sep="\t", header=None, comment="#", usecols=[0, 1, 2, 3, 4])
     truth_df.columns = ["chr", "start", "end", "type", "sample"]
     truth_df["chr"] = truth_df["chr"].apply(norm_chrom)
@@ -1486,6 +1610,7 @@ def main():
             chrom = r["chr"]
             st, en = int(r["start"]), int(r["end"])
             sz = size_bin_of(en - st)
+            # Project each truth CNV independently onto Control and Mosdepth target beds.
             p_c = get_probe_indices(chrom, st, en, ctrl_lookup)
             p_m = get_probe_indices(chrom, st, en, mos_lookup)
             if p_c:
@@ -1497,7 +1622,7 @@ def main():
                 truth_p_mos[sample][c_type]["total"].update(p_m)
                 truth_iv_mos[sample][c_type].append((chrom, st, en, sz, frozenset(p_m), int(t_idx)))
 
-    # 194 configurations
+    # Enumerate the 194 canonical configurations: 192 local ensembles + DRAGEN + 6-Caller Union + CatBoost.
     caller_entries = []
     combo_id = 1
     for min_k in range(1, len(CANONICAL_CALLERS) + 1):
@@ -1509,12 +1634,13 @@ def main():
     combo_id += 1
     caller_entries.append((combo_id, "6-Caller Union + CatBoost (CANOES, CLAMMS, XHMM, CNVkit, GATK-gCNV, ExomeDepth)", 6, 1, "ML-Prioritised"))
 
+    # Pre-enumerate all 63 non-empty subsets of the six local callers.
     all_subsets = [c_tuple for r in range(1, 7) for c_tuple in itertools.combinations(CANONICAL_CALLERS, r)]
 
     # Pre-parse DRAGEN calls (0-based converted!)
     dragen_root = os.environ.get(
         "DRAGEN_E2E_DIR",
-        os.path.join(os.path.dirname(repo_root), "dragen-germline-enrichment-v4-4-6", "ddd-test", "100x-ddduk-run", "filter-merge-freq", "results_e2e_comparison"),
+        os.path.join(os.path.dirname(repo_root), "external_dragen_eval", "ddd-test", "100x-ddduk-run", "filter-merge-freq", "results_e2e_comparison"),
     )
     dragen_ctrl_p, dragen_ctrl_iv = parse_dragen_csv(
         os.path.join(dragen_root, "Control", "cohort_merged", "DDD_Cohort_Rare_CNVs.csv"),
@@ -1525,12 +1651,14 @@ def main():
         id_map, mos_lookup,
     )
 
+    # Root result directories for the harmonised, original QC-gated, penalised, and un-gated regimes.
     p_harm = os.path.join(scratch_root, "probe-length-harmonised-12-suites")
     p_orig = os.path.join(scratch_root, "qc-gated-cnv-combiner")
     p_asym = os.path.join(scratch_root, "asymmetric-penalised-12-suites-90samples")
     p_noqc = os.path.join(scratch_root, "2-test-cnv-caller-combiner")
 
     def resolve_dir(base_primary, base_fallback, rel_path):
+        """Return the primary suite directory when comparative outputs exist, else try the fallback root."""
         p1 = os.path.join(base_primary, rel_path)
         if os.path.isdir(os.path.join(p1, "evaluate-results", "comparative")):
             return p1
@@ -1540,6 +1668,7 @@ def main():
                 return p2
         return p1
 
+    # Define the 12 experimental suites: 2 BED targets x 3 filter profiles x 2 merging engines.
     suite_specs = [
         ("Suite A1", "control/balanced_truvari", False, "Truvari", "Balanced"),
         ("Suite A2", "control/balanced_survivor", False, "SURVIVOR", "Balanced"),
@@ -1555,6 +1684,7 @@ def main():
         ("Suite B6", "mosdepth/high_prec_survivor", True, "SURVIVOR", "High Precision"),
     ]
 
+    # Restrict to truth-set samples by default so cohort denominators stay apples-to-apples across regimes.
     restrict_default = "--all-called-samples" not in sys.argv
     regimes = [
         # (qc_mode, primary_dir, fallback_dir, prefer_stage2, restrict_to_truth_samples)
@@ -1565,6 +1695,7 @@ def main():
         ("Cohort QC Disabled", p_noqc, None, True, restrict_default),
     ]
 
+    # Evaluate every available (regime x suite) pair and collect long-format dual-track rows.
     all_metric_rows = []
     ensemble_memo = {}
     for qc_mode, base_pri, base_fb, use_s2, only_truth_samps in regimes:
@@ -1594,6 +1725,7 @@ def main():
                 continue
             print(f"  Evaluated {qc_mode:20s} | {thesis_code} (N={res['n_samples']}, CB={'YES' if res['catboost_p'] else 'NULL'}) in {time.time()-t0:.2f}s")
 
+            # Format rows for all 194 configurations across all 3 CNV types and 4 size strata.
             for combo_id, caller_str, subset_sz, min_k, caller_type in caller_entries:
                 rule_str = (
                     "Single (k=1)" if subset_sz == 1 else
@@ -1610,6 +1742,7 @@ def main():
                             tp_p, fp_p, fn_p, tn_p = res["dragen_p"][(c_type, sz)]
                             tp_v, fp_v, det_v, tot_tv = res["dragen_v"][(c_type, sz)]
                         else:
+                            # Emit explicit None/NULL rows whenever genuine CatBoost predictions are absent.
                             if res["catboost_p"] is None:
                                 all_metric_rows.append({
                                     "Thesis_Suite_Code": thesis_code,
@@ -1636,6 +1769,7 @@ def main():
                             tp_p, fp_p, fn_p, tn_p = res["catboost_p"][(c_type, sz)]
                             tp_v, fp_v, det_v, tot_tv = res["catboost_v"][(c_type, sz)]
 
+                        # Compute Track 1 and Track 2 derived metrics and append the unified row.
                         mp = compute_probe_metrics(tp_p, fp_p, fn_p, tn_p)
                         mv = compute_variant_metrics(tp_v, fp_v, det_v, tot_tv)
                         all_metric_rows.append({
@@ -1725,20 +1859,24 @@ def main():
                             "F2_Variants": round(mv["F2_Variants"], 6),
                         })
 
+    # Write the full stratified benchmark metrics table to TSV.
     df_all = pd.DataFrame(all_metric_rows)
     df_all.to_csv(out_tsv, sep="\t", index=False)
     print(f"\nSaved master stratified dual-track TSV ({len(df_all):,} rows): {out_tsv}")
 
+    # Synchronise the SQLite benchmark manifest when present, enforcing strict INTEGER schema types.
     if os.path.exists(db_path):
         conn = sqlite3.connect(db_path)
         rebuild_sqlite_integer_schema(conn)
         cur = conn.cursor()
 
         def _val(v, is_int=False):
+            """Convert pandas/NumPy scalars to native Python int/float or SQL None."""
             if v is None or pd.isna(v):
                 return None
             return int(v) if is_int else float(v)
 
+        # Build parameterised UPDATE tuples keyed by suite, regime, callers, min_k, stratum, and CNV type.
         update_rows = []
         for r in df_all.to_dict("records"):
             update_rows.append((
@@ -1756,6 +1894,7 @@ def main():
                 str(r["Size_Stratum"]), str(r["CNV_Type"]),
             ))
 
+        # Apply bulk UPDATE into evaluation_grid and rebuild downstream wide tables and views.
         cur.executemany("""
             UPDATE evaluation_grid
             SET TP_Probes = ?, FP_Probes = ?, FN_Probes = ?, TN_Probes = ?, Total_Probes = ?,

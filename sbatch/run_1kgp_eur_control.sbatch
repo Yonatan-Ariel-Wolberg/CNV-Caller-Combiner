@@ -7,8 +7,8 @@
 #SBATCH --mem=64G
 #SBATCH --time=48:00:00
 #SBATCH --exclude=n05,n06,n11,n18,n26,n28,n31,n43
-#SBATCH --output=/spaces/ywolberg/1kgp_eur_control_%j.out
-#SBATCH --error=/spaces/ywolberg/1kgp_eur_control_%j.err
+#SBATCH --output=/path/to/workspace/1kgp_eur_control_%j.out
+#SBATCH --error=/path/to/workspace/1kgp_eur_control_%j.err
 #SBATCH --requeue
 #SBATCH --signal=B:TERM@300
 
@@ -43,12 +43,12 @@ CKPT_STAGE="${CKPT_STAGE:-run_1kgp_eur_control}"
 fi
 # <<< CNV-CALLER-COMBINER CHECKPOINT GUARD <<<
 
-WORKSPACE_DIR="/home/ywolberg/CNV-Caller-Combiner"
-DATA_DIR="/spaces/ywolberg/1kgp_eur_control_fastq"
-OUTPUT_DIR="/spaces/ywolberg/1kgp_eur_control_results"
-WORKDIR="/spaces/ywolberg/1kgp_eur_work"
-TARGET_BED="/spaces/ywolberg/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed"
-INTERVAL_LIST="/spaces/ywolberg/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.interval_list"
+WORKSPACE_DIR="/path/to/CNV-Caller-Combiner"
+DATA_DIR="/path/to/workspace/1kgp_eur_control_fastq"
+OUTPUT_DIR="/path/to/workspace/1kgp_eur_control_results"
+WORKDIR="/path/to/workspace/1kgp_eur_work"
+TARGET_BED="/path/to/workspace/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed"
+INTERVAL_LIST="/path/to/workspace/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.interval_list"
 TRUTHSET_BED="${DATA_DIR}/truthset/1kgp-20-ceu-exome-cnv-truthset.hg38.bed"
 MANIFEST="${DATA_DIR}/sample_fastq_manifest.tsv"
 PARAMS_FILE="${WORKSPACE_DIR}/params/1kgp/params-1kgp-eur-control.json"
@@ -66,13 +66,13 @@ if [ -f /etc/profile.d/modules.sh ]; then
 fi
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
 export PATH="/opt/exp_soft/bioinf/nextflow/25.10:${PATH}"
-if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
-    source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+if [ -f "${CNV_VENV_DIR:-$PWD/test_env}/bin/activate" ]; then
+    source ${CNV_VENV_DIR:-$PWD/test_env}/bin/activate
 fi
 
 export NXF_OPTS="-Xms4g -Xmx16g -Djdk.lang.Process.launchMechanism=VFORK"
-export NXF_APPTAINER_CACHEDIR="/spaces/ywolberg/nxf_cache"
-export NXF_SINGULARITY_CACHEDIR="/spaces/ywolberg/nxf_cache"
+export NXF_APPTAINER_CACHEDIR="/path/to/workspace/nxf_cache"
+export NXF_SINGULARITY_CACHEDIR="/path/to/workspace/nxf_cache"
 export NXF_ANSI_LOG=false
 
 # 1. Prepare manifest, sex info, and GRCh38 truthset BED
@@ -94,10 +94,10 @@ if [ "${EXISTING_BAMS}" -lt 20 ]; then
     echo "Aligning CEU FASTQs to GRCh38 BAMs (${EXISTING_BAMS}/20 currently present)..."
     nextflow run "${WORKSPACE_DIR}/main.nf" \
         -profile "wits,medium" \
-        -c "/spaces/ywolberg/1kgp_work/1kgp_exclude.config" \
+        -c "/path/to/workspace/1kgp_work/1kgp_exclude.config" \
         --workflow fastq_to_bam \
         --input_dir "${DATA_DIR}" \
-        --ref "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa" \
+        --ref "/path/to/references/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa" \
         --probes "${TARGET_BED}" \
         --outdir "${OUTPUT_DIR}" \
         -w "${WORKDIR}/align" \
@@ -118,7 +118,7 @@ echo "Compiled CEU BAM samplesheet ($(($(wc -l < "${BAM_SAMPLESHEET}") - 1)) BAM
 echo "Launching CNV-Caller-Combiner (balanced + truvari) for 20 CEU control exomes..."
 nextflow run "${WORKSPACE_DIR}/main.nf" \
     -profile "wits,medium,balanced" \
-    -c "/spaces/ywolberg/1kgp_work/1kgp_exclude.config" \
+    -c "/path/to/workspace/1kgp_work/1kgp_exclude.config" \
     -params-file "${PARAMS_FILE}" \
     --workflow local \
     --merger_mode truvari \

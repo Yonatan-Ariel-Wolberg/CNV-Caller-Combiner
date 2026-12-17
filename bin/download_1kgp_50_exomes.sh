@@ -15,13 +15,16 @@
 #              - Guaranteed 50/50 presence in the Sudmant et al. 2015 SV truthset.
 # USAGE: ./bin/download_1kgp_50_exomes.sh [DEST_DIR]
 # ==============================================================================
+# Abort immediately on command failures, unset variables, or broken pipelines.
 set -euo pipefail
 
-DEST_DIR="${1:-/spaces/ywolberg/1kgp_exomes_fastq}"
+# Resolve destination directory, optional BAM invalidation target, and script directory.
+DEST_DIR="${1:-/path/to/workspace/1kgp_exomes_fastq}"
 INVALIDATE_BAMS_DIR="${2:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "${DEST_DIR}"
 
+# Define EBI 1000 Genomes Phase 3 index URL and local manifest output paths.
 INDEX_URL="http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/phase3/20130502.phase3.sequence.index"
 LOCAL_INDEX="${DEST_DIR}/20130502.phase3.sequence.index"
 MANIFEST="${DEST_DIR}/sample_fastq_manifest.tsv"
@@ -35,7 +38,7 @@ echo "  Platform: Illumina HiSeq 2000 | Chemistry: Agilent SureSelect v2"
 echo "  Target Output Directory: ${DEST_DIR}"
 echo "======================================================================"
 
-# Step 1: Ensure sequence index is present
+# Step 1: Download the 1KGP Phase 3 sequence index once and reuse it on reruns.
 if [ ! -f "${LOCAL_INDEX}" ] || [ ! -s "${LOCAL_INDEX}" ]; then
     echo "[Phase 1/4] Downloading 1KGP Phase 3 sequence index (64MB)..."
     curl -sSL --retry 3 "${INDEX_URL}" -o "${LOCAL_INDEX}"
@@ -43,24 +46,28 @@ else
     echo "[Phase 1/4] Using existing local sequence index: ${LOCAL_INDEX}"
 fi
 
-# Step 2: Build exact 100-exome manifests strictly filtered for Broad Institute / Illumina
-#         collecting ALL paired SRR runs per sample (avoids single-lane truncation on split exomes)
+# Step 2: Build exact 100-exome manifests strictly filtered for Broad Institute / Illumina,
+#         collecting ALL paired SRR runs per sample (avoids single-lane truncation on split exomes).
 echo "[Phase 2/4] Resolving 20 samples per African population (BI / Illumina, all paired runs)..."
 python3 - <<EOF
 import collections
 
+# Bind Bash-resolved paths for the local sequence index and output manifests.
 index_file = "${LOCAL_INDEX}"
 manifest_file = "${MANIFEST}"
 runs_manifest_file = "${RUNS_MANIFEST}"
 
+# Restrict selection to five sub-Saharan African 1KGP populations for cross-population validation.
 target_pops = ['YRI', 'LWK', 'GWD', 'MSL', 'ESN']
 base_url = "http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/phase3/"
 
+# Group eligible paired sequencing runs by population and sample ID while indexing MD5 sums.
 samples_by_pop = {pop: collections.defaultdict(list) for pop in target_pops}
 seen_pairs = set()
 md5_dict = {}
 
 with open(index_file, 'r') as f:
+    # Resolve column offsets dynamically from the header so schema shifts fail loudly.
     hdr = f.readline().strip().split('\t')
     s_idx = hdr.index('SAMPLE_NAME')
     p_idx = hdr.index('POPULATION')
@@ -91,6 +98,7 @@ with open(index_file, 'r') as f:
         run = row[r_idx]
         md5 = row[md5_idx]
 
+        # Record MD5 checksums for every FASTQ entry so R2 checksums resolve after R1 rows.
         md5_dict[f1] = md5
 
         # Strict Broad Institute + Illumina + Exome filter (collect ALL runs per sample)
@@ -111,12 +119,14 @@ with open(index_file, 'r') as f:
                     'r2': f2,
                 })
 
+# Deterministically pick the first 20 sorted samples per population with runs sorted by SRR ID.
 selected_samples = []
 for pop in target_pops:
     avail = sorted(list(samples_by_pop[pop].keys()))
     for s in avail[:20]:
         selected_samples.append((s, sorted(samples_by_pop[pop][s], key=lambda d: d['run'])))
 
+# Write both the per-sample summary manifest and the expanded per-run download manifest.
 total_runs = 0
 with open(manifest_file, 'w') as out, open(runs_manifest_file, 'w') as rout:
     out.write(
@@ -128,6 +138,7 @@ with open(manifest_file, 'w') as out, open(runs_manifest_file, 'w') as rout:
         "FastqR1_RelPath\tFastqR2_RelPath\tFastqR1_MD5\tFastqR2_MD5\n"
     )
     for sample, runs in selected_samples:
+        # Use the highest-base-count lane as the representative entry in the sample summary table.
         rep = max(runs, key=lambda d: d['base_count'])
         tot_bc = sum(d['base_count'] for d in runs)
         all_ids = ",".join(d['run'] for d in runs)
@@ -136,6 +147,7 @@ with open(manifest_file, 'w') as out, open(runs_manifest_file, 'w') as rout:
             f"{base_url}{rep['r1']}\t{base_url}{rep['r2']}\t{md5_dict.get(rep['r1'], '')}\t"
             f"{len(runs)}\t{tot_bc}\t{all_ids}\n"
         )
+        # Emit every individual SRR lane so downstream S3 sync concatenates complete exomes.
         for d in runs:
             total_runs += 1
             rout.write(
@@ -147,15 +159,17 @@ with open(manifest_file, 'w') as out, open(runs_manifest_file, 'w') as rout:
 print(f"  Successfully compiled manifests for {len(selected_samples)} harmonized samples ({total_runs} total runs): {manifest_file} & {runs_manifest_file}")
 EOF
 
+# Confirm how many harmonised samples were written (excluding the header line).
 TOTAL_FOUND=$(awk 'NR>1' "${MANIFEST}" | wc -l)
 echo "  Manifest validation: ${TOTAL_FOUND}/100 harmonized Broad Institute samples ready."
 
-# Step 3: Ensure Orthogonal CNV Truthset (Sudmant et al. 2015) is present
+# Step 3: Fetch the orthogonal Sudmant et al. 2015 Phase 3 SV truthset VCF and tabix index.
 echo "[Phase 3/4] Ensuring Sudmant et al. 2015 Phase 3 SV/CNV truthset is present..."
 TRUTHSET_VCF="${TRUTHSET_DIR}/ALL.wgs.mergedSV.v8.20130502.svs.genotypes.vcf.gz"
 TRUTHSET_TBI="${TRUTHSET_VCF}.tbi"
 TRUTHSET_URL="http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/phase3/integrated_sv_map/ALL.wgs.mergedSV.v8.20130502.svs.genotypes.vcf.gz"
 
+# Resume partial downloads with curl -C - when the truthset VCF is missing or zero bytes.
 if [ ! -f "${TRUTHSET_VCF}" ] || [ ! -s "${TRUTHSET_VCF}" ]; then
     echo "  Downloading SV truthset VCF..."
     curl -C - -sS --retry 3 "${TRUTHSET_URL}" -o "${TRUTHSET_VCF}"
@@ -164,12 +178,13 @@ else
     echo "  Truthset VCF verified: ${TRUTHSET_VCF}"
 fi
 
-# Step 4: Parallel AWS S3 download, MD5/gzip audit, and lossless multi-run concatenation
+# Step 4: Tee progress logs and invoke the parallel AWS S3 multi-run downloader/concatenator.
 echo "[Phase 4/4] Commencing parallel AWS S3 multi-run FASTQ sync into ${DEST_DIR}..."
 mkdir -p "${DEST_DIR}/logs"
 DOWNLOAD_LOG="${DEST_DIR}/logs/download_progress.log"
 exec > >(tee -a "${DOWNLOAD_LOG}") 2>&1
 
+# Pass an optional BAM invalidation directory when replacing previously truncated single-lane BAMs.
 SYNC_ARGS=(
     --runs-manifest "${RUNS_MANIFEST}"
     --dest-dir "${DEST_DIR}"

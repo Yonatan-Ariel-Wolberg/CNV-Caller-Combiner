@@ -11,9 +11,9 @@ nextflow.enable.dsl=2
 // =============================================================================
 
 params.samplesheet_bams = ""
-params.ref              = "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa"
-params.fai              = "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa.fai"
-params.dict             = "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.dict"
+params.ref              = "/path/to/references/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa"
+params.fai              = "/path/to/references/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa.fai"
+params.dict             = "/path/to/references/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.dict"
 params.target_bed       = null
 params.pass_percent     = 90
 params.workflow         = "local"

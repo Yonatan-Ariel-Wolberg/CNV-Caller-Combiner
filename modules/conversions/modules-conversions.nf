@@ -43,6 +43,7 @@ process CONVERT_CRAM_TO_BAM_VERIFIED {
 
     script:
     """
+    # Run 40-point verified CRAM -> coordinate-sorted BAM + BAI decompression
     bash ${projectDir}/bin/convert_cram_to_bam_verified.sh \\
         ${cram} \\
         ${fasta} \\
@@ -68,8 +69,10 @@ process CONVERT_CRAM_TO_TARGET_PADDED_BAM {
     tuple val(sample_id), path("${sample_id}.target_padded.bam"), path("${sample_id}.target_padded.bam.bai"), emit: bam_and_index
 
     script:
+    // Resolve symmetric exon flank padding (default 250 bp) for target-sliced BAM extraction
     def pad = params.get('padding_bp', 250)
     """
+    # Slice CRAM strictly to padded capture regions with header, EOF, and index checks
     bash ${projectDir}/bin/convert_cram_to_target_padded_bam.sh \\
         ${cram} \\
         ${fasta} \\
@@ -96,6 +99,7 @@ process CONVERT_BAM_TO_CRAM_VERIFIED {
 
     script:
     """
+    # Encode BAM into reference-compressed CRAM + CRAI and assert flagstat/read-count parity
     bash ${projectDir}/bin/convert_bam_to_cram_verified.sh \\
         ${bam} \\
         ${fasta} \\
@@ -109,6 +113,10 @@ process CONVERT_BAM_TO_CRAM_VERIFIED {
     """
 }
 
+/**
+ * Subworkflow wrapper dispatching verified CRAM -> BAM decompression across a cohort channel
+ * of `[sample_id, cram, crai]` tuples against a shared GRCh38 reference FASTA and `.fai`.
+ */
 workflow RUN_CRAM_TO_BAM_CONVERSION {
     take:
     cram_pairs_ch   // tuple val(sample_id), path(cram), path(crai)
@@ -122,6 +130,10 @@ workflow RUN_CRAM_TO_BAM_CONVERSION {
     bams = CONVERT_CRAM_TO_BAM_VERIFIED.out.bam_and_index
 }
 
+/**
+ * Subworkflow wrapper dispatching verified BAM -> CRAM reference compression across a cohort
+ * channel of `[sample_id, bam, bai]` tuples for archival storage or ICAv2 DRAGEN staging.
+ */
 workflow RUN_BAM_TO_CRAM_CONVERSION {
     take:
     bam_pairs_ch    // tuple val(sample_id), path(bam), path(bai)
@@ -135,6 +147,10 @@ workflow RUN_BAM_TO_CRAM_CONVERSION {
     crams = CONVERT_BAM_TO_CRAM_VERIFIED.out.cram_and_index
 }
 
+/**
+ * Subworkflow wrapper converting CRAM alignments into target-padded exonic BAMs (+/- padding_bp)
+ * for reduced I/O on strictly on-target callers (never routed to CNVkit antitarget bins).
+ */
 workflow RUN_CRAM_TO_TARGET_PADDED_BAM_CONVERSION {
     take:
     cram_pairs_ch   // tuple val(sample_id), path(cram), path(crai)
@@ -166,6 +182,7 @@ process CONVERT_SAM_TO_BAM_VERIFIED {
 
     script:
     """
+    # Coordinate-sort SAM into BGZF-compressed BAM + BAI and verify record-count parity
     bash ${projectDir}/bin/convert_sam_to_bam_verified.sh \\
         ${sam} \\
         ${sample_id}.bam \\
@@ -189,6 +206,7 @@ process CONVERT_SAM_TO_CRAM_VERIFIED {
 
     script:
     """
+    # Sort and compress SAM into reference-encoded CRAM + CRAI with forensic verification
     bash ${projectDir}/bin/convert_sam_to_cram_verified.sh \\
         ${sam} \\
         ${fasta} \\
@@ -211,6 +229,7 @@ process CONVERT_BAM_TO_SAM_VERIFIED {
 
     script:
     """
+    # Decode BAM to plain-text SAM and verify header and read-count conservation
     bash ${projectDir}/bin/convert_bam_to_sam_verified.sh \\
         ${bam} \\
         ${sample_id}.sam \\
@@ -234,6 +253,7 @@ process CONVERT_CRAM_TO_SAM_VERIFIED {
 
     script:
     """
+    # Decode reference-compressed CRAM into uncompressed SAM with alignment count checks
     bash ${projectDir}/bin/convert_cram_to_sam_verified.sh \\
         ${cram} \\
         ${fasta} \\
@@ -256,6 +276,7 @@ process CONVERT_BAM_TO_FASTQ_VERIFIED {
 
     script:
     """
+    # Collate mates and extract read-count verified paired R1/R2 gzipped FASTQs from BAM
     bash ${projectDir}/bin/convert_bam_to_fastq_verified.sh \\
         ${bam} \\
         ${sample_id}_1.fastq.gz \\
@@ -285,6 +306,7 @@ process CONVERT_CRAM_TO_FASTQ_VERIFIED {
 
     script:
     """
+    # Decode CRAM via reference FASTA, collate mates, and emit read-count verified R1/R2 FASTQs
     bash ${projectDir}/bin/convert_cram_to_fastq_verified.sh \\
         ${cram} \\
         ${fasta} \\
@@ -313,6 +335,7 @@ process CONVERT_SAM_TO_FASTQ_VERIFIED {
 
     script:
     """
+    # Collate paired reads from SAM and verify zero read loss across R1/R2 FASTQ outputs
     bash ${projectDir}/bin/convert_sam_to_fastq_verified.sh \\
         ${sam} \\
         ${sample_id}_1.fastq.gz \\
@@ -341,6 +364,7 @@ process ALIGN_FASTQ_TO_SAM_VERIFIED {
 
     script:
     """
+    # Run BWA-MEM paired-end alignment to SAM with @RG tagging and FASTQ QC JSON emission
     bash ${projectDir}/bin/align_fastq_to_sam_verified.sh \\
         ${sample_id} \\
         ${r1} \\
@@ -368,8 +392,10 @@ process ALIGN_FASTQ_TO_BAM_VERIFIED {
     path "${sample_id}.bam.fastq_qc.json", emit: fastq_qc, optional: true
 
     script:
+    // Forward optional capture target BED for on-target depth QC during alignment verification
     def target_bed_opt = params.get('probes', params.get('probes_bed', params.get('targets', '')))
     """
+    # Align R1/R2 FASTQs via BWA-MEM, mark duplicates, coordinate-sort, index, and verify BAM
     bash ${projectDir}/bin/align_fastq_to_bam_verified.sh \\
         ${sample_id} \\
         ${r1} \\
@@ -398,8 +424,10 @@ process ALIGN_FASTQ_TO_CRAM_VERIFIED {
     path "${sample_id}.cram.fastq_qc.json", emit: fastq_qc, optional: true
 
     script:
+    // Forward optional capture target BED for on-target alignment QC verification
     def target_bed_opt = params.get('probes', params.get('probes_bed', params.get('targets', '')))
     """
+    # Align R1/R2 FASTQs via BWA-MEM directly to verified reference-compressed CRAM + CRAI
     bash ${projectDir}/bin/align_fastq_to_cram_verified.sh \\
         ${sample_id} \\
         ${r1} \\
@@ -411,6 +439,10 @@ process ALIGN_FASTQ_TO_CRAM_VERIFIED {
     """
 }
 
+/**
+ * Subworkflow wrapper aligning paired-end FASTQ inputs `[sample_id, r1, r2]` to
+ * coordinate-sorted, duplicate-marked, forensically verified GRCh38 BAM + BAI pairs.
+ */
 workflow RUN_FASTQ_TO_BAM_ALIGNMENT {
     take:
     fastq_pairs_ch
@@ -424,6 +456,10 @@ workflow RUN_FASTQ_TO_BAM_ALIGNMENT {
     bams = ALIGN_FASTQ_TO_BAM_VERIFIED.out.bam_and_index
 }
 
+/**
+ * Subworkflow wrapper aligning paired-end FASTQ inputs `[sample_id, r1, r2]` to
+ * coordinate-sorted, duplicate-marked, forensically verified GRCh38 CRAM + CRAI pairs.
+ */
 workflow RUN_FASTQ_TO_CRAM_ALIGNMENT {
     take:
     fastq_pairs_ch
@@ -437,6 +473,10 @@ workflow RUN_FASTQ_TO_CRAM_ALIGNMENT {
     crams = ALIGN_FASTQ_TO_CRAM_VERIFIED.out.cram_and_index
 }
 
+/**
+ * Subworkflow wrapper extracting read-count verified R1/R2 gzipped FASTQ pairs from
+ * BAM alignments (reused by standalone `--workflow bam_to_fastq` and pangenome realignment).
+ */
 workflow RUN_BAM_TO_FASTQ_EXTRACTION {
     take:
     bam_pairs_ch
@@ -448,6 +488,10 @@ workflow RUN_BAM_TO_FASTQ_EXTRACTION {
     fastqs = CONVERT_BAM_TO_FASTQ_VERIFIED.out.fastq_pair
 }
 
+/**
+ * Subworkflow wrapper extracting read-count verified R1/R2 gzipped FASTQ pairs from
+ * reference-compressed CRAM alignments against a shared GRCh38 FASTA and `.fai`.
+ */
 workflow RUN_CRAM_TO_FASTQ_EXTRACTION {
     take:
     cram_pairs_ch
@@ -484,9 +528,11 @@ process ALIGN_FASTQ_TO_BAM_SANGER_VERIFIED {
     path "${sample_id}.bam.markdup_metrics.txt", emit: markdup_metrics, optional: true
 
     script:
+    // Resolve optional capture BED and PhiX174 decontamination reference FASTA
     def target_bed_opt = params.get('probes', params.get('probes_bed', params.get('targets', '')))
     def phix_ref_opt = params.get('phix_fasta', "${projectDir}/data/references/phix/phix174.fa")
     """
+    # Execute Sanger-protocol fastp trimming, PhiX174 removal, BWA-MEM, and markdup to BAM
     bash ${projectDir}/bin/align_fastq_to_bam_sanger_verified.sh \\
         ${sample_id} \\
         ${r1} \\
@@ -517,9 +563,11 @@ process ALIGN_FASTQ_TO_CRAM_SANGER_VERIFIED {
     path "${sample_id}.cram.fastp.json", emit: fastp_json, optional: true
 
     script:
+    // Resolve optional capture BED and PhiX174 decontamination reference FASTA
     def target_bed_opt = params.get('probes', params.get('probes_bed', params.get('targets', '')))
     def phix_ref_opt = params.get('phix_fasta', "${projectDir}/data/references/phix/phix174.fa")
     """
+    # Execute Sanger-protocol fastp trimming, PhiX174 removal, BWA-MEM, and markdup to CRAM
     bash ${projectDir}/bin/align_fastq_to_cram_sanger_verified.sh \\
         ${sample_id} \\
         ${r1} \\
@@ -532,6 +580,10 @@ process ALIGN_FASTQ_TO_CRAM_SANGER_VERIFIED {
     """
 }
 
+/**
+ * Legacy-compatible subworkflow wrapper running the Sanger fastp + PhiX174 + BWA-MEM
+ * alignment protocol into verified coordinate-sorted BAM + BAI outputs.
+ */
 workflow RUN_FASTQ_TO_BAM_SANGER_ALIGNMENT {
     take:
     fastq_pairs_ch
@@ -545,6 +597,10 @@ workflow RUN_FASTQ_TO_BAM_SANGER_ALIGNMENT {
     bams = ALIGN_FASTQ_TO_BAM_SANGER_VERIFIED.out.bam_and_index
 }
 
+/**
+ * Legacy-compatible subworkflow wrapper running the Sanger fastp + PhiX174 + BWA-MEM
+ * alignment protocol into verified reference-compressed CRAM + CRAI outputs.
+ */
 workflow RUN_FASTQ_TO_CRAM_SANGER_ALIGNMENT {
     take:
     fastq_pairs_ch
@@ -572,6 +628,7 @@ process DOWNLOAD_1KGP_FASTQS {
 
     script:
     """
+    # Fetch paired 1KGP exome FASTQ files from public S3/ENA mirrors with integrity checks
     bash ${projectDir}/bin/download_sample_fastqs_s3.sh \\
         "${sample_id}" \\
         "${run_accession}" \\
@@ -582,6 +639,10 @@ process DOWNLOAD_1KGP_FASTQS {
     """
 }
 
+/**
+ * Subworkflow wrapper acquiring paired-end 1000 Genomes Project (1KGP) exome FASTQs
+ * from manifest rows `[sample_id, run_accession, r1_url, r2_url]` prior to alignment.
+ */
 workflow RUN_1KGP_FASTQ_ACQUISITION {
     take:
     manifest_ch

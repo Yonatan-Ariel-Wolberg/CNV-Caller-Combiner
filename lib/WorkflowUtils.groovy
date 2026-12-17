@@ -242,7 +242,7 @@ Key Options (full schema in nextflow_schema.json):
     --callers <list>                  Subset of callers (e.g. canoes,cnvkit,exomedepth,gcnv) or --skip_<caller>
     --prebuilt_caller_vcfs <dir>      Reuse existing Stage 4 raw caller VCFs (out_CANOES..out_XHMM) & run Stages 5-20
     --merger <truvari|survivor>       Consensus SV merger [default: truvari]
-    --ml_pathway <B|A>                Pathway B (ML -> IAF, default) or Pathway A (IAF -> ML)
+    --ml_pathway <catboost|iaf|B|A>   Pathway CatBoost (ML -> IAF, default) or Pathway IAF (IAF -> ML)
     --catboost_pretrained_model <cbm> Pre-trained CatBoost model for zero-truth diagnostic inference
     --run_seenv / --run_igv           Enable Stage 19 SeeNV PNGs / Stage 20 offline IGV HTML reports
     --max_cpus / --max_memory / --max_time  Per-task ceilings [default: 32 / 120.GB / 72.h]

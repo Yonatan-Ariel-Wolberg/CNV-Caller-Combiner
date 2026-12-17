@@ -36,27 +36,31 @@ from typing import Any
 # ---------------------------------------------------------------------------
 # Authoritative Cohort & File Configurations (Read-Only Inputs)
 # ---------------------------------------------------------------------------
+# Map each benchmark cohort to its raw VCF tree, capture baits, truth BED, and kinship clusters.
 COHORTS: dict[str, dict[str, Any]] = {
+    # DDD-UK discovery cohort using Agilent/Sanger capture baits and EGAF->EGAN ID translation.
     "DDD-UK": {
-        "vcf_base": Path("/spaces/ywolberg/asymmetric-penalised-12-suites-90samples/control/high_prec_truvari"),
-        "probes_bed": Path("/dataG/ddd/data/resources/canoes/probes_sanger.bed"),
-        "truth_bed": Path("/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/hg38-ddduk-ega-cnv-truthset.bed"),
-        "sample_map": Path("/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/DDDUK-MAP/EGAF-EGAN-ddduk.map"),
+        "vcf_base": Path("/path/to/workspace/asymmetric-penalised-12-suites-90samples/control/high_prec_truvari"),
+        "probes_bed": Path("/path/to/references/ddd/data/resources/canoes/probes_sanger.bed"),
+        "truth_bed": Path("/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/hg38-ddduk-ega-cnv-truthset.bed"),
+        "sample_map": Path("/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/DDDUK-MAP/EGAF-EGAN-ddduk.map"),
         "eval_mode": "truth_carriers_and_full",
         "family_groups": {},
     },
+    # 1KGP-EUR Broad CEU negative-shift control cohort captured on Agilent SureSelect v2.
     "1KGP-EUR": {
-        "vcf_base": Path("/spaces/ywolberg/1kgp_eur_control_results/cnv_calling"),
-        "probes_bed": Path("/spaces/ywolberg/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed"),
-        "truth_bed": Path("/spaces/ywolberg/1kgp_eur_control_fastq/truthset/1kgp-20-ceu-exome-cnv-truthset.hg38.bed"),
+        "vcf_base": Path("/path/to/workspace/1kgp_eur_control_results/cnv_calling"),
+        "probes_bed": Path("/path/to/workspace/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed"),
+        "truth_bed": Path("/path/to/workspace/1kgp_eur_control_fastq/truthset/1kgp-20-ceu-exome-cnv-truthset.hg38.bed"),
         "sample_map": None,
         "eval_mode": "all_samples",
         "family_groups": {},
     },
+    # 1KGP-AFR multi-population transfer cohort with explicit related pairs grouped into shared CV folds.
     "1KGP-AFR": {
-        "vcf_base": Path("/spaces/ywolberg/1kgp_transferability_results/cnv_calling"),
-        "probes_bed": Path("/spaces/ywolberg/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed"),
-        "truth_bed": Path("/spaces/ywolberg/1kgp_exomes_fastq/truthset/1kgp-100-exome-cnv-truthset.hg38.bed"),
+        "vcf_base": Path("/path/to/workspace/1kgp_transferability_results/cnv_calling"),
+        "probes_bed": Path("/path/to/workspace/1kgp_exomes_fastq/20130108.exome.targets.hg38.merged.bed"),
+        "truth_bed": Path("/path/to/workspace/1kgp_exomes_fastq/truthset/1kgp-100-exome-cnv-truthset.hg38.bed"),
         "sample_map": None,
         "eval_mode": "all_samples",
         "family_groups": {
@@ -68,6 +72,7 @@ COHORTS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Canonical six local exome CNV callers mapped to their output directories and raw VCF filename tags.
 CALLERS: list[tuple[str, str, str]] = [
     ("CANOES", "out_CANOES", "canoes"),
     ("CLAMMS", "out_CLAMMS", "clamms"),
@@ -79,54 +84,63 @@ CALLERS: list[tuple[str, str, str]] = [
 
 # Continuous threshold spectra & literature preset anchors per caller metric
 SWEEP_SPECS: dict[str, dict[str, Any]] = {
+    # CANOES: Phred-scaled HMM event quality score (Q_SOME, bounded 0-99).
     "CANOES:Q_SOME": {
         "caller": "CANOES",
         "metric": "Q_SOME",
         "grid": [0, 10, 20, 30, 40, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 98, 99],
         "presets": {"max_sensitivity": 50, "balanced": 65, "high_precision": 80},
     },
+    # CLAMMS primary score: event-level Q_SOME gated on a finite boundary score Q_EXACT >= -1.0.
     "CLAMMS:Q_SOME": {
         "caller": "CLAMMS",
         "metric": "Q_SOME (Q_EXACT finite >= -1.0)",
         "grid": [0, 10, 20, 30, 40, 50, 75, 100, 150, 200, 300, 400, 500, 750, 900, 999],
         "presets": {"max_sensitivity": 30, "balanced": 50, "high_precision": 100},
     },
+    # CLAMMS secondary score: exact breakpoint boundary quality evaluated at Q_SOME >= 50.
     "CLAMMS:Q_EXACT": {
         "caller": "CLAMMS",
         "metric": "Q_EXACT (at Q_SOME >= 50)",
         "grid": [-2.0, -1.0, -0.5, -0.2, 0.0, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0],
         "presets": {"max_sensitivity": -1.0, "balanced": 0.0, "high_precision": 0.5},
     },
+    # CNVkit support metric: minimum number of target bins spanning each segmented CNV call.
     "CNVkit:PROBES": {
         "caller": "CNVkit",
         "metric": "PROBES (min bin count)",
         "grid": [1, 2, 3, 4, 5, 7, 10, 15, 20, 30, 50, 100],
         "presets": {"max_sensitivity": 2, "balanced": 3, "high_precision": 5},
     },
+    # CNVkit amplitude metric: absolute log2 copy-ratio shift anchored at the 0.50 diploid step.
     "CNVkit:ABS_LOG2": {
         "caller": "CNVkit",
         "metric": "|FOLD_CHANGE_LOG| (|log2|)",
         "grid": [0.0, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.60, 0.70, 0.80, 1.00],
         "presets": {"balanced_norm_anchor": 0.50},
     },
+    # ExomeDepth: Beta-Binomial log10 Bayes Factor quantifying CNV over diploid null likelihood.
     "ExomeDepth:BF": {
         "caller": "ExomeDepth",
         "metric": "BF (log10 Bayes Factor)",
         "grid": [0, 1, 2, 3, 5, 7.5, 10, 15, 20, 25, 30, 40, 50, 75, 100, 150, 200, 300, 500],
         "presets": {"max_sensitivity": 5, "balanced": 10, "high_precision": 30},
     },
+    # GATK-gCNV raw score: unadjusted posterior Phred quality (QS) across deletion/duplication calls.
     "GATK-gCNV:QS": {
         "caller": "GATK-gCNV",
         "metric": "QS (raw posterior quality)",
         "grid": [0, 10, 20, 30, 50, 75, 100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000],
         "presets": {"max_sensitivity_del": 50, "balanced_del": 100, "high_precision": 400},
     },
+    # GATK-gCNV size-adjusted score: normalised quality rescaled by piecewise target-count anchor T_GATK(NP).
     "GATK-gCNV:QUAL_NORM": {
         "caller": "GATK-gCNV",
         "metric": "100*QS/T_GATK(NP) (probe-adjusted)",
         "grid": [0, 10, 20, 30, 50, 75, 100, 150, 200, 300, 400, 500, 750, 1000],
         "presets": {"balanced_anchor": 100},
     },
+    # XHMM: PCA-denoised HMM Phred event quality score (SQ, bounded 0-99).
     "XHMM:SQ": {
         "caller": "XHMM",
         "metric": "SQ (Phred CNV quality)",
@@ -137,6 +151,8 @@ SWEEP_SPECS: dict[str, dict[str, Any]] = {
 
 
 def norm_chrom(c: str) -> str:
+    """Normalise chromosome names to UCSC chr-prefixed form for uniform BED/VCF matching."""
+    # Trim surrounding whitespace and prepend 'chr' when bare Ensembl contigs are encountered.
     c = c.strip()
     return c if c.startswith("chr") else f"chr{c}"
 
@@ -145,11 +161,14 @@ def load_probes(probes_bed: Path) -> tuple[dict[str, tuple[list[int], list[int],
     """Load probe intervals indexed globally 0..N-1; return per-chrom (starts, ends, global_ids) sorted by start."""
     by_chr: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
     gid = 0
+    # Parse capture bait coordinates and assign a globally unique sequential probe ID.
     with probes_bed.open("r", encoding="utf-8") as fh:
         for line in fh:
+            # Skip blank lines and standard UCSC BED header/track directives.
             if not line.strip() or line.startswith(("#", "track", "browser")):
                 continue
             parts = line.rstrip("\n").split("\t")
+            # Fall back to arbitrary whitespace splitting for space-delimited target BEDs.
             if len(parts) < 3:
                 parts = line.split()
             chrom = norm_chrom(parts[0])
@@ -157,6 +176,7 @@ def load_probes(probes_bed: Path) -> tuple[dict[str, tuple[list[int], list[int],
             by_chr[chrom].append((st, en, gid))
             gid += 1
 
+    # Store per-chromosome sorted parallel arrays for fast bisect overlap queries.
     indexed: dict[str, tuple[list[int], list[int], list[int]]] = {}
     for ch, items in by_chr.items():
         items.sort()
@@ -171,6 +191,7 @@ def overlap_probes(
     end: int,
 ) -> list[int]:
     """Return global probe IDs overlapping half-open [start0, end)."""
+    # Return immediately when the query contig carries no capture baits.
     entry = probes_by_chr.get(chrom)
     if entry is None:
         return []
@@ -183,6 +204,7 @@ def overlap_probes(
         k -= 1
     out: list[int] = []
     n = len(starts)
+    # Sweep forward while probe starts remain strictly below the query interval end.
     while k < n and starts[k] < end:
         if ends[k] > start0:
             out.append(gids[k])
@@ -191,8 +213,11 @@ def overlap_probes(
 
 
 def load_sample_map(map_path: Path | None) -> dict[str, str]:
+    """Load an optional two-column sample ID translation map (raw accession -> canonical ID)."""
+    # Return an identity-free empty mapping when a cohort already uses canonical sample IDs.
     if map_path is None or not map_path.is_file():
         return {}
+    # Read raw-to-canonical accession pairs line by line, skipping short or empty lines.
     mp: dict[str, str] = {}
     for line in map_path.read_text(encoding="utf-8").splitlines():
         parts = line.strip().split()
@@ -213,6 +238,7 @@ def load_truth(
     """
     truth_probes: dict[str, dict[str, set[int]]] = defaultdict(lambda: {"DEL": set(), "DUP": set()})
     truth_variants: list[dict[str, Any]] = []
+    # Parse gold-standard BED records and keep only DEL/DUP truth events hitting >= 1 capture probe.
     with truth_bed.open("r", encoding="utf-8") as fh:
         for line in fh:
             if not line.strip() or line.startswith(("#", "track", "browser")):
@@ -222,6 +248,7 @@ def load_truth(
                 parts = line.split()
             chrom = norm_chrom(parts[0])
             st, en = int(parts[1]), int(parts[2])
+            # Canonicalise truth polarity labels and ignore non-DEL/DUP structural events.
             pol = parts[3].strip().upper()
             if "DEL" in pol:
                 pol = "DEL"
@@ -229,9 +256,11 @@ def load_truth(
                 pol = "DUP"
             else:
                 continue
+            # Restrict truth loading to samples actually present in the evaluated VCF cohort.
             samp = parts[4].strip()
             if valid_samples and samp not in valid_samples:
                 continue
+            # Project each truth CNV onto the exome bait space; unbaited intergenic events are excluded.
             ov = overlap_probes(probes_by_chr, chrom, st, en)
             if ov:
                 truth_probes[samp][pol].update(ov)
@@ -247,8 +276,11 @@ def load_truth(
 
 
 def safe_float(val: str) -> float | None:
+    """Parse a finite float from a VCF field token, returning None for missing, NaN, or Inf values."""
+    # Reject canonical missing/NA placeholders before attempting floating-point coercion.
     if val in (".", "", "NA", "NaN", "nan", "NAN", "None"):
         return None
+    # Filter out non-finite IEEE-754 floats so downstream comparisons never propagate NaN.
     try:
         x = float(val)
         return None if (math.isnan(x) or math.isinf(x)) else x
@@ -257,6 +289,8 @@ def safe_float(val: str) -> float | None:
 
 
 def parse_info(info_str: str) -> dict[str, str]:
+    """Parse a semicolon-delimited VCF INFO string into a key-value dictionary (flags become '1')."""
+    # Split INFO fields once on '=' so values containing '=' remain intact.
     d: dict[str, str] = {}
     for tok in info_str.split(";"):
         if "=" in tok:
@@ -268,12 +302,16 @@ def parse_info(info_str: str) -> dict[str, str]:
 
 
 def parse_fmt(fmt_str: str, samp_str: str) -> dict[str, str]:
+    """Zip colon-delimited VCF FORMAT keys and per-sample values, padding missing entries with '.'."""
+    # Guard against truncated sample fields that omit trailing optional FORMAT subfields.
     keys = fmt_str.split(":")
     vals = samp_str.split(":")
     return {k: vals[i] if i < len(vals) else "." for i, k in enumerate(keys)}
 
 
 def extract_svtype(alt: str, info: dict[str, str]) -> str | None:
+    """Determine canonical DEL or DUP polarity from INFO/SVTYPE or symbolic ALT alleles."""
+    # Prefer explicit INFO/SVTYPE, falling back to symbolic <DEL>/<DUP> ALT alleles.
     svt = info.get("SVTYPE", "").upper()
     if svt in ("DEL", "DUP"):
         return svt
@@ -287,6 +325,7 @@ def extract_svtype(alt: str, info: dict[str, str]) -> str | None:
 def parse_raw_vcf_records(vcf_path: Path, caller: str) -> list[dict[str, Any]]:
     """Parse raw Stage 3 VCF into lightweight call dicts with all caller-native scores."""
     calls: list[dict[str, Any]] = []
+    # Stream gzipped raw VCF rows, skipping header lines and malformed records lacking a sample column.
     with gzip.open(vcf_path, "rt", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if not line or line.startswith("#"):
@@ -299,15 +338,18 @@ def parse_raw_vcf_records(vcf_path: Path, caller: str) -> list[dict[str, Any]]:
             alt = parts[4]
             info = parse_info(parts[7])
             fmt = parse_fmt(parts[8], parts[9])
+            # Restrict benchmarking strictly to copy-number deletions and duplications.
             pol = extract_svtype(alt, info)
             if pol not in ("DEL", "DUP"):
                 continue
+            # Resolve interval END and convert 1-based VCF POS to 0-based half-open start.
             end_s = info.get("END")
             if end_s and end_s.isdigit():
                 end = int(end_s)
             else:
                 svl = safe_float(info.get("SVLEN", ""))
                 end = pos1 + int(abs(svl)) if svl is not None else pos1
+            # Clamp degenerate or inverted intervals to at least a 1 bp span.
             if end < pos1:
                 end = pos1
             start0 = max(0, pos1 - 1)
@@ -320,19 +362,23 @@ def parse_raw_vcf_records(vcf_path: Path, caller: str) -> list[dict[str, Any]]:
                 "svlen": svlen,
                 "pol": pol,
             }
+            # Extract caller-specific native quality metrics matching Stage 4 filtering rules.
             if caller == "CANOES":
                 rec["Q_SOME"] = safe_float(fmt.get("Q_SOME", "."))
             elif caller == "CLAMMS":
                 rec["Q_SOME"] = safe_float(fmt.get("Q_SOME", "."))
                 rec["Q_EXACT"] = safe_float(fmt.get("Q_EXACT", "."))
             elif caller == "CNVkit":
+                # CNVkit stores bin count in INFO/PROBES (or FORMAT/GQ fallback) and copy ratio in FOLD_CHANGE_LOG.
                 rec["PROBES"] = safe_float(info.get("PROBES", fmt.get("GQ", ".")))
                 fcl = safe_float(info.get("FOLD_CHANGE_LOG", "."))
                 rec["ABS_LOG2"] = abs(fcl) if fcl is not None else None
             elif caller == "ExomeDepth":
+                # ExomeDepth Bayes Factor may reside in FORMAT/BF, INFO/BF, or column 6 QUAL.
                 bf = safe_float(fmt.get("BF", info.get("BF", parts[5])))
                 rec["BF"] = bf
             elif caller == "GATK-gCNV":
+                # Compute both raw QS and probe-count-adjusted QUAL_NORM using the piecewise T_GATK(NP) anchor.
                 qs = safe_float(fmt.get("QS", "."))
                 np_v = safe_float(fmt.get("NP", ".")) or 1.0
                 t_gatk = min(400.0, max(50.0, 4.0 * max(1.0, np_v)))
@@ -342,6 +388,7 @@ def parse_raw_vcf_records(vcf_path: Path, caller: str) -> list[dict[str, Any]]:
             elif caller == "XHMM":
                 # Handle multi-allelic comma-separated SQ/EQ/NDQ safely
                 def first_num(s: str) -> float | None:
+                    """Return the maximum finite float across a comma-separated multi-allelic tag."""
                     toks = [safe_float(t) for t in s.split(",")]
                     nums = [t for t in toks if t is not None]
                     return max(nums) if nums else None
@@ -353,8 +400,11 @@ def parse_raw_vcf_records(vcf_path: Path, caller: str) -> list[dict[str, Any]]:
 
 
 def compute_metrics(tp: int, fp: int, fn: int, tn: int) -> dict[str, float]:
+    """Compute probe-level Recall, Precision, F1, F2, MCC, and FPR with float64 overflow protection."""
+    # Guard every ratio against zero denominators on sparse threshold regimes.
     recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    # Compute unweighted F1 and recall-weighted clinical F2 (beta=2) directly from contingency counts.
     f1_d = 2 * tp + fp + fn
     f1 = (2 * tp / f1_d) if f1_d > 0 else 0.0
     f2_d = 5 * tp + 4 * fn + fp
@@ -366,6 +416,7 @@ def compute_metrics(tp: int, fp: int, fn: int, tn: int) -> dict[str, float]:
         mcc = (float(tp) * float(tn) - float(fp) * float(fn)) / (math.sqrt(d1) * math.sqrt(d2) * math.sqrt(d3) * math.sqrt(d4))
     else:
         mcc = 0.0
+    # Round reported rates to four decimal places (six for ultra-low exome FPR).
     return {
         "tp": tp,
         "fp": fp,
@@ -382,6 +433,7 @@ def compute_metrics(tp: int, fp: int, fn: int, tn: int) -> dict[str, float]:
 
 def make_group_folds(samples: list[str], truth_counts: dict[str, int], family_groups: dict[str, str], k: int = 5) -> list[set[str]]:
     """Deterministic stratified group k-fold splitting keeping families intact and balancing truth probes."""
+    # Cluster related samples by family ID (singletons map to their own sample ID).
     grp_to_samps: dict[str, list[str]] = defaultdict(list)
     for s in sorted(samples):
         g = family_groups.get(s, s)
@@ -390,6 +442,7 @@ def make_group_folds(samples: list[str], truth_counts: dict[str, int], family_gr
     groups = sorted(grp_to_samps.items(), key=lambda kv: (-sum(truth_counts.get(s, 0) for s in kv[1]), kv[0]))
     folds: list[set[str]] = [set() for _ in range(k)]
     fold_loads = [0] * k
+    # Assign each family cluster greedily to the currently lightest fold.
     for _, samps in groups:
         best_f = min(range(k), key=lambda i: (fold_loads[i], len(folds[i])))
         folds[best_f].update(samps)
@@ -398,18 +451,23 @@ def make_group_folds(samples: list[str], truth_counts: dict[str, int], family_gr
 
 
 def score_of_call(rec: dict[str, Any], sweep_key: str) -> float | None:
+    """Return the quality score governed by sweep_key for a call, applying conditional companion gates."""
+    # Dispatch single-metric scores directly and enforce coupled gates for two-parameter CLAMMS sweeps.
     if sweep_key == "CANOES:Q_SOME":
         return rec.get("Q_SOME")
+    # CLAMMS Q_SOME sweeps still require a finite Q_EXACT >= -1.0 companion gate.
     if sweep_key == "CLAMMS:Q_SOME":
         qe = rec.get("Q_EXACT")
         if qe is None or qe < -1.0:
             return None
         return rec.get("Q_SOME")
+    # CLAMMS Q_EXACT sweeps are evaluated conditionally at Q_SOME >= 50.
     if sweep_key == "CLAMMS:Q_EXACT":
         qs = rec.get("Q_SOME")
         if qs is None or qs < 50.0:
             return None
         return rec.get("Q_EXACT")
+    # Dispatch CNVkit, ExomeDepth, GATK-gCNV, and XHMM scalar score fields.
     if sweep_key == "CNVkit:PROBES":
         return rec.get("PROBES")
     if sweep_key == "CNVkit:ABS_LOG2":
@@ -426,6 +484,7 @@ def score_of_call(rec: dict[str, Any], sweep_key: str) -> float | None:
 
 
 def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Run full threshold spectrum sweeps, 5-fold OOF optimisation, and ensemble impact analysis for one cohort."""
     print(f"\n[*] Evaluating cohort: {cohort_name} ...")
     probes_by_chr, n_probes = load_probes(cfg["probes_bed"])
     smap = load_sample_map(cfg["sample_map"])
@@ -435,11 +494,13 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
     caller_vcfs: dict[str, dict[str, Path]] = {}
     all_samples_set: set[str] = set()
     for cname, dname, tag in CALLERS:
+        # Support both nested vcfs/ subdirectories and flat caller output folders.
         vdir = vcf_base / dname / "vcfs"
         if not vdir.is_dir():
             vdir = vcf_base / dname
         mp: dict[str, Path] = {}
         for v in sorted(vdir.glob(f"*.raw.{tag}.cnv.vcf.gz")):
+            # Exclude downstream Stage 4 filtered/normalised VCFs so the sweep covers the full raw spectrum.
             if "quality-filtered" in v.name or "quality-normalised" in v.name:
                 continue
             raw_id = v.name.split(f".raw.{tag}.cnv.vcf.gz")[0]
@@ -448,11 +509,13 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
             all_samples_set.add(canonical_id)
         caller_vcfs[cname] = mp
 
+    # Load baited truth CNVs and construct the exact positive/negative probe space (2 polarities per probe).
     truth_probes, truth_variants = load_truth(cfg["truth_bed"], probes_by_chr, all_samples_set)
     truth_carriers = sorted(s for s in all_samples_set if len(truth_probes[s]["DEL"]) + len(truth_probes[s]["DUP"]) > 0)
     eval_samples = truth_carriers if cfg["eval_mode"] == "truth_carriers_and_full" else sorted(all_samples_set)
     eval_set = set(eval_samples)
 
+    # Calculate total positive (P) and negative (N) probe-polarity grid cells across evaluated samples.
     total_truth_probes = sum(len(truth_probes[s]["DEL"]) + len(truth_probes[s]["DUP"]) for s in eval_samples)
     total_grid_evals = len(eval_samples) * n_probes * 2
     total_neg_probes = total_grid_evals - total_truth_probes
@@ -469,14 +532,17 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
     for cname, _, _ in CALLERS:
         for s in eval_samples:
             vp = caller_vcfs[cname].get(s)
+            # Treat missing per-sample raw VCFs as zero calls rather than aborting the cohort sweep.
             if vp is None:
                 parsed_calls[cname][s] = []
                 continue
             recs = parse_raw_vcf_records(vp, cname)
+            # Retain only calls overlapping at least one capture target bait.
             for r in recs:
                 r["probes"] = overlap_probes(probes_by_chr, r["chrom"], r["start0"], r["end"])
             parsed_calls[cname][s] = [r for r in recs if r["probes"]]
 
+    # Build deterministic 5-fold family-grouped cross-validation splits balanced by truth-probe load.
     truth_counts_per_samp = {s: len(truth_probes[s]["DEL"]) + len(truth_probes[s]["DUP"]) for s in eval_samples}
     folds = make_group_folds(eval_samples, truth_counts_per_samp, cfg["family_groups"], k=5)
 
@@ -484,6 +550,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
     oof_best_thresholds_f2: dict[str, list[float]] = {}
     oof_best_thresholds_mcc: dict[str, list[float]] = {}
 
+    # Sweep every caller metric grid and record both full-cohort curves and zero-leakage OOF optima.
     for skey, spec in SWEEP_SPECS.items():
         cname = spec["caller"]
         grid = spec["grid"]
@@ -502,6 +569,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
                 sc = score_of_call(r, skey)
                 if sc is None:
                     continue
+                # Take the maximum score across overlapping calls per (polarity, probe) cell.
                 pol = r["pol"]
                 for pid in r["probes"]:
                     key = (pol, pid)
@@ -509,6 +577,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
                     if prev is None or sc > prev:
                         pmap[key] = sc
             samp_probe_max[s] = pmap
+            # Partition called probes into sorted true-positive and false-positive score arrays for O(log N) queries.
             tp_sc: list[float] = []
             fp_sc: list[float] = []
             t_del = truth_probes[s]["DEL"]
@@ -523,6 +592,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
             tp_scores_by_samp[s] = tp_sc
             fp_scores_by_samp[s] = fp_sc
 
+        # Precompute sorted maximum supporting scores across all baited truth variants.
         for tv in eval_truth_variants:
             pmap = samp_probe_max[tv["sample"]]
             pol = tv["pol"]
@@ -543,6 +613,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
             tot_fp = 0
             stp: dict[str, int] = {}
             sfp: dict[str, int] = {}
+            # Count TP and FP probes passing threshold t via binary search on each sample's sorted score arrays.
             for s in eval_samples:
                 t_arr = tp_scores_by_samp[s]
                 f_arr = fp_scores_by_samp[s]
@@ -554,6 +625,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
                 tot_fp += c_fp
             per_samp_tp_at[t] = stp
             per_samp_fp_at[t] = sfp
+            # Compute cohort-wide probe metrics alongside discrete variant recovery and call burden.
             m = compute_metrics(tot_tp, tot_fp, total_truth_probes - tot_tp, total_neg_probes - tot_fp)
             det_tv = len(tv_max_score) - bisect.bisect_left(tv_max_score, t)
             # Total discrete calls passing threshold
@@ -568,7 +640,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
             m["calls_passing"] = n_calls_pass
             curve.append(m)
 
-        # In-sample peaks
+        # Record in-sample peaks for comparison against out-of-fold selected thresholds.
         best_f2_row = max(curve, key=lambda r: (r["f2"], r["mcc"]))
         best_mcc_row = max(curve, key=lambda r: (r["mcc"], r["f2"]))
 
@@ -578,6 +650,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
         fold_ts_f2: list[float] = []
         fold_ts_mcc: list[float] = []
         for test_fold in folds:
+            # Select optimal F2 and MCC cutoffs strictly on the four training folds.
             train_samps = [s for s in eval_samples if s not in test_fold]
             train_P = sum(truth_counts_per_samp[s] for s in train_samps)
             train_N = len(train_samps) * n_probes * 2 - train_P
@@ -593,11 +666,13 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
                     best_v_mcc, best_t_mcc = tm["mcc"], t
             fold_ts_f2.append(best_t_f2)
             fold_ts_mcc.append(best_t_mcc)
+            # Accumulate held-out test-fold TP/FP counts at the training-selected thresholds.
             oof_tp_f2 += sum(per_samp_tp_at[best_t_f2][s] for s in test_fold)
             oof_fp_f2 += sum(per_samp_fp_at[best_t_f2][s] for s in test_fold)
             oof_tp_mcc += sum(per_samp_tp_at[best_t_mcc][s] for s in test_fold)
             oof_fp_mcc += sum(per_samp_fp_at[best_t_mcc][s] for s in test_fold)
 
+        # Aggregate pooled out-of-fold contingency counts across all five held-out folds.
         oof_f2_metrics = compute_metrics(oof_tp_f2, oof_fp_f2, total_truth_probes - oof_tp_f2, total_neg_probes - oof_fp_f2)
         oof_mcc_metrics = compute_metrics(oof_tp_mcc, oof_fp_mcc, total_truth_probes - oof_tp_mcc, total_neg_probes - oof_fp_mcc)
         oof_best_thresholds_f2[skey] = fold_ts_f2
@@ -610,6 +685,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
             if pval in by_t:
                 preset_rows[pname] = by_t[pval]
 
+        # Package presets, in-sample peaks, OOF fold summaries, and full curve for JSON export.
         sweep_results[skey] = {
             "caller": cname,
             "metric": spec["metric"],
@@ -633,6 +709,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
     # Downstream Multi-Caller Ensemble Impact (Quadrumvirate k>=2 & All-6 k>=2)
     # Compare Literature Presets vs. 5-Fold OOF Data-Driven Per-Caller Thresholds
     # -----------------------------------------------------------------------
+    # Map each caller to its primary Stage 4 filtering metric key.
     PRIMARY_KEYS = {
         "CANOES": "CANOES:Q_SOME",
         "CLAMMS": "CLAMMS:Q_SOME",
@@ -641,6 +718,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
         "GATK-gCNV": "GATK-gCNV:QUAL_NORM",
         "XHMM": "XHMM:SQ",
     }
+    # Define literature-anchored 3-tier filtering presets alongside an unfiltered raw baseline.
     PRESET_CONFIGS: dict[str, dict[str, tuple[str, float]]] = {
         "raw_unfiltered": {c: (PRIMARY_KEYS[c], 0.0) for c in PRIMARY_KEYS},
         "max_sensitivity": {
@@ -674,14 +752,17 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
         caller_subset: list[str],
         k_min: int,
     ) -> dict[str, Any]:
+        """Evaluate an ensemble voting rule across held-out folds using fold-specific per-caller thresholds."""
         tot_tp, tot_fp = 0, 0
         det_tvs = 0
         for f_idx, test_fold in enumerate(folds):
             tmap = thresh_per_fold[f_idx]
             for s in test_fold:
+                # Tally distinct callers voting for each (polarity, probe) after applying fold thresholds.
                 votes: dict[tuple[str, int], int] = defaultdict(int)
                 for cname in caller_subset:
                     skey, thr = tmap[cname]
+                    # Deduplicate overlapping calls from the same caller so each caller casts at most one vote per probe.
                     seen: set[tuple[str, int]] = set()
                     for r in parsed_calls[cname][s]:
                         sc = score_of_call(r, skey)
@@ -691,6 +772,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
                                 seen.add((pol, pid))
                     for key in seen:
                         votes[key] += 1
+                # Score probes achieving >= k_min votes against sample ground-truth probes.
                 t_del = truth_probes[s]["DEL"]
                 t_dup = truth_probes[s]["DUP"]
                 called_ok = {k for k, v in votes.items() if v >= k_min}
@@ -705,12 +787,14 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
                         pol = tv["pol"]
                         if any((pol, pid) in called_ok for pid in tv["probes"]):
                             det_tvs += 1
+        # Compute overall ensemble probe-level metrics and discrete variant recall.
         m = compute_metrics(tot_tp, tot_fp, total_truth_probes - tot_tp, total_neg_probes - tot_fp)
         m["detected_truth_variants"] = det_tvs
         m["total_truth_variants"] = len(eval_truth_variants)
         m["variant_recall"] = round(det_tvs / max(len(eval_truth_variants), 1), 4)
         return m
 
+    # Assemble per-fold OOF threshold dictionaries for both F2-optimal and MCC-optimal regimes.
     oof_f2_per_fold = [
         {c: (PRIMARY_KEYS[c], oof_best_thresholds_f2[PRIMARY_KEYS[c]][fi]) for c in PRIMARY_KEYS}
         for fi in range(5)
@@ -720,6 +804,7 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
         for fi in range(5)
     ]
 
+    # Compare all six filtering regimes across Quadrumvirate (k>=2), All-6 (k>=2), and All-6 Union (k>=1).
     quad = ["CANOES", "CNVkit", "ExomeDepth", "GATK-gCNV"]
     all6 = [c[0] for c in CALLERS]
     ensemble_comparison: dict[str, Any] = {}
@@ -750,12 +835,14 @@ def evaluate_cohort(cohort_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def format_markdown(all_res: dict[str, Any]) -> str:
+    """Render the multi-cohort threshold spectrum and cross-cohort stability audit as Markdown."""
     lines = [
         "# Caller-Specific Quality Score Threshold Spectrum Optimisation Report",
         "",
         "Zero-leakage continuous threshold spectrum benchmark across **DDD-UK Control ($N=59$ truth carriers / $90$ exomes)**, **1KGP-EUR ($N=20$)**, and **1KGP-AFR ($N=100$)** using exact target-probe contingency matrices (`bisect` half-open overlap, IEEE-754 float64 MCC) and 5-fold patient/family-grouped Out-of-Fold (OOF) threshold optimisation.",
         "",
     ]
+    # Emit per-cohort single-caller spectrum summaries and downstream ensemble impact tables.
     for cname, data in all_res.items():
         lines.extend([
             f"## Cohort: {cname} (`N={data['samples_evaluated']}`, `P={data['total_truth_probes']:,}` truth probes, `{data['total_truth_variants']}` baited CNVs)",
@@ -766,6 +853,7 @@ def format_markdown(all_res: dict[str, Any]) -> str:
             "| :--- | :--- | ---: | :--- | ---: | :--- |",
         ])
         for skey, sdata in data["sweeps"].items():
+            # Resolve whichever balanced preset alias applies to this caller metric.
             bal = sdata["presets"].get("balanced") or sdata["presets"].get("balanced_del") or sdata["presets"].get("balanced_anchor") or sdata["presets"].get("balanced_norm_anchor")
             if bal:
                 bal_s = f"`{bal['threshold']}`: {bal['recall']:.4f} / {bal['precision']:.4f} / **{bal['f2']:.4f}** / {bal['mcc']:.4f} / {bal['fp']:,}"
@@ -784,6 +872,7 @@ def format_markdown(all_res: dict[str, Any]) -> str:
                 f"`{omc['median_threshold']}` | {mm['recall']:.4f} / {mm['precision']:.4f} / {mm['f2']:.4f} / **{mm['mcc']:.4f}** |"
             )
 
+        # Append the downstream multi-caller ensemble comparison table for the current cohort.
         lines.extend([
             "",
             "### 2. Downstream Multi-Caller Ensemble Impact (Literature Presets vs. 5-Fold OOF Per-Caller Thresholds)",
@@ -792,6 +881,7 @@ def format_markdown(all_res: dict[str, Any]) -> str:
             "| :--- | :--- | :--- | :--- |",
         ])
         for reg, ed in data["ensemble_comparison"].items():
+            # Unpack Quadrumvirate (k>=2), All-6 (k>=2), and All-6 union (k>=1) regime statistics.
             q = ed["quadrumvirate_k2"]
             a2 = ed["all6_k2"]
             a1 = ed["all6_union_k1"]
@@ -802,7 +892,7 @@ def format_markdown(all_res: dict[str, Any]) -> str:
             )
         lines.append("")
 
-    # Cross-cohort stability table
+    # Cross-cohort stability table: compare median OOF F2-optimal thresholds across capture kits.
     lines.extend([
         "## 3. Cross-Cohort Stability of 5-Fold OOF Optimal Thresholds (DDD-UK vs. 1KGP-EUR vs. 1KGP-AFR)",
         "",
@@ -810,12 +900,14 @@ def format_markdown(all_res: dict[str, Any]) -> str:
         "| :--- | :---: | :---: | :---: | :---: | :--- |",
     ])
     for skey, spec in SWEEP_SPECS.items():
+        # Compare median OOF F2-optimal thresholds across Sanger and SureSelect v2 capture cohorts.
         pres = next(iter(spec["presets"].values())) if spec["presets"] else "—"
         bal_v = spec["presets"].get("balanced") or spec["presets"].get("balanced_del") or spec["presets"].get("balanced_anchor") or spec["presets"].get("balanced_norm_anchor") or pres
         t_ddd = all_res["DDD-UK"]["sweeps"][skey]["oof_5fold_f2_opt"]["median_threshold"]
         t_eur = all_res["1KGP-EUR"]["sweeps"][skey]["oof_5fold_f2_opt"]["median_threshold"]
         t_afr = all_res["1KGP-AFR"]["sweeps"][skey]["oof_5fold_f2_opt"]["median_threshold"]
         vals = [t_ddd, t_eur, t_afr]
+        # Flag metrics whose optimal threshold shifts by more than 2x across cohorts/kits.
         spread = max(vals) / max(min(vals), 1e-6) if min(vals) > 0 else float("inf")
         verdict = "Stable across kits" if spread <= 2.0 else "Cohort/kit-sensitive (adaptive/ML needed)"
         lines.append(f"| **{skey}** | `{bal_v}` | `{t_ddd}` | `{t_eur}` | `{t_afr}` | {verdict} |")
@@ -824,12 +916,15 @@ def format_markdown(all_res: dict[str, Any]) -> str:
 
 
 def main() -> None:
-    out_dir = Path("/home/ywolberg/CNV-Caller-Combiner/benchmarks/threshold_spectrum_audit")
+    """Evaluate all configured cohorts and write JSON and Markdown threshold spectrum reports."""
+    # Ensure the threshold audit output directory exists before running cohort sweeps.
+    out_dir = Path("/path/to/CNV-Caller-Combiner/benchmarks/threshold_spectrum_audit")
     out_dir.mkdir(parents=True, exist_ok=True)
     all_res: dict[str, Any] = {}
     for cname, cfg in COHORTS.items():
         all_res[cname] = evaluate_cohort(cname, cfg)
 
+    # Serialise structured JSON results and the human-readable Markdown comparison report.
     json_path = out_dir / "caller_threshold_spectrum_results.json"
     md_path = out_dir / "caller_threshold_spectrum_report.md"
     json_path.write_text(json.dumps(all_res, indent=2) + "\n", encoding="utf-8")

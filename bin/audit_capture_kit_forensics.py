@@ -56,8 +56,10 @@ PHI_PATTERNS = [
 
 
 def redact_text(text: str, enabled: bool = True) -> str:
+    """Scrub clinical/EGA accession IDs and @RG SM tags when POPIA redaction is active."""
     if not enabled or not text:
         return text
+    # Apply every compiled PHI regex sequentially so nested accessions are fully masked.
     out = text
     for pat, repl in PHI_PATTERNS:
         out = pat.sub(repl, out)
@@ -65,6 +67,7 @@ def redact_text(text: str, enabled: bool = True) -> str:
 
 
 def sha256_file(path: pathlib.Path) -> str:
+    """Compute a streaming 1 MiB chunked SHA-256 hex digest for byte-identical BED detection."""
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
@@ -73,10 +76,12 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def find_samtools(explicit: Optional[str]) -> str:
+    """Resolve the samtools executable from --samtools, PATH, or standard Wits HPC software paths."""
     if explicit:
         if pathlib.Path(explicit).exists():
             return explicit
         raise FileNotFoundError(f"Explicit --samtools not found: {explicit}")
+    # Check ambient PATH first before probing known cluster module directories.
     found = shutil.which("samtools")
     if found:
         return found
@@ -92,6 +97,7 @@ def find_samtools(explicit: Optional[str]) -> str:
 
 
 def norm_chrom(ch: str, want_chr: bool = True) -> str:
+    """Harmonise a contig label to match the alignment header's chr-prefix convention."""
     c = ch.strip()
     if want_chr:
         return c if c.startswith("chr") else f"chr{c}"
@@ -99,10 +105,12 @@ def norm_chrom(ch: str, want_chr: bool = True) -> str:
 
 
 def merge_intervals(ivs: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Merge overlapping or directly abutting 0-based half-open intervals in place."""
     if not ivs:
         return []
     ivs.sort()
     merged = [ivs[0]]
+    # Sweep sorted intervals linearly, extending the active end coordinate whenever ranges touch.
     for s, e in ivs[1:]:
         if s <= merged[-1][1]:
             if e > merged[-1][1]:
@@ -113,18 +121,23 @@ def merge_intervals(ivs: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
 
 
 def pad_intervals(ivs: List[Tuple[int, int]], pad_bp: int) -> List[Tuple[int, int]]:
+    """Expand (pad_bp > 0) or erode/shrink (pad_bp < 0) intervals and merge any resulting overlaps."""
     if not ivs or pad_bp == 0:
         return list(ivs)
+    # Clamp expanded starts at 0 to avoid negative genomic coordinates.
     if pad_bp > 0:
         return merge_intervals([(max(0, s - pad_bp), e + pad_bp) for s, e in ivs])
+    # Discard intervals that collapse to zero or negative width after symmetric erosion.
     shrink = -pad_bp
     shrunk = [(s + shrink, e - shrink) for s, e in ivs if (e - shrink) > (s + shrink)]
     return merge_intervals(shrunk)
 
 
 def overlap_bp(a: List[Tuple[int, int]], b: List[Tuple[int, int]]) -> int:
+    """Compute exact total overlapping base pairs between two sorted, disjoint interval lists."""
     i = j = total = 0
     na, nb = len(a), len(b)
+    # Advance the pointer with the smaller end coordinate in O(na + nb) linear time.
     while i < na and j < nb:
         lo = a[i][0] if a[i][0] > b[j][0] else b[j][0]
         hi = a[i][1] if a[i][1] < b[j][1] else b[j][1]
@@ -140,9 +153,11 @@ def overlap_bp(a: List[Tuple[int, int]], b: List[Tuple[int, int]]) -> int:
 def intersect_intervals(
     a: List[Tuple[int, int]], b: List[Tuple[int, int]], min_len: int = 1, max_len: Optional[int] = None
 ) -> List[Tuple[int, int]]:
+    """Return length-filtered intersections of two sorted, disjoint interval lists."""
     res: List[Tuple[int, int]] = []
     i = j = 0
     na, nb = len(a), len(b)
+    # Two-pointer sweep emitting intersections within [min_len, max_len].
     while i < na and j < nb:
         lo = a[i][0] if a[i][0] > b[j][0] else b[j][0]
         hi = a[i][1] if a[i][1] < b[j][1] else b[j][1]
@@ -159,9 +174,11 @@ def intersect_intervals(
 def subtract_intervals(
     a: List[Tuple[int, int]], b: List[Tuple[int, int]], min_len: int = 1, max_len: Optional[int] = None
 ) -> List[Tuple[int, int]]:
+    """Subtract sorted intervals `b` from `a` and filter remaining fragments by length."""
     res: List[Tuple[int, int]] = []
     j = 0
     nb = len(b)
+    # Carve out every sub-interval of `b` overlapping each span (s, e) in `a`.
     for s, e in a:
         cur = s
         while j < nb and b[j][1] <= cur:
@@ -179,6 +196,7 @@ def subtract_intervals(
 
 
 def sample_evenly(items: Sequence, n: int) -> list:
+    """Deterministically pick up to `n` evenly spaced elements without RNG variability."""
     if len(items) <= n or n <= 0:
         return list(items)
     step = len(items) / float(n)
@@ -194,6 +212,7 @@ def parse_bed_file(path: pathlib.Path, want_chr: bool = True) -> dict:
     delims = collections.Counter()
     raw_contigs = set()
 
+    # Check every non-empty data row and track whether the BED uses tabs or spaces.
     with path.open("r", errors="replace") as fh:
         for ln in fh:
             s_ln = ln.strip()
@@ -207,6 +226,7 @@ def parse_bed_file(path: pathlib.Path, want_chr: bool = True) -> dict:
                 parts = s_ln.split()
             if len(parts) < 3:
                 continue
+            # Guard against malformed coordinate lines and zero-width or inverted intervals.
             try:
                 start, end = int(parts[1]), int(parts[2])
             except ValueError:
@@ -220,6 +240,7 @@ def parse_bed_file(path: pathlib.Path, want_chr: bool = True) -> dict:
             raw_span += end - start
             raw_lengths.append(end - start)
 
+    # Merge overlapping baits per chromosome to compute true non-redundant capture footprint.
     merged: Dict[str, List[Tuple[int, int]]] = {}
     merged_count = 0
     merged_span = 0
@@ -232,6 +253,7 @@ def parse_bed_file(path: pathlib.Path, want_chr: bool = True) -> dict:
             merged_span += e - s
             merged_lengths.append(e - s)
 
+    # Record file size, modification time, SHA-256 fingerprint, and interval summary stats.
     st = path.stat()
     return {
         "path": str(path),
@@ -256,6 +278,7 @@ def load_samplesheet(path: pathlib.Path, max_samples: int = 0) -> Tuple[List[Tup
     raw_lines = [ln.rstrip("\r\n") for ln in path.read_text(errors="replace").splitlines() if ln.strip() and not ln.startswith("#")]
     if not raw_lines:
         raise ValueError(f"Empty samplesheet: {path}")
+    # Auto-detect delimiter and whether row 1 is a header (lacks .bam/.cram paths).
     delim = "\t" if "\t" in raw_lines[0] else ","
     first_cols = [c.strip() for c in raw_lines[0].split(delim)]
     has_header = not any(c.endswith((".bam", ".cram")) for c in first_cols)
@@ -263,6 +286,7 @@ def load_samplesheet(path: pathlib.Path, max_samples: int = 0) -> Tuple[List[Tup
     samples: List[Tuple[str, str]] = []
     missing_files = 0
     if has_header:
+        # Resolve flexible sample and BAM/CRAM column names across pipeline manifest formats.
         reader = csv.DictReader(raw_lines, delimiter=delim)
         for row in reader:
             vals = [v.strip() for v in row.values() if v is not None]
@@ -288,11 +312,13 @@ def load_samplesheet(path: pathlib.Path, max_samples: int = 0) -> Tuple[List[Tup
                         break
             if not aln:
                 continue
+            # Track missing paths separately rather than crashing the pre-flight audit.
             if not pathlib.Path(aln).exists():
                 missing_files += 1
                 continue
             samples.append((sid, aln))
     else:
+        # Parse headerless 2+-column manifests where col 0 is SampleID and a later column holds BAM/CRAM.
         for ln in raw_lines:
             parts = [c.strip() for c in ln.split(delim)]
             if len(parts) < 2:
@@ -306,12 +332,15 @@ def load_samplesheet(path: pathlib.Path, max_samples: int = 0) -> Tuple[List[Tup
                 continue
             samples.append((sid, aln))
 
+    # Evenly subsample across the samplesheet when --max-samples caps cohort runtime.
     if max_samples > 0 and len(samples) > max_samples:
         samples = sample_evenly(samples, max_samples)
     return samples, missing_files
 
 
 def detect_bam_uses_chr(samtools: str, aln_path: str) -> bool:
+    """Inspect @SQ header contigs in the reference alignment to detect chr1 vs 1 naming."""
+    # Read @SQ contig headers from the first cohort alignment to mirror chr1 vs 1 naming.
     res = subprocess.run([samtools, "view", "-H", aln_path], capture_output=True, text=True, timeout=20)
     for ln in res.stdout.splitlines():
         if ln.startswith("@SQ\t"):
@@ -322,6 +351,7 @@ def detect_bam_uses_chr(samtools: str, aln_path: str) -> bool:
                     return True
                 if sn in {"1", "2"}:
                     return False
+    # Default to chr-prefixed naming if neither canonical chr1/chr2 nor 1/2 was encountered.
     return True
 
 
@@ -331,6 +361,7 @@ def load_qc_tiers(qc_path: Optional[pathlib.Path]) -> Dict[str, Tuple[str, Optio
     if not qc_path or not qc_path.exists():
         return tiers
 
+    # Collect either a single summary table or nested per-sample feature TSV/CSVs.
     files: List[pathlib.Path] = []
     if qc_path.is_file():
         files = [qc_path]
@@ -342,6 +373,7 @@ def load_qc_tiers(qc_path: Optional[pathlib.Path]) -> Dict[str, Tuple[str, Optio
                 for f in sorted(child.glob("*.tsv")) + sorted(child.glob("*.csv")):
                     files.append(f)
 
+    # Parse sample QC tier and Omega factor from each discovered table without failing on unrelated files.
     for f in files:
         try:
             with f.open("r", errors="replace") as fh:
@@ -381,10 +413,11 @@ def load_qc_tiers(qc_path: Optional[pathlib.Path]) -> Dict[str, Tuple[str, Optio
 
 
 def make_env_for_cram(reference: Optional[str]) -> Optional[dict]:
+    """Return a subprocess environment with REF_PATH set so CRAM decoding finds the reference FASTA."""
     if not reference:
         return None
     env = os.environ.copy()
-    # Help samtools 1.9 find reference when reading CRAMs via bedcov/view/depth
+    # Help samtools 1.9 find reference when reading CRAMs via bedcov/view/depth.
     ref_dir = str(pathlib.Path(reference).parent)
     env.setdefault("REF_PATH", ref_dir)
     return env
@@ -396,10 +429,11 @@ def samtools_bedcov_single(
     """Run samtools bedcov on a single BAM (or CRAM converted on-the-fly if needed)."""
     is_cram = aln_path.endswith(".cram")
     env = make_env_for_cram(reference)
-    # samtools 1.9 bedcov doesn't accept -T; if CRAM fails with bedcov, fall back to samtools depth -a -b
+    # samtools 1.9 bedcov doesn't accept -T; if CRAM fails with bedcov, fall back to samtools depth -a -b.
     res = subprocess.run([samtools, "bedcov", bed_path, aln_path], capture_output=True, text=True, timeout=timeout, env=env)
     rows: List[Tuple[str, int, int, str, float]] = []
     if res.returncode == 0 and res.stdout.strip():
+        # Convert cumulative per-base coverage returned by bedcov into mean depth per target interval.
         for ln in res.stdout.splitlines():
             p = ln.split("\t")
             if len(p) < 5:
@@ -410,11 +444,10 @@ def samtools_bedcov_single(
         return rows
 
     if is_cram and reference:
-        # Reliable fallback for CRAMs under older samtools: view -T REF -b -L BED | samtools bedcov? No, bedcov requires indexed file.
-        # Use samtools depth --reference REF -b BED (works across samtools 1.9+ with CRAMs!).
+        # Reliable fallback for CRAMs under older samtools: use samtools depth --reference REF -b BED.
         dcmd = [samtools, "depth", "--reference", reference, "-b", bed_path, aln_path]
         dres = subprocess.run(dcmd, capture_output=True, text=True, timeout=timeout * 2, env=env)
-        # Aggregate per-base depths onto BED intervals
+        # Load the sorted query BED intervals so streaming base depths can be swept in linear time.
         bed_ivs: List[Tuple[str, int, int, str]] = []
         with open(bed_path, "r") as bf:
             for ln in bf:
@@ -425,6 +458,7 @@ def samtools_bedcov_single(
         by_chr_idx: Dict[str, List[int]] = collections.defaultdict(list)
         for idx, (ch, _, _, _) in enumerate(bed_ivs):
             by_chr_idx[ch].append(idx)
+        # Maintain a per-chromosome sweep pointer to accumulate 1-based depth positions onto 0-based BED intervals.
         ptr: Dict[str, int] = {ch: 0 for ch in by_chr_idx}
         for ln in dres.stdout.splitlines():
             t = ln.split("\t")
@@ -443,12 +477,15 @@ def samtools_bedcov_single(
                 if bed_ivs[idxs[k]][1] <= pos < bed_ivs[idxs[k]][2]:
                     sums[idxs[k]] += dp
                 k += 1
+        # Convert summed base depths into mean per-interval depths matching bedcov output.
         for idx, (ch, s, e, tag) in enumerate(bed_ivs):
             rows.append((ch, s, e, tag, sums[idx] / max(1, e - s)))
     return rows
 
 
 def depth_histogram(vals: List[float]) -> dict:
+    """Summarise interval mean depths into 4 diagnostic coverage bins (<2x, 2-10x, 10-30x, >=30x)."""
+    # Compute percentages across the four diagnostic depth tiers, clamping denominator to >= 1.
     n = max(1, len(vals))
     return {
         "lt_2x_pct": round(100.0 * sum(x < 2.0 for x in vals) / n, 1),
@@ -467,24 +504,25 @@ def classify_sample_kit(
     has_comparator: bool,
 ) -> str:
     """Deterministic, cohort-agnostic classification of each sample's empirical capture signature."""
+    # Flag failed or off-target libraries first when even shared core targets are poorly covered.
     if sh_pct < 30.0:
         return "LOW_COVERAGE_OR_OFF_TARGET"
     if not has_comparator or prim_pct is None or comp_pct is None:
         return "PRIMARY_MATCH" if sh_pct >= 70.0 else "PARTIAL_PRIMARY_MATCH"
 
-    # Unimodal high on primary-only AND dark on comparator-only -> clean Primary match
+    # Unimodal high on primary-only AND dark on comparator-only -> clean Primary match.
     if prim_pct >= 65.0 and comp_pct <= 15.0:
         return "PRIMARY_KIT_MATCH"
-    # Unimodal high on comparator-only AND dark on primary-only -> clean Comparator match
+    # Unimodal high on comparator-only AND dark on primary-only -> clean Comparator match.
     if comp_pct >= 65.0 and prim_pct <= 15.0:
         return "COMPARATOR_KIT_MATCH"
-    # Bimodal/partial on comparator-only and partial on primary-only -> distinct/related version (e.g. V3 vs V5)
+    # Bimodal/partial on comparator-only and partial on primary-only -> distinct/related version (e.g. V3 vs V5).
     if comp_pct >= 25.0 and prim_pct >= 15.0:
         return "VARIANT_OR_RELATED_KIT"
-    # High on both exclusive sets -> broader kit (e.g. WGS or superset exome)
+    # High on both exclusive sets -> broader kit (e.g. WGS or superset exome).
     if prim_pct >= 65.0 and comp_pct >= 65.0:
         return "SUPERSET_OR_WGS_LIKE"
-    # Dark on both exclusive sets -> narrower core-only kit
+    # Dark on both exclusive sets -> narrower core-only kit.
     if prim_pct <= 15.0 and comp_pct <= 15.0:
         return "NARROW_CORE_ONLY_KIT"
     return "INTERMEDIATE_OR_MIXED"
@@ -507,8 +545,9 @@ def inspect_sample_reads_and_headers(
     sample_id: str,
     redact_ids: bool,
 ) -> dict:
+    """Extract read length, insert size, QNAME instrument prefix, and @RG provenance from alignment headers."""
     env = make_env_for_cram(reference)
-    # 1. Read structure (length, insert size, QNAME instrument prefix)
+    # 1. Sample up to 250 primary non-duplicate reads (-F 3844) inside probe_window for physical library metrics.
     vcmd = [samtools, "view", "-F", "3844"]
     if aln_path.endswith(".cram") and reference:
         vcmd += ["-T", reference]
@@ -521,6 +560,7 @@ def inspect_sample_reads_and_headers(
         toks = ln.split("\t")
         if len(toks) < 10:
             continue
+        # Capture instrument/run prefix from QNAME and restrict insert sizes to plausible paired-end lengths.
         q = toks[0]
         pref = q.split(":")[0] if ":" in q else q.split("_")[0]
         qps[pref[:20]] += 1
@@ -532,13 +572,13 @@ def inspect_sample_reads_and_headers(
         except ValueError:
             pass
 
-    # 2. Current alignment @RG summary (check if LB was genericised)
+    # 2. Current alignment @RG summary (detects whether upstream realignment stripped/genericised LB tags).
     hres = subprocess.run([samtools, "view", "-H", aln_path], capture_output=True, text=True, timeout=15, env=env)
     cur_lbs = sorted(set(re.findall(r"\tLB:([^\t\n]+)", hres.stdout)))
     cur_cns = sorted(set(re.findall(r"\tCN:([^\t\n]+)", hres.stdout)))
     cur_dts = sorted(set(re.findall(r"\tDT:(\d{4}-\d{2})", hres.stdout)))
 
-    # 3. Optional original pre-realignment CRAM/BAM header metadata
+    # 3. Optional original pre-realignment CRAM/BAM header metadata to recover true sequencing centre and month.
     orig_cn = None
     orig_dt = None
     orig_pu = None
@@ -558,6 +598,7 @@ def inspect_sample_reads_and_headers(
                     orig_pu = redact_text(pus[0], enabled=redact_ids)
                 break
 
+    # Apply POPIA redaction to QNAME prefixes and @RG LB/PU strings before returning telemetry.
     return {
         "median_read_len_bp": int(statistics.median(rls)) if rls else 0,
         "median_insert_bp": int(statistics.median(isz)) if isz else 0,
@@ -584,6 +625,7 @@ def empirical_depth_slice(
         cmd = [samtools, "depth", "--reference", reference, "-r", region]
     cmd.append(aln_path)
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=make_env_for_cram(reference))
+    # Stitch contiguous bases with depth >= depth_threshold (bridging 1 bp gaps) into 0-based half-open spans.
     cov: List[Tuple[int, int]] = []
     cs = ce = None
     for ln in res.stdout.splitlines():
@@ -607,6 +649,7 @@ def empirical_depth_slice(
 
 
 def parse_region(region: str, want_chr: bool) -> Tuple[str, int, int]:
+    """Parse a 'chrom:start-end' slice specification and normalise its contig prefix."""
     m = re.match(r"^([^:]+):(\d+)-(\d+)$", region.replace(",", "").strip())
     if not m:
         raise ValueError(f"Invalid --depth-region (expected chr2:20000000-70000000): {region}")
@@ -618,14 +661,17 @@ def parse_region(region: str, want_chr: bool) -> Tuple[str, int, int]:
 
 
 def clip_intervals(ivs: List[Tuple[int, int]], lo: int, hi: int) -> List[Tuple[int, int]]:
+    """Truncate half-open intervals strictly to the evaluation window [lo, hi)."""
     return [(max(lo, s), min(hi, e)) for s, e in ivs if e > lo and s < hi]
 
 
 def render_markdown_report(report: dict) -> str:
+    """Format the 6-check forensic audit JSON structure into a supervisor-ready Markdown report."""
     lines: List[str] = []
     meta = report["metadata"]
     verdict = report["verdict"]
 
+    # Header block: audit metadata, POPIA status, and top-level deterministic verdict.
     lines.append("# Capture-Kit & Target-BED Forensic Audit Report")
     lines.append("")
     lines.append(f"- **Generated**: `{meta['timestamp_utc']}` | **Tool**: `audit_capture_kit_forensics.py v{meta['version']}`")
@@ -640,7 +686,7 @@ def render_markdown_report(report: dict) -> str:
         lines.append(f"- {bullet}")
     lines.append("")
 
-    # Check 1
+    # Section 1: Candidate BED geometry, SHA-256 duplicates, and pairwise overlap matrix.
     lines.append("## 1. Candidate BED Geometry, Duplicates & Pairwise Overlaps")
     lines.append("")
     lines.append("| BED Label | Merged Intervals | Merged Span (Mb) | Median Len (bp) | Contigs | Format | SHA-256 (12c) |")
@@ -651,11 +697,13 @@ def render_markdown_report(report: dict) -> str:
             f"| `{lbl}` | {info['merged_intervals']:,} | {info['merged_span_bp']/1e6:.2f} | "
             f"{info['median_merged_len_bp']} | {info['contig_count']} | {fmt} | `{info['sha256'][:12]}` |"
         )
+    # Emit byte-identical BED duplicate alerts when two configured paths hash identically.
     if report["check1_bed_geometry"]["byte_identical_pairs"]:
         lines.append("")
         lines.append("**Byte-identical BED duplicates detected (SHA-256 match):**")
         for a, b in report["check1_bed_geometry"]["byte_identical_pairs"]:
             lines.append(f"- `{a}` == `{b}`")
+    # Emit pairwise overlap percentages and Jaccard similarity table across distinct BEDs.
     if report["check1_bed_geometry"]["pairwise_overlaps"]:
         lines.append("")
         lines.append("| BED A | BED B | Overlap (Mb) | % of A | % of B | Jaccard |")
@@ -667,7 +715,7 @@ def render_markdown_report(report: dict) -> str:
             )
     lines.append("")
 
-    # Check 2
+    # Section 2: Alignment @RG header audit, read structure, and optional original CRAM provenance.
     c2 = report["check2_headers_and_reads"]
     lines.append("## 2. Alignment Headers, Read Structure & Original CRAM Provenance")
     lines.append("")
@@ -675,12 +723,13 @@ def render_markdown_report(report: dict) -> str:
     lines.append(f"- **Median insert size**: `{c2['median_insert_bp']} bp`")
     lines.append(f"- **Top QNAME instrument prefixes**: `{c2['top_qname_prefixes'][:6]}`")
     lines.append(f"- **Realigned BAM `@RG LB` values**: `{c2['current_rg_lbs'][:6]}` (genericised header flag: `{c2['headers_appear_stripped']}`)")
+    # Include pre-realignment sequencing centre and date span when original CRAM headers were matched.
     if c2["orig_cram_provenance"]["n_matched"] > 0:
         op = c2["orig_cram_provenance"]
         lines.append(f"- **Original CRAM provenance matched**: `{op['n_matched']}/{meta['n_samples_audited']}` samples | Sequencing centres: `{op['cn_counts']}` | Date span: `{op['min_date']}` to `{op['max_date']}`")
     lines.append("")
 
-    # Check 3
+    # Section 3: Mutually exclusive panel depth clustering and representative histograms.
     c3 = report["check3_exclusive_panel_clustering"]
     lines.append(f"## 3. Strict Mutually Exclusive Panel Test (`>{c3['buffer_bp']} bp` Buffer) & Kit Clustering")
     lines.append("")
@@ -689,6 +738,7 @@ def render_markdown_report(report: dict) -> str:
         f"`Shared={c3['panel_counts']['SH']}`, `Primary-ONLY={c3['panel_counts']['PR']}`, `Comparator-ONLY={c3['panel_counts']['CO']}`"
     )
     lines.append("")
+    # Render cluster summary table comparing shared vs exclusive target coverage across batches.
     lines.append(
         f"| Empirical Kit Cluster | Samples | Shared Med (`>={meta['depth_threshold']}x`) | "
         f"Primary-ONLY Med (`>={meta['depth_threshold']}x`) | Comparator-ONLY Med (`>={meta['depth_threshold']}x`) | "
@@ -705,6 +755,7 @@ def render_markdown_report(report: dict) -> str:
             f"{st['read_lengths']} | {dt_s} |"
         )
     lines.append("")
+    # Append representative unimodal-vs-bimodal depth histograms for every empirical cluster.
     for cl, st in c3["clusters"].items():
         if st.get("rep_histograms"):
             rh = st["rep_histograms"]
@@ -718,7 +769,7 @@ def render_markdown_report(report: dict) -> str:
                     )
     lines.append("")
 
-    # Check 4
+    # Section 4: Physical bait-edge depth decay across stepped 50 bp flanking bins.
     c4 = report["check4_bait_edge_decay"]
     lines.append("## 4. Physical Bait-Edge Depth Decay Profile")
     lines.append("")
@@ -731,6 +782,7 @@ def render_markdown_report(report: dict) -> str:
         lines.append("|---|---:|---:|---:|---:|---:|---:|")
         for cl, prof in c4["profiles"].items():
             def fmt_w(k):
+                """Format one bait-edge flanking bin as median depth and percentage of interior depth."""
                 w = prof[k]
                 return f"{w['median_depth']:.1f}x ({w['pct_of_interior']:.0f}%)"
             lines.append(
@@ -740,7 +792,7 @@ def render_markdown_report(report: dict) -> str:
             )
     lines.append("")
 
-    # Check 5
+    # Section 5: Unbiased base-by-base empirical footprint recall/precision/Jaccard table.
     c5 = report["check5_empirical_footprint"]
     lines.append(f"## 5. Unbiased Base-by-Base Empirical Footprint (`{c5['region']}`, `>={meta['depth_threshold']}x`)")
     lines.append("")
@@ -757,6 +809,7 @@ def render_markdown_report(report: dict) -> str:
                 f"| `{row['variant']}` | **{row['recall_pct']:.1f}%** | {row['precision_pct']:.1f}% | `{row['jaccard']:.4f}` |"
             )
         lines.append("")
+    # Add functional coding-exon overlap breakdown when --exons-bed was supplied.
     if c5.get("discordant_functional_breakdown"):
         df = c5["discordant_functional_breakdown"]
         lines.append(f"**Functional coding-exon breakdown of kit-discordant loci (vs `{df['exons_bed']}`):**")
@@ -764,7 +817,7 @@ def render_markdown_report(report: dict) -> str:
             lines.append(f"- `{key}`: `{item['n_loci']}` loci (`{item['pct_overlap_exons']:.1f}%` overlap coding exons)")
         lines.append("")
 
-    # Check 6
+    # Section 6: Cross-tabulation of empirical capture clusters against Stage 2 QC tiers.
     c6 = report["check6_triangulation"]
     lines.append("## 6. Triangulation Against Sequencing Dates & Stage 2 Cohort QC Tiers")
     lines.append("")
@@ -780,10 +833,12 @@ def render_markdown_report(report: dict) -> str:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Execute the 6-check capture-kit forensic audit and emit JSON, TSV, and Markdown reports."""
     ap = argparse.ArgumentParser(
         description="Deterministic 6-check pre-flight forensic auditor for exome capture kits and target BEDs.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    # Configure cohort input manifest, candidate capture BEDs, and optional annotation tracks.
     ap.add_argument("--samplesheet", required=True, help="TSV/CSV containing sample_id and BAM/CRAM path.")
     ap.add_argument(
         "--bed",
@@ -796,6 +851,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--exons-bed", default=None, help="Optional coding-exon annotation BED for functional breakdown.")
     ap.add_argument("--orig-cram-dir", default=None, help="Optional directory of original pre-realignment CRAMs/BAMs for @RG DT/CN/PU.")
     ap.add_argument("--qc-features-dir", default=None, help="Optional Stage 2/10 out_FEATURES dir or TSV with sample_qc_tier.")
+    # Execution, sampling window, depth cutoff, and concurrency parameters.
     ap.add_argument("--reference", default=None, help="Reference FASTA (recommended if auditing CRAM alignments).")
     ap.add_argument("--samtools", default=None, help="Path to samtools binary (auto-detected if omitted).")
     ap.add_argument("--chroms", default="chr2,chr7", help="Comma-separated autosomes for diagnostic exclusive-panel and bait-edge tests.")
@@ -805,17 +861,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--panel-size", type=int, default=120, help="Evenly sampled 100-500 bp intervals per exclusive panel.")
     ap.add_argument("--threads", type=int, default=8, help="Worker threads for parallel per-sample samtools calls.")
     ap.add_argument("--max-samples", type=int, default=0, help="Optional sample cap (0 = audit all samples in samplesheet).")
+    # Output directory, POPIA ID redaction controls, and optional strict CI exit codes.
     ap.add_argument("--outdir", required=True, help="Output directory for JSON, TSV, and Markdown reports.")
     ap.add_argument("--redact-ids", dest="redact_ids", action="store_true", default=True, help="Anonymise sample IDs & scrub PHI tokens (default).")
     ap.add_argument("--no-redact-ids", dest="redact_ids", action="store_false", help="Retain raw sample IDs (restricted internal use only).")
     ap.add_argument("--strict-exit", action="store_true", default=False, help="Exit 2 on MIXED_KIT_COHORT, 3 on MISMATCH (default exits 0).")
     args = ap.parse_args(argv)
 
+    # Resolve samtools binary and create output directory before parsing inputs.
     samtools = find_samtools(args.samtools)
     outdir = pathlib.Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    # Parse --bed LABEL=PATH
+    # Parse --bed LABEL=PATH specifications (defaulting label to file stem when '=' is omitted).
     bed_specs: List[Tuple[str, pathlib.Path]] = []
     for item in args.bed:
         if "=" in item:
@@ -829,6 +887,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise FileNotFoundError(f"Candidate BED not found ({lbl}): {p}")
         bed_specs.append((lbl, p))
 
+    # Load validated sample alignments and harmonise BED contig prefixes against the BAM header.
     samples, missing_count = load_samplesheet(pathlib.Path(args.samplesheet), max_samples=args.max_samples)
     if not samples:
         raise RuntimeError(f"No existing BAM/CRAM alignments found in samplesheet: {args.samplesheet}")
@@ -839,6 +898,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # =========================================================================
     # CHECK 1: BED GEOMETRY, DUPLICATES & PAIRWISE OVERLAPS
     # =========================================================================
+    # Parse each candidate BED and optional coding-exon reference into merged per-chromosome intervals.
     parsed_beds: Dict[str, dict] = {}
     for lbl, p in bed_specs:
         parsed_beds[lbl] = parse_bed_file(p, want_chr=want_chr)
@@ -850,6 +910,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if primary_lbl not in parsed_beds:
         raise ValueError(f"--primary '{primary_lbl}' not in candidate BEDs: {bed_labels}")
 
+    # Detect byte-identical BED copies via SHA-256 and compute the pairwise base-overlap Jaccard matrix.
     byte_identical_pairs: List[List[str]] = []
     pairwise_overlaps: List[dict] = []
     for i in range(len(bed_labels)):
@@ -871,7 +932,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "jaccard": round(jac, 4),
             })
 
-    # Choose comparator BED (non-duplicate with distinct geometry, preferring explicit --comparator)
+    # Choose comparator BED (non-duplicate with distinct geometry, preferring explicit --comparator).
     comp_lbl = args.comparator
     if comp_lbl is None and len(bed_labels) > 1:
         prim_sha = parsed_beds[primary_lbl]["sha256"]
@@ -883,7 +944,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             elif ov["bed_b"] == primary_lbl:
                 other = ov["bed_a"]
             if other and parsed_beds[other]["sha256"] != prim_sha:
-                # Prefer a genuine contrasting BED (low-to-moderate Jaccard with non-trivial comparator-only content)
+                # Prefer a genuine contrasting BED (low-to-moderate Jaccard with >=500 kb comparator-only content).
                 other_only_bp = parsed_beds[other]["merged_span_bp"] - ov["overlap_bp"]
                 if other_only_bp >= 500_000:
                     candidates.append((ov["jaccard"], -other_only_bp, other))
@@ -891,7 +952,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             candidates.sort()
             comp_lbl = candidates[0][2]
         else:
-            # Fallback to first non-identical BED
+            # Fall back to the first non-identical BED when all candidates closely overlap.
             for lbl in bed_labels:
                 if lbl != primary_lbl and parsed_beds[lbl]["sha256"] != prim_sha:
                     comp_lbl = lbl
@@ -900,6 +961,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # =========================================================================
     # CHECK 2 & CHECK 3: BUILD EXCLUSIVE PANELS + PARALLEL PER-SAMPLE AUDIT
     # =========================================================================
+    # Erode padded BEDs (>=300 bp median) by 100 bp so shared/exclusive panels test physical bait cores.
     p_ivs = parsed_beds[primary_lbl]["intervals"]
     p_shrink = 100 if parsed_beds[primary_lbl]["median_merged_len_bp"] >= 300 else 0
     sh_pool: List[Tuple[str, int, int]] = []
@@ -907,6 +969,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     co_pool: List[Tuple[str, int, int]] = []
 
     if comp_lbl:
+        # Subtract +/- buffer_bp padded opposite panels so flanking capture bleed never contaminates PR/CO signals.
         c_ivs = parsed_beds[comp_lbl]["intervals"]
         c_shrink = 100 if parsed_beds[comp_lbl]["median_merged_len_bp"] >= 300 else 0
         for ch in chroms:
@@ -923,6 +986,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for s, e in subtract_intervals(c_core, p_pad, min_len=100, max_len=500):
                 co_pool.append((ch, s, e))
     else:
+        # Single-BED audit mode: evaluate primary core targets directly without exclusive contrast panels.
         for ch in chroms:
             p_raw = p_ivs.get(ch, [])
             p_core = pad_intervals(p_raw, -p_shrink) if p_shrink else p_raw
@@ -930,6 +994,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if 100 <= (e - s) <= 500:
                     sh_pool.append((ch, s, e))
 
+    # Evenly sample diagnostic panels and combine into one sorted temporary BED for single-pass bedcov.
     sh_sub = sample_evenly(sh_pool, args.panel_size)
     pr_sub = sample_evenly(pr_pool, args.panel_size)
     co_sub = sample_evenly(co_pool, args.panel_size)
@@ -944,6 +1009,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     orig_cram_dir = pathlib.Path(args.orig_cram_dir) if args.orig_cram_dir else None
     qc_tiers = load_qc_tiers(pathlib.Path(args.qc_features_dir) if args.qc_features_dir else None)
 
+    # Materialise the combined SH/PR/CO panel BED on disk for worker threads to query concurrently.
     with tempfile.NamedTemporaryFile("w", suffix=".bed", delete=False) as tf:
         for ch, s, e, tag in diag_bed_rows:
             tf.write(f"{ch}\t{s}\t{e}\t{tag}\n")
@@ -952,6 +1018,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     has_comp_panel = bool(pr_sub) and bool(co_sub)
 
     def eval_one_sample(item: Tuple[int, str, str]) -> dict:
+        """Audit one sample's exclusive panel coverage, read structure, headers, and QC tier."""
         idx, sid, aln_path = item
         cov_rows = samtools_bedcov_single(samtools, diag_bed_tmp, aln_path, reference=args.reference)
         by_tag: Dict[str, List[float]] = {"SH": [], "PR": [], "CO": []}
@@ -960,6 +1027,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             by_tag[tag].append(dp)
             iv_depths[(ch, s, e, tag)] = dp
 
+        # Compute median depth and callable-base fraction (>=depth_threshold) per panel category.
         sh_vals, pr_vals, co_vals = by_tag["SH"], by_tag["PR"], by_tag["CO"]
         thr = float(args.depth_threshold)
         sh_med = statistics.median(sh_vals) if sh_vals else 0.0
@@ -973,11 +1041,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         co_hist = depth_histogram(co_vals) if co_vals else None
         sh_hist = depth_histogram(sh_vals) if sh_vals else None
 
+        # Assign empirical kit cluster and attach read-length/header provenance plus Stage 2 QC tier.
         cluster = classify_sample_kit(sh_pct, pr_pct, co_pct, pr_hist, co_hist, has_comp_panel)
         rinfo = inspect_sample_reads_and_headers(
             samtools, aln_path, probe_window, args.reference, orig_cram_dir, sid, args.redact_ids
         )
         qt, qom = qc_tiers.get(sid, (None, None))
+        # Replace raw clinical/EGA IDs with sequential SAMPLE_NNN keys when POPIA redaction is active.
         anon_id = f"SAMPLE_{idx + 1:03d}"
         return {
             "index": idx,
@@ -997,13 +1067,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             **rinfo,
         }
 
+    # Fan out samtools subprocess queries across worker threads and guarantee temp BED cleanup.
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.threads)) as ex:
             sample_results = list(ex.map(eval_one_sample, [(i, s, p) for i, (s, p) in enumerate(samples)]))
     finally:
         pathlib.Path(diag_bed_tmp).unlink(missing_ok=True)
 
-    # Aggregate Check 2 (headers & reads)
+    # Aggregate Check 2 telemetry across the cohort (flagging stripped/genericised @RG LB headers).
     rl_counts = collections.Counter(r["median_read_len_bp"] for r in sample_results)
     qpref_counts = collections.Counter(r["top_qname_prefix"] for r in sample_results)
     cur_lb_counts = collections.Counter(lb for r in sample_results for lb in r["current_rg_lbs"])
@@ -1011,7 +1082,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     orig_dates = sorted(r["orig_rg_dt"] for r in sample_results if r["orig_rg_dt"])
     headers_stripped = len(cur_lb_counts) == 1 and any(k.upper() in {"LIBA", "LIB1", "UNKNOWN", "DEFAULT"} for k in cur_lb_counts)
 
-    # Aggregate Check 3 (clusters)
+    # Aggregate Check 3 per empirical kit cluster (ordered largest cluster first).
     by_cluster: Dict[str, List[dict]] = collections.defaultdict(list)
     for r in sample_results:
         by_cluster[r["cluster"]].append(r)
@@ -1023,7 +1094,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pr_pcts = [r["primary_only_pct_ge_thresh"] for r in rows if r["primary_only_pct_ge_thresh"] is not None]
         co_meds = [r["comparator_only_med_depth"] for r in rows if r["comparator_only_med_depth"] is not None]
         co_pcts = [r["comparator_only_pct_ge_thresh"] for r in rows if r["comparator_only_pct_ge_thresh"] is not None]
-        # Representative sample: median shared depth inside cluster
+        # Select the median-depth sample within each cluster as its representative for Checks 4 and 5.
         rep = sorted(rows, key=lambda x: x["shared_med_depth"])[len(rows) // 2]
         clusters_summary[cl] = {
             "n_samples": len(rows),
@@ -1042,6 +1113,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "rep_histograms": rep["histograms"],
         }
 
+    # Map each kit cluster to its median-depth representative sample for deep base-level checks.
     rep_by_cluster: Dict[str, dict] = {
         cl: sorted(rows, key=lambda x: x["shared_med_depth"])[len(rows) // 2]
         for cl, rows in sorted(by_cluster.items(), key=lambda kv: -len(kv[1]))
@@ -1053,16 +1125,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check4: dict = {"skipped_reason": None, "profiles": {}}
     wide_lbl = narrow_lbl = None
     if comp_lbl:
-        # Wider BED = larger median merged interval length
+        # Identify wider vs narrower BED when their median merged target lengths differ by >=80 bp.
         if parsed_beds[primary_lbl]["median_merged_len_bp"] >= parsed_beds[comp_lbl]["median_merged_len_bp"] + 80:
             wide_lbl, narrow_lbl = primary_lbl, comp_lbl
         elif parsed_beds[comp_lbl]["median_merged_len_bp"] >= parsed_beds[primary_lbl]["median_merged_len_bp"] + 80:
             wide_lbl, narrow_lbl = comp_lbl, primary_lbl
 
     if wide_lbl and narrow_lbl:
+        # Find up to 120 narrow targets strictly nested >=180 bp inside wide targets to measure physical decay.
         edge_windows: Dict[str, List[Tuple[str, int, int]]] = collections.defaultdict(list)
         w_map = parsed_beds[wide_lbl]["intervals"]
         n_map = parsed_beds[narrow_lbl]["intervals"]
+        # Evaluate 4 stepped 50 bp downstream bins plus an outside-wide control window for each nested exon.
         for ch in chroms:
             wi, ni = w_map.get(ch, []), n_map.get(ch, [])
             j = 0
@@ -1083,21 +1157,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if len(edge_windows["0_inside_narrow"]) >= 120:
                 break
 
+        # Require >=15 nested loci so median depth decay profiles remain statistically stable.
         if len(edge_windows["0_inside_narrow"]) >= 15:
             check4["wide_bed"] = wide_lbl
             check4["narrow_bed"] = narrow_lbl
             check4["n_nested_exons"] = len(edge_windows["0_inside_narrow"])
+            # Stage all 6 edge-decay window groups in a single temporary BED for fast bedcov execution.
             with tempfile.NamedTemporaryFile("w", suffix=".bed", delete=False) as tf:
                 for wn in sorted(edge_windows):
                     for ch, s, e in edge_windows[wn]:
                         tf.write(f"{ch}\t{s}\t{e}\t{wn}\n")
                 edge_tmp = tf.name
             try:
+                # Normalise each 50 bp flanking bin against interior bait depth per representative cluster.
                 for cl, rep in rep_by_cluster.items():
                     crows = samtools_bedcov_single(samtools, edge_tmp, rep["aln_path"], reference=args.reference)
                     wd = collections.defaultdict(list)
                     for _, _, _, wn, dp in crows:
                         wd[wn].append(dp)
+                    # Clamp denominator at 0.1x to avoid division by zero on failed representative libraries.
                     base = max(0.1, statistics.median(wd["0_inside_narrow"]) if wd["0_inside_narrow"] else 0.1)
                     check4["profiles"][cl] = {
                         wn: {
@@ -1116,10 +1194,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # =========================================================================
     # CHECK 5: UNBIASED BASE-BY-BASE EMPIRICAL FOOTPRINT + FUNCTIONAL CONTENT
     # =========================================================================
+    # Parse and normalise the contiguous depth-slice coordinates used for genome-wide extrapolation.
     d_chr, d_lo, d_hi = parse_region(args.depth_region, want_chr=want_chr)
     slice_len = float(d_hi - d_lo)
     region_str = f"{d_chr}:{d_lo}-{d_hi}"
 
+    # Build deduplicated raw plus +/-100 bp padded/eroded BED variants clipped to the evaluation slice.
     bed_variants: List[Tuple[str, List[Tuple[int, int]]]] = []
     seen_sha = set()
     for lbl in bed_labels:
@@ -1129,6 +1209,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seen_sha.add(b["sha256"])
         raw_c = clip_intervals(b["intervals"].get(d_chr, []), d_lo, d_hi)
         bed_variants.append((f"{lbl} (raw, {b['merged_span_bp']/1e6:.1f}Mb)", raw_c))
+        # Generate -100 bp eroded cores for wide padded BEDs or +100 bp padded spans for tight exon BEDs.
         if b["median_merged_len_bp"] >= 300:
             sh_c = clip_intervals(pad_intervals(b["intervals"].get(d_chr, []), -100), d_lo, d_hi)
             bed_variants.append((f"{lbl} (-100bp core)", sh_c))
@@ -1136,10 +1217,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             pd_c = clip_intervals(pad_intervals(b["intervals"].get(d_chr, []), 100), d_lo, d_hi)
             bed_variants.append((f"{lbl} (+100bp padded)", pd_c))
 
+    # Measure empirical >=Nx footprint for each cluster representative and score every BED variant.
     check5_clusters: Dict[str, dict] = {}
     for cl, rep in rep_by_cluster.items():
         emp_ivs, emp_bp = empirical_depth_slice(samtools, rep["aln_path"], region_str, args.depth_threshold, args.reference)
         comps = []
+        # Compute base-level Recall, Precision, and Jaccard similarity against every candidate BED variant.
         for vname, bivs in bed_variants:
             ov = overlap_bp(emp_ivs, bivs)
             bbp = sum(e - s for s, e in bivs)
@@ -1154,6 +1237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "precision_pct": round(prec, 2),
                 "jaccard": round(jac, 4),
             })
+        # Extrapolate observed slice footprint linearly to whole-genome Mb scale.
         check5_clusters[cl] = {
             "rep_sample_key": rep["sample_key"],
             "empirical_span_bp": emp_bp,
@@ -1161,7 +1245,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "bed_comparisons": comps,
         }
 
-    # Functional coding-exon breakdown when >=2 clusters & --exons-bed provided
+    # Quantify whether discordant PR/CO loci between top two clusters represent coding exons vs intronic/UTR flanks.
     discordant_func = None
     ordered_clusters = list(rep_by_cluster.keys())
     if exons_parsed and len(ordered_clusters) >= 2 and has_comp_panel:
@@ -1174,6 +1258,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"Comparator-ONLY covered in {cl_maj} only (dark in {cl_min})": [],
             f"Comparator-ONLY covered in both {cl_maj} and {cl_min}": [],
         }
+        # Partition exclusive PR/CO targets into cluster-specific vs shared-coverage subsets.
         for key in maj_d:
             ch, s, e, tag = key
             dmaj, dmin = maj_d[key], min_d.get(key, 0.0)
@@ -1188,6 +1273,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 elif dmaj >= thr and dmin >= thr:
                     groups_raw[f"Comparator-ONLY covered in both {cl_maj} and {cl_min}"].append((ch, s, e))
 
+        # Intersect each discordant group with coding exons to distinguish true capture loss from padding differences.
         ex_ivs = exons_parsed["intervals"]
         groups_out = {}
         for gname, loci in groups_raw.items():
@@ -1205,13 +1291,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # =========================================================================
     # CHECK 6: TRIANGULATION & DETERMINISTIC VERDICT
     # =========================================================================
+    # Cross-tabulate empirical kit clusters against Stage 2 Cohort QC tiers to check batch isolation.
     ct_qc = collections.Counter()
     for r in sample_results:
         if r["qc_tier"] is not None:
             ct_qc[(r["cluster"], str(r["qc_tier"]))] += 1
     qc_crosstab = [{"cluster": cl, "qc_tier": qt, "count": cnt} for (cl, qt), cnt in sorted(ct_qc.items())]
 
-    # Deterministic verdict logic
+    # Derive deterministic verdict from significant (>=3% or >=2 samples) kit clusters and slice recall.
     n_tot = len(sample_results)
     significant_clusters = [cl for cl, st in clusters_summary.items() if st["n_samples"] >= max(2, int(0.03 * n_tot)) and cl != "LOW_COVERAGE_OR_OFF_TARGET"]
     maj_cl = ordered_clusters[0]
@@ -1221,6 +1308,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     reasons: List[str] = []
     if len(significant_clusters) >= 2:
+        # Two or more distinct capture-kit signatures detected across the cohort.
         status = "MIXED_KIT_COHORT"
         cl_str = ", ".join(f"{c}={clusters_summary[c]['n_samples']}/{n_tot}" for c in significant_clusters)
         headline = (
@@ -1241,6 +1329,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if qc_crosstab:
             reasons.append("Check Section 6 QC-tier cross-tabulation to verify whether Stage 2 Cohort QC isolated the minority capture-kit batch from Tier 1.")
     elif maj_cl == "PRIMARY_KIT_MATCH" and prim_fp["recall_pct"] >= 70.0:
+        # Homogeneous cohort confirming strong physical agreement with the primary target BED.
         status = "MATCH"
         headline = f"Cohort is capture-kit homogeneous and matches primary BED '{primary_lbl}'."
         reasons.append(
@@ -1248,6 +1337,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"(precision {prim_fp['precision_pct']:.1f}%, Jaccard {prim_fp['jaccard']:.4f})."
         )
     elif prim_fp["recall_pct"] < 50.0 or maj_cl in {"COMPARATOR_KIT_MATCH", "LOW_COVERAGE_OR_OFF_TARGET"}:
+        # Severe empirical discordance: configured target BED does not represent the sequenced capture kit.
         status = "MISMATCH"
         headline = f"Primary BED '{primary_lbl}' does NOT match the empirical capture footprint of this cohort."
         reasons.append(
@@ -1255,6 +1345,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"(Jaccard {prim_fp['jaccard']:.4f}); best raw candidate is '{best_raw_fp['variant']}' (Jaccard {best_raw_fp['jaccard']:.4f})."
         )
     else:
+        # Intermediate match typical of a related kit version or padding convention shift.
         status = "PARTIAL_VARIANT_MATCH"
         headline = f"Cohort is homogeneous ('{maj_cl}') and partially matches '{primary_lbl}' (likely related kit version or padding shift)."
         reasons.append(
@@ -1262,11 +1353,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"(precision {prim_fp['precision_pct']:.1f}%, Jaccard {prim_fp['jaccard']:.4f})."
         )
 
+    # Surface space-delimited BED format hazards explicitly in the verdict reasons.
     if any(b["space_delimited_warning"] for b in parsed_beds.values()):
         bad = [k for k, b in parsed_beds.items() if b["space_delimited_warning"]]
         reasons.append(f"Warning: candidate BED(s) {bad} are space-delimited (not valid tab-delimited BED for bcftools/bedtools/samtools).")
 
-    # Assemble clean JSON report (strip heavy internal intervals & per-interval dicts; redact personal paths if --redact-ids)
+    # Assemble clean JSON report (strip heavy internal intervals & per-interval dicts; redact personal paths if --redact-ids).
     beds_json = {}
     for lbl, info in parsed_beds.items():
         clean = {k: v for k, v in info.items() if k != "intervals"}
@@ -1327,11 +1419,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         },
     }
 
-    # Write JSON
+    # Write machine-readable JSON audit ledger.
     json_path = outdir / "capture_kit_forensics.json"
     json_path.write_text(json.dumps(report, indent=2) + "\n")
 
-    # Write per-sample TSV
+    # Write per-sample forensic summary TSV (using anonymised sample_key when redaction is enabled).
     tsv_path = outdir / "capture_kit_per_sample.tsv"
     cols = [
         "sample_key",
@@ -1357,7 +1449,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for r in sample_results:
             w.writerow({c: ("" if r.get(c) is None else r.get(c)) for c in cols})
 
-    # Write Markdown report
+    # Write human-readable Markdown report for pre-flight review.
     md_path = outdir / "capture_kit_forensics_report.md"
     md_path.write_text(render_markdown_report(report))
 
@@ -1366,6 +1458,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"  TSV : {tsv_path}")
     print(f"  MD  : {md_path}")
 
+    # Optionally convert MIXED_KIT_COHORT / MISMATCH into non-zero exit codes for CI or Nextflow gates.
     if args.strict_exit:
         if status == "MIXED_KIT_COHORT":
             return 2

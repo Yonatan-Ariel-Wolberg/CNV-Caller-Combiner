@@ -60,9 +60,14 @@ params.gnomad_fin             = null
 params.gnomad_mid             = null
 params.gnomad_asj             = null
 
+/**
+ * Collects a population reference file together with any companion `.tbi` or `.csi` index
+ * so Nextflow stages both data and index files inside containerised tasks.
+ */
 def _collect_staged_file_with_index(String raw_path) {
     def staged = []
     if (!raw_path) return staged
+    // Verify the primary reference track exists, then include optional tabix/CSI sidecars
     def f = file(raw_path, checkIfExists: true)
     staged << f
     def tbi = file("${raw_path}.tbi")
@@ -72,12 +77,21 @@ def _collect_staged_file_with_index(String raw_path) {
     return staged
 }
 
+/**
+ * Filters the inter-sample cohort CNV table (`cohort_tsv`) using monotonic unaffected-control
+ * internal allele frequency (IAF <= `max_af`, singleton-preserving) and optional external
+ * multi-population `AF_POPMAX <= max_pop_af`, optionally quarantining non-viable libraries
+ * prior to IAF calculation so failed samples do not inflate internal frequencies.
+ * Emits: `rare_data` tuple `(run_name, *_Rare_CNVs.csv, rare_regions.tsv)`, optional
+ * `excluded_data`, and optional `nonviable_audit`.
+ */
 process FILTER_RARE_CNVS {
     tag "${run_name}"
     label 'pysam'
     publishDir "${params.outdir}/consensus_cohort", mode: params.get('publish_dir_mode', 'copy')
 
     input:
+    // Cohort CNV table plus optional control/pedigree/sex/population/samplesheet/QC sidecars
     tuple val(run_name), path(cohort_tsv)
     path control_samples_file
     path pedigree_file
@@ -85,12 +99,15 @@ process FILTER_RARE_CNVS {
     path pop_manifest_file
     path pop_files
     path samplesheet_file
+    path sample_qc_penalties_file
 
     output:
     tuple val(run_name), path("${params.get('cohort_prefix', 'Cohort')}_Rare_CNVs.csv"), path('rare_regions.tsv'), emit: rare_data
     tuple val(run_name), path("${params.get('cohort_prefix', 'Cohort')}_PopMax_Excluded_CNVs.csv"), emit: excluded_data, optional: true
+    tuple val(run_name), path("${params.get('cohort_prefix', 'Cohort')}_NonViable_PreIAF_Quarantined.tsv"), emit: nonviable_audit, optional: true
 
     script:
+    // Assemble cohort denominator, pedigree, sex-ploidy, and pre-IAF QC quarantine flags
     def prefix       = params.get('cohort_prefix', 'Cohort')
     def genome_build = params.get('genome_build', params.get('build', 'GRCh38'))
     def extra_args   = []
@@ -115,6 +132,14 @@ process FILTER_RARE_CNVS {
     }
     if (params.get('no_deduplicate_families', false)) {
         extra_args << "--no-deduplicate-families"
+    }
+    // Enable pre-IAF quarantine for ultra-low-depth/failed libraries when sample QC penalties are staged
+    def has_qc_penalties = sample_qc_penalties_file && !(sample_qc_penalties_file instanceof Collection && sample_qc_penalties_file.isEmpty())
+    if (has_qc_penalties && params.get('quarantine_nonviable_pre_iaf', true)) {
+        extra_args << "--sample-qc-penalties \"${sample_qc_penalties_file}\""
+        extra_args << "--min-viable-depth ${params.get('quarantine_min_viable_depth', 1.0)}"
+        extra_args << "--quarantine-nonviable-pre-iaf"
+        extra_args << "--output-nonviable-audit \"${prefix}_NonViable_PreIAF_Quarantined.tsv\""
     }
     if (pop_manifest_file) {
         extra_args << "--pop-tracks-manifest \"${pop_manifest_file}\""
@@ -145,6 +170,7 @@ process FILTER_RARE_CNVS {
         }.findAll { it }.join(',')
         if (remapped_vcfs) extra_args << "--pop-vcfs \"${remapped_vcfs}\""
     }
+    // Append individual population-specific reference track flags when configured
     if (params.gnomad_afr)     extra_args << "--gnomad-afr \"${stage_basename(params.gnomad_afr.toString())}\""
     if (params.thousand_g_lwk) extra_args << "--thousand-g-lwk \"${stage_basename(params.thousand_g_lwk.toString())}\""
     if (params.gnomad_nfe)     extra_args << "--gnomad-nfe \"${stage_basename(params.gnomad_nfe.toString())}\""
@@ -157,6 +183,7 @@ process FILTER_RARE_CNVS {
 
     def extra_args_str = extra_args.join(" ")
     """
+    # Filter cohort CNVs by internal allele frequency and optional external population AF_POPMAX
     python3 "${projectDir}/bin/filter_rare_cnvs.py" \\
         --input-tsv "${cohort_tsv}" \\
         --output-csv "${prefix}_Rare_CNVs.csv" \\
@@ -170,13 +197,21 @@ process FILTER_RARE_CNVS {
     """
 }
 
+/**
+ * Filters the inter-sample merged cohort VCF strictly by exact passing variant keys
+ * `(CHROM, POS, END, SVTYPE)` from `rare_regions.tsv` in Python/pysam, preventing duplicate
+ * records or leakage of excluded common/opposite-SVTYPE overlapping calls.
+ * Emits: `rare_vcf`, `rare_tbi`, optional `uncompressed_vcf`, and optional legacy aliases.
+ */
 process FILTER_VCF_BY_RARE_REGIONS {
     label 'pysam'
     tag "${run_name}"
     publishDir "${params.outdir}/consensus_cohort", mode: params.get('publish_dir_mode', 'copy')
 
     input:
+    // Cohort merged VCF paired with passing rare-variant keys, plus optional QC penalties table
     tuple val(run_name), path(merged_vcf), path(rare_regions)
+    path sample_qc_penalties_file
 
     output:
     tuple val(run_name), path('cohort.internal-af-filtered.catboost-validated.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz'), emit: rare_vcf
@@ -186,7 +221,12 @@ process FILTER_VCF_BY_RARE_REGIONS {
     path('frequency-filtered.cohort.cnv.vcf.gz.tbi'), emit: legacy_rare_tbi, optional: true
 
     script:
+    // Pass pre-IAF quarantine flags symmetrically so non-viable carrier calls are also masked in the VCF
     def final_name = "cohort.internal-af-filtered.catboost-validated.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"
+    def has_qc_penalties = sample_qc_penalties_file && !(sample_qc_penalties_file instanceof Collection && sample_qc_penalties_file.isEmpty())
+    def pre_iaf_qc_arg = (has_qc_penalties && params.get('quarantine_nonviable_pre_iaf', true))
+        ? "--sample-qc-penalties \"${sample_qc_penalties_file}\" --min-viable-depth ${params.get('quarantine_min_viable_depth', 1.0)} --quarantine-nonviable-pre-iaf"
+        : ""
     """
     # Exact variant-key (CHROM, POS, END, SVTYPE) filtering in Python/pysam:
     # avoids both -R multi-query duplication and -T --targets-overlap 1 leakage
@@ -196,14 +236,19 @@ process FILTER_VCF_BY_RARE_REGIONS {
         --rare-regions-in "${rare_regions}" \\
         --filter-vcf-out "${final_name}" \\
         --uncompressed-vcf-out "cohort_rare.vcf" \\
-        --legacy-vcf-out "frequency-filtered.cohort.cnv.vcf.gz"
+        --legacy-vcf-out "frequency-filtered.cohort.cnv.vcf.gz" \\
+        ${pre_iaf_qc_arg}
     """
 }
 
-// Backward-compatibility & staging wrappers
+/**
+ * Subworkflow staging all optional control, pedigree, sex, samplesheet, QC-penalty, and
+ * external population reference files (plus tabix/CSI indices) into FILTER_RARE_CNVS.
+ */
 workflow filterRareCnvs {
     take: cohort_ch
     main:
+        // Stage optional cohort metadata sidecars as singleton value channels
         def ctrl_ch = Channel.value(params.get('control_samples', null) ? file(params.control_samples, checkIfExists: true) : [])
         def ped_ch  = Channel.value(params.get('pedigree', null) ? file(params.pedigree, checkIfExists: true) : [])
         def sex_param = params.get('sex_info', null) ?: params.get('sexinfo', null)
@@ -212,6 +257,7 @@ workflow filterRareCnvs {
         def ss_param = params.get('samplesheet_bams', null) ?: params.get('samplesheet_crams', null)
         def ss_ch   = Channel.value(ss_param && file(ss_param).exists() ? file(ss_param) : [])
 
+        // Gather every external population track/VCF referenced across manifest, CLI lists, and named params
         def pop_stage_list = []
         if (params.pop_tracks_manifest) {
             def mf = file(params.pop_tracks_manifest, checkIfExists: true)
@@ -257,16 +303,28 @@ workflow filterRareCnvs {
         }
         def pop_files_ch = Channel.value(pop_stage_list ? pop_stage_list.unique() : [])
 
-        FILTER_RARE_CNVS(cohort_ch, ctrl_ch, ped_ch, sex_ch, man_ch, pop_files_ch, ss_ch)
+        // Stage optional sample QC penalties file for pre-IAF non-viable library quarantine
+        def qc_pen_param = params.get('sample_qc_penalties', null)
+        def qc_pen_ch = Channel.value(qc_pen_param && file(qc_pen_param).exists() ? file(qc_pen_param) : [])
+
+        FILTER_RARE_CNVS(cohort_ch, ctrl_ch, ped_ch, sex_ch, man_ch, pop_files_ch, ss_ch, qc_pen_ch)
     emit:
-        rare_data     = FILTER_RARE_CNVS.out.rare_data
-        excluded_data = FILTER_RARE_CNVS.out.excluded_data
+        rare_data       = FILTER_RARE_CNVS.out.rare_data
+        excluded_data   = FILTER_RARE_CNVS.out.excluded_data
+        nonviable_audit = FILTER_RARE_CNVS.out.nonviable_audit
 }
 
+/**
+ * Subworkflow staging optional `params.sample_qc_penalties` and delegating exact-key
+ * cohort VCF subsetting to FILTER_VCF_BY_RARE_REGIONS.
+ */
 workflow filterVcfByRareRegions {
     take: vcf_and_regions
     main:
-        FILTER_VCF_BY_RARE_REGIONS(vcf_and_regions)
+        // Stage sample QC penalties if configured and present on disk
+        def qc_pen_param = params.get('sample_qc_penalties', null)
+        def qc_pen_ch = Channel.value(qc_pen_param && file(qc_pen_param).exists() ? file(qc_pen_param) : [])
+        FILTER_VCF_BY_RARE_REGIONS(vcf_and_regions, qc_pen_ch)
     emit:
         rare_vcf = FILTER_VCF_BY_RARE_REGIONS.out.rare_vcf
         rare_tbi = FILTER_VCF_BY_RARE_REGIONS.out.rare_tbi

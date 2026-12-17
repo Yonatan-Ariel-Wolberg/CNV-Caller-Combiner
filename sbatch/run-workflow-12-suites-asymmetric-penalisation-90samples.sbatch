@@ -16,8 +16,8 @@
 # =============================================================================
 
 #SBATCH --job-name=asym-12-suites-90samples
-#SBATCH --output=/spaces/ywolberg/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.out
-#SBATCH --error=/spaces/ywolberg/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.err
+#SBATCH --output=/path/to/workspace/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.out
+#SBATCH --error=/path/to/workspace/asymmetric-penalised-12-suites-90samples/slurm-%x-%j.err
 #SBATCH --partition=batch
 #SBATCH --time=96:00:00
 #SBATCH --cpus-per-task=4
@@ -56,9 +56,9 @@ fi
 # -----------------------------------------------------------------------------
 # Base Directories & Cache Setup
 # -----------------------------------------------------------------------------
-BASE_OUTDIR="/spaces/ywolberg/asymmetric-penalised-12-suites-90samples"
-WORKDIR="/spaces/ywolberg/asymmetric-penalised-12-suites-90samples/work"
-CACHE_DIR="/spaces/ywolberg/nxf_cache"
+BASE_OUTDIR="/path/to/workspace/asymmetric-penalised-12-suites-90samples"
+WORKDIR="/path/to/workspace/asymmetric-penalised-12-suites-90samples/work"
+CACHE_DIR="/path/to/workspace/nxf_cache"
 
 mkdir -p "${BASE_OUTDIR}" "${WORKDIR}" "${CACHE_DIR}" "${BASE_OUTDIR}/.nxf_home"
 export NXF_HOME="${BASE_OUTDIR}/.nxf_home"
@@ -69,27 +69,27 @@ export NXF_ANSI_LOG=false
 # HPC Environment Modules & Virtual Environment
 # -----------------------------------------------------------------------------
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
-if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
-    source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+if [ -f "${CNV_VENV_DIR:-$PWD/test_env}/bin/activate" ]; then
+    source ${CNV_VENV_DIR:-$PWD/test_env}/bin/activate
 fi
 
-cd /home/ywolberg/CNV-Caller-Combiner
+cd /path/to/CNV-Caller-Combiner
 
 # Clean any stale locks in nextflow cache safely
-python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --force || true
+python3 /path/to/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --force || true
 
 # -----------------------------------------------------------------------------
 # Input Samplesheet Verification (All 90 Samples)
 # -----------------------------------------------------------------------------
-BAM_SAMPLESHEET="/spaces/ywolberg/2-test-cnv-caller-combiner/samplesheet_bams.tsv"
-PENALTIES_TSV="/home/ywolberg/CNV-Caller-Combiner/data/sample_qc_penalties.tsv"
-CERTIFIED_SAMPLES="/home/ywolberg/CNV-Caller-Combiner/data/certified_reference_samples.txt"
+BAM_SAMPLESHEET="/path/to/workspace/2-test-cnv-caller-combiner/samplesheet_bams.tsv"
+PENALTIES_TSV="/path/to/CNV-Caller-Combiner/data/sample_qc_penalties.tsv"
+CERTIFIED_SAMPLES="/path/to/CNV-Caller-Combiner/data/certified_reference_samples.txt"
 
 # Re-compute penalties if missing
 if [ ! -f "${PENALTIES_TSV}" ]; then
     echo "Generating sample QC penalties mapping..."
-    python3 /home/ywolberg/CNV-Caller-Combiner/bin/compute_sample_qc_penalties.py \
-      --qc-summary-tsv /home/ywolberg/CNV-Caller-Combiner/qc_results_ddd_uk/summary_report/qc_summary_report.csv \
+    python3 /path/to/CNV-Caller-Combiner/bin/compute_sample_qc_penalties.py \
+      --qc-summary-tsv /path/to/CNV-Caller-Combiner/qc_results_ddd_uk/summary_report/qc_summary_report.csv \
       --output-tsv "${PENALTIES_TSV}" \
       --certified-samples-out "${CERTIFIED_SAMPLES}"
 fi
@@ -102,7 +102,7 @@ export EXOMEDEPTH_REFERENCE_SAMPLES="${CERTIFIED_SAMPLES}"
 export CANOES_REFERENCE_SAMPLES="${CERTIFIED_SAMPLES}"
 
 # Target Tractability Consensus BED for downstream CatBoost soft penalisation
-CONSENSUS_BED="/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
+CONSENSUS_BED="/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
 export CONSENSUS_BED="${CONSENSUS_BED}"
 
 # =============================================================================
@@ -131,7 +131,7 @@ run_suite() {
     echo " Strategy: Asymmetric Reference-Query Calling with Sample QC Penalties"
     echo " Start: $(date)"
     echo "=========================================================================="
-    python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --force || true
+    python3 /path/to/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --force || true
 
     nextflow run cnv-caller-combiner.nf \
       -profile "wits,medium,${profile}" \
@@ -149,13 +149,13 @@ run_suite() {
       -resume
 
     # Dynamically compile quality and performance reports directly from empirical run outputs
-    if [ -f "/home/ywolberg/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py" ]; then
-        python3 /home/ywolberg/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py \
+    if [ -f "/path/to/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py" ]; then
+        python3 /path/to/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py \
           --results-dir "${BASE_OUTDIR}/${out_subdir}" || true
     fi
     # Ingest empirical metrics live into SQLite database
-    if [ -f "/home/ywolberg/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py" ]; then
-        python3 /home/ywolberg/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py           --suite-dir "${BASE_OUTDIR}/${out_subdir}"           --suite-code "${phase_name%%:*}"           --qc-mode "Cohort QC Penalised"           --db "/home/ywolberg/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite" || true
+    if [ -f "/path/to/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py" ]; then
+        python3 /path/to/CNV-Caller-Combiner/bin/ingest_suite_metrics_to_sqlite.py           --suite-dir "${BASE_OUTDIR}/${out_subdir}"           --suite-code "${phase_name%%:*}"           --qc-mode "Cohort QC Penalised"           --db "/path/to/CNV-Caller-Combiner/data/cnv_benchmark_manifest.sqlite" || true
     fi
 }
 

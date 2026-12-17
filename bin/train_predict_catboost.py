@@ -49,6 +49,14 @@
 # - 1,000-Iteration Bootstrap Resampling: Computes empirical 95% Confidence Intervals for
 #   Sensitivity, Specificity, Precision, F2-Score, and Matthews Correlation Coefficient (MCC).
 # =================================================================================================
+"""Analytical in silico CNV candidate prioritisation engine powered by CatBoost.
+
+Implements Pathway B analytical validation strictly separated from downstream clinical
+pathogenicity scoring: patient-grouped nested StratifiedGroupKFold/GroupKFold CV,
+fold-nested Platt sigmoid calibration, zero-leakage feature quarantine, Recursive
+TreeSHAP pruning, Bayesian Optuna TPE tuning, patient-clustered block bootstrap CIs,
+and per-carrier Hybrid Clinical Megabase Rescue on multi-sample cohort VCFs.
+"""
 
 import os
 import sys
@@ -93,17 +101,21 @@ try:
     from lib.interval_utils import IntervalIndex, norm_chrom as _norm_chrom, reciprocal_overlap as _reciprocal_overlap
 except Exception:
     def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        """Write suppressed exception details to stderr when CNV_DEBUG is enabled."""
         if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
             __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
     def _cnv_run_diag(fn, *_a, **_kw):
+        """Fallback entrypoint wrapper invoking fn directly when diagnostics are unavailable."""
         return fn() or 0
     IntervalIndex = None
     def _norm_chrom(c):
+        """Normalise chromosome token to canonical chr-prefixed string."""
         s = str(c).strip()
         if s.lower().startswith('chr'):
             s = s[3:]
         return f"chr{s}" if s else ""
     def _reciprocal_overlap(s1, e1, s2, e2):
+        """Compute bilateral reciprocal overlap min(ov/len1, ov/len2) on half-open intervals."""
         if e1 <= s1 or e2 <= s2:
             return 0.0
         ov = min(e1, e2) - max(s1, s2)
@@ -154,9 +166,147 @@ def parse_args():
                              "(auto-discovered alongside <model>.calibration.json when omitted).")
     parser.add_argument('--allow-single-sample-cv', action='store_true',
                         help="Explicitly allow non-grouped StratifiedKFold fallback when N=1 patient (clearly flagged in outputs).")
+    parser.add_argument('--clinical-mb-rescue', action='store_true', default=False,
+                        help="Hybrid clinical Mb-scale rescue: retain multi-caller (>= min-callers) consensus CNVs >= min-bp "
+                             "even when a healthy-control-trained CatBoost model assigns P < threshold (mitigates Mb-scale OOD size-shift).")
+    parser.add_argument('--clinical-mb-rescue-min-bp', type=int, default=1000000,
+                        help="Minimum CNV span in bp for --clinical-mb-rescue (default: 1000000 = 1.0 Mb).")
+    parser.add_argument('--clinical-mb-rescue-min-callers', type=int, default=2,
+                        help="Minimum supporting caller concordance (k) for --clinical-mb-rescue (default: 2).")
     return parser.parse_args()
 
 
+# =============================================================================
+# HYBRID CLINICAL MEGABASE-SCALE RESCUE (PER-CARRIER OOD SIZE-SHIFT GUARD)
+# =============================================================================
+# Why healthy-control-trained CatBoost models need an explicit Mb rescue gate:
+#   When a CatBoost model is trained on healthy reference populations (such as
+#   1000 Genomes controls), genuine >= 1.0 Mb deletions and duplications are
+#   almost completely absent from the positive class, while huge single-caller
+#   GC-wave / arm-drift false positives do occur in the negative class. As a
+#   result, the model learns a negative out-of-distribution (OOD) prior for
+#   megabase-scale spans and can assign P < 0.50 to real paediatric syndromic
+#   CNVs (e.g. 22q11.2del, 15q11-q13, 1p36del) during clinical deployment!
+#
+#   The Hybrid Clinical Mb-Scale Rescue predicate protects those rare clinical
+#   syndromes whenever BOTH conditions hold simultaneously:
+#     1. Structural span >= 1.0 Mb (min_bp = 1,000,000 bp); AND
+#     2. Multi-caller analytical concordance k >= 2 independent callers.
+#   Crucially, on multi-sample cohort VCFs, _carrier_rescue_span_and_k evaluates
+#   each individual carrier's own FORMAT/CONCORDANCE and FORMAT/S_POS..S_END so
+#   that non-qualifying k = 1 single-caller bystanders on the same merged site
+#   can be masked to (None, None) rather than piggybacking on another carrier's
+#   qualifying k >= 2 rescue (see Stage 8 VCF annotation loop below).
+# =============================================================================
+def should_rescue_large_clinical_cnv(size_bp, num_callers, enabled=False, min_bp=1000000, min_callers=2):
+    """
+    Hybrid Clinical Mb-Scale Rescue predicate: returns True when enabled and a
+    consensus call spans >= min_bp with >= min_callers supporting callers.
+    Protects rare paediatric Mb-scale microdeletion/microduplication syndromes from
+    out-of-distribution size-prior suppression in healthy-control-trained CatBoost models.
+    """
+    if not enabled:
+        return False
+    # Reject missing/non-integer spans or caller counts conservatively (fail closed).
+    try:
+        sz = int(size_bp)
+        k = int(num_callers)
+    except (TypeError, ValueError):
+        return False
+    return sz >= int(min_bp) and k >= int(min_callers)
+
+
+def _carrier_rescue_span_and_k(record, sample_name, default_span, info_k):
+    """Return (carrier_span_bp, carrier_k) for one sample on a VCF record."""
+    # Prefer per-sample FORMAT/CONCORDANCE, then unique callers in FORMAT/TOOLS,
+    # falling back to site-level info_k ONLY when per-sample metadata is absent.
+    try:
+        call = record.samples[sample_name]
+    except Exception:
+        return max(0, int(default_span)), info_k
+    sk = 0
+    c_val = call.get('CONCORDANCE', None)
+    if c_val is not None:
+        try:
+            sk = int(c_val[0] if isinstance(c_val, (list, tuple)) else c_val)
+        except (ValueError, TypeError):
+            sk = 0
+    if sk <= 0:
+        t_val = call.get('TOOLS', None)
+        if t_val is not None:
+            if isinstance(t_val, (list, tuple)):
+                toks = [str(x).strip() for x in t_val if str(x).strip() and str(x).strip() != '.']
+            else:
+                toks = [x.strip() for x in str(t_val).split(',') if x.strip() and x.strip() != '.']
+            sk = len(set(toks))
+    if sk <= 0:
+        sk = info_k
+    # Likewise prefer this carrier's own merged interval span (FORMAT/S_END - S_POS)
+    # over the outer multi-sample site envelope so a short bystander never inherits a 1 Mb span.
+    s_span = max(0, int(default_span))
+    s_pos = call.get('S_POS', None)
+    s_end = call.get('S_END', None)
+    if s_pos is not None and s_end is not None:
+        try:
+            sp = int(s_pos[0] if isinstance(s_pos, (list, tuple)) else s_pos)
+            se = int(s_end[0] if isinstance(s_end, (list, tuple)) else s_end)
+            if se > sp:
+                s_span = se - sp
+        except (ValueError, TypeError):
+            pass
+    return s_span, sk
+
+
+def _extract_record_caller_count_and_span(record, eval_samples=None, default_span=0):
+    """
+    Extract maximum (span_bp, caller_concordance) across actual carrier samples in a VCF record,
+    preferring per-carrier FORMAT/CONCORDANCE + FORMAT/S_POS..S_END and falling back to INFO/NUM_TOOLS.
+    """
+    # Resolve site-level caller concordance fallback from INFO/NUM_TOOLS, CONCORDANCE, or TOOLS.
+    info_k = 0
+    try:
+        if 'NUM_TOOLS' in record.info and record.info['NUM_TOOLS'] is not None:
+            nt = record.info['NUM_TOOLS']
+            info_k = int(nt[0] if isinstance(nt, (list, tuple)) else nt)
+        elif 'CONCORDANCE' in record.info and record.info['CONCORDANCE'] is not None:
+            nt = record.info['CONCORDANCE']
+            info_k = int(nt[0] if isinstance(nt, (list, tuple)) else nt)
+        elif 'TOOLS' in record.info and record.info['TOOLS']:
+            tv = record.info['TOOLS']
+            if isinstance(tv, (list, tuple)):
+                toks = [str(x).strip() for x in tv if str(x).strip() and str(x).strip() != '.']
+            else:
+                toks = [x.strip() for x in str(tv).split(',') if x.strip() and x.strip() != '.']
+            info_k = len(set(toks))
+    except (ValueError, TypeError):
+        info_k = 0
+
+    # Take the strongest (k, span) tuple across active carriers to decide site-level eligibility;
+    # Stage 8 then re-verifies every individual carrier to mask non-qualifying k = 1 bystanders.
+    best_k = 0
+    best_span = max(0, int(default_span))
+    if eval_samples:
+        for s in eval_samples:
+            s_span, sk = _carrier_rescue_span_and_k(record, s, default_span, info_k)
+            if (sk, s_span) > (best_k, best_span):
+                best_k = sk
+                best_span = s_span
+    if best_k <= 0:
+        best_k = info_k
+    return best_span, best_k
+
+
+# =============================================================================
+# TRUTH-LABEL INGESTION & CALL-TO-TRUTH GEOMETRIC PROJECTION
+# =============================================================================
+# Benchmark cohorts supply gold-standard CNVs in two distinct formats:
+#   1. Headered TSV/CSV manifests (sample_id, chrom, start, end, cnv_type[, label]);
+#   2. Headerless 5/6-column pipeline BED files where column 4 vs column 5 can
+#      appear in either order (SVTYPE, SAMPLE) or (SAMPLE, SVTYPE).
+# Auto-detecting format from the first non-comment data line avoids brittle CLI
+# flags while normalising chromosomes (stripping 'chr'), integer bounds, and
+# polarity (DEL / DUP / CNV) uniformly across DDD-UK and 1KGP benchmarks.
+# =============================================================================
 def load_truth_labels(truth_file):
     """
     Ingests and harmonizes gold-standard truth annotations from headered TSV/CSV OR
@@ -189,6 +339,7 @@ def load_truth_labels(truth_file):
         'truth_label', 'label', 'class', 'validation_status',
     }
     def _is_int_tok(tok):
+        """Return True if string token parses cleanly as an integer coordinate."""
         try:
             int(tok)
             return True
@@ -338,6 +489,20 @@ def _probes_overlap(probes_entry, start, end):
     return False
 
 
+# =============================================================================
+# CANDIDATE-TO-TRUTH LABEL ASSIGNMENT (EXON-BOUNDED vs BROAD ARRAY TRUTH)
+# =============================================================================
+# Projects each candidate consensus CNV onto gold-standard truth labels within
+# the exact same (sample_id, chrom) and compatible copy-state polarity (DEL <-> DEL,
+# DUP <-> DUP). Converts 1-based VCF POS to 0-based start before computing half-open
+# overlap against BED truth intervals and target capture probes.
+# A candidate receives truth_label = 1 if ANY of three harmonised overlap rules pass:
+#   1. Bilateral reciprocal overlap: both ro_feature >= 0.50 and ro_truth >= 0.50;
+#   2. Unilateral exome containment: ro_feature >= 0.50 on a broader array/WGS truth
+#      interval (t_len >= f_len or ro_truth >= 0.10);
+#   3. Probe-supported intersection: overlap covers >= 1 physical capture probe AND
+#      ro_feature >= 0.20 (preventing tiny 1-bp boundary touches from labelling TPs).
+# =============================================================================
 def map_calls_to_truth(features_df, labels_df, min_reciprocal_overlap=0.5, probes_lookup=None):
     """
     Projects candidate consensus calls onto gold-standard truth annotations using
@@ -412,6 +577,25 @@ def map_calls_to_truth(features_df, labels_df, min_reciprocal_overlap=0.5, probe
     return features
 
 
+# =============================================================================
+# PATIENT-GROUPED CROSS-VALIDATION (ZERO SAMPLE / SIBLING LEAKAGE GUARD)
+# =============================================================================
+# Why standard random K-fold splits are invalid for exome CNV classification:
+#   A single patient exome emits dozens to hundreds of candidate CNVs sharing:
+#     1. Identical sample-level library QC signatures (sample_penalty_omega,
+#        sample_qc_tier, sequencing depth profile, and GC wave distortion); and
+#     2. Correlated or split calls across nearby exons / inherited loci.
+#   If candidate rows are split randomly, tree splits can memorise a patient's
+#   library noise profile in training and recognise the same patient's remaining
+#   calls in validation — inflating AU-ROC and PR-AUC while failing on unseen
+#   clinical patients!
+#
+#   StratifiedGroupKFold (preferred) or GroupKFold keeps EVERY variant from a
+#   given patient strictly in either train or validation, while stratifying
+#   positive-carrier patients evenly across folds. For N = 1 single-patient
+#   cohorts, this function refuses to silently fall back to leaky StratifiedKFold
+#   unless --allow-single-sample-cv is explicitly requested by the user.
+# =============================================================================
 def _make_group_splitter(y, sample_ids, max_splits=5, random_seed=42, allow_single_sample_cv=False):
     """Build a StratifiedGroupKFold (preferred) or GroupKFold splitter safely.
 
@@ -425,12 +609,15 @@ def _make_group_splitter(y, sample_ids, max_splits=5, random_seed=42, allow_sing
     pos_groups = len(np.unique(g_arr[y_arr == 1]))
     neg_groups = len(np.unique(g_arr[y_arr == 0]))
     if n_groups >= 2:
+        # Cap fold count at available distinct patients; prefer StratifiedGroupKFold
+        # whenever at least 2 positive-carrier and 2 negative-carrier patients exist.
         k = min(max_splits, n_groups)
         if StratifiedGroupKFold is not None and min(pos_groups, neg_groups) >= 2:
             k_strat = min(k, pos_groups, neg_groups)
             if k_strat >= 2:
                 return list(StratifiedGroupKFold(n_splits=k_strat, shuffle=True, random_state=random_seed).split(np.zeros(len(y_arr)), y_arr, groups=g_arr))
         return list(GroupKFold(n_splits=k).split(np.zeros(len(y_arr)), y_arr, groups=g_arr))
+    # Fail closed on N = 1 unless the caller explicitly opts into non-grouped CV.
     if not allow_single_sample_cv:
         return []
     min_class = min(int((y_arr == 1).sum()), int((y_arr == 0).sum()))
@@ -443,6 +630,8 @@ def _make_group_splitter(y, sample_ids, max_splits=5, random_seed=42, allow_sing
 
 def _drop_constant_columns(X_train_df):
     """Return columns with >1 distinct finite value strictly inside a training fold (AUD-034)."""
+    # Prune dead/all-NaN/constant features strictly using training-fold statistics
+    # so validation-fold distributions never influence feature eligibility.
     keep = []
     for col in X_train_df.columns:
         vals = X_train_df[col].dropna()
@@ -451,6 +640,26 @@ def _drop_constant_columns(X_train_df):
     return keep if keep else list(X_train_df.columns)
 
 
+# =============================================================================
+# FOLD-NESTED PLATT SIGMOID CALIBRATION & CLASS-IMBALANCE WEIGHTING
+# =============================================================================
+# Why raw CatBoost scores under scale_pos_weight = N_neg / N_pos need Platt calibration:
+#   1. True CNVs are rare compared to false-positive exome segments (often 1:20
+#      to 1:100). Setting scale_pos_weight = N_neg / N_pos prevents gradient
+#      boosting from collapsing onto the majority-negative class, shifting raw
+#      log-odds margins onto an effective 50/50 balanced prior.
+#   2. Because each outer CV fold sees a slightly different N_neg / N_pos ratio
+#      and tree depth/iteration count, raw validation probabilities across outer
+#      folds do not sit on an identical probability scale, and they do NOT reflect
+#      true cohort prevalence P(y=1 | x).
+#   3. Fitting a 1-D unregularised logistic regression (Platt scaling, C = 1e6)
+#      strictly on INNER patient-grouped out-of-fold raw margins inside each
+#      outer training fold produces TWO leakage-free calibrated outputs:
+#        * cal_bal  (class_weight='balanced'): aligned across all outer folds
+#          for uniform pooling at decision threshold = 0.50;
+#        * cal_prev (unweighted logistic fit): true prevalence-calibrated
+#          posterior probability P(y = 1 | x) for calibration diagnostics.
+# =============================================================================
 def _calibrate_fold_scores_platt(fold_hp, X_tr, y_tr, g_tr, raw_va_margins, random_seed=42):
     """Fit inner-CV Platt sigmoid calibration strictly inside training fold (AUD-034).
 
@@ -463,10 +672,13 @@ def _calibrate_fold_scores_platt(fold_hp, X_tr, y_tr, g_tr, raw_va_margins, rand
     n_pos_tr = int((y_tr == 1).sum())
     n_neg_tr = int((y_tr == 0).sum())
     pos_groups = len(np.unique(np.asarray(g_tr, dtype=str)[np.asarray(y_tr) == 1]))
+    # Guard against tiny folds lacking enough positive patients for inner CV;
+    # fall back cleanly to clipped sigmoid(margin) rather than overfitting Platt.
     if n_pos_tr < 4 or n_neg_tr < 4 or pos_groups < 2:
         raw_probs = 1.0 / (1.0 + np.exp(-np.clip(raw_va_margins, -30.0, 30.0)))
         return raw_probs, raw_probs
 
+    # Generate inner patient-grouped OOF raw margins strictly within the outer training fold.
     inner_splits = _make_group_splitter(y_tr, g_tr, max_splits=min(3, pos_groups), random_seed=random_seed + 100)
     inner_oof_margins = np.full(len(y_tr), np.nan, dtype=float)
     for idx_i, (itr, iva) in enumerate(inner_splits):
@@ -489,12 +701,12 @@ def _calibrate_fold_scores_platt(fold_hp, X_tr, y_tr, g_tr, raw_va_margins, rand
     y_in = np.asarray(y_tr.iloc[valid], dtype=int)
     m_va = np.asarray(raw_va_margins, dtype=float).reshape(-1, 1)
 
-    # Balanced-prior Platt for uniform cross-fold pooling at threshold=0.5
+    # Balanced-prior Platt for uniform cross-fold pooling at threshold = 0.50
     platt_bal = LogisticRegression(C=1e6, class_weight='balanced', solver='lbfgs', max_iter=500)
     platt_bal.fit(m_in, y_in)
     cal_bal = platt_bal.predict_proba(m_va)[:, 1]
 
-    # Prevalence-calibrated Platt posterior P(y=1 | x)
+    # Prevalence-calibrated Platt posterior P(y = 1 | x)
     platt_prev = LogisticRegression(C=1e6, solver='lbfgs', max_iter=500)
     platt_prev.fit(m_in, y_in)
     cal_prev = platt_prev.predict_proba(m_va)[:, 1]
@@ -502,6 +714,9 @@ def _calibrate_fold_scores_platt(fold_hp, X_tr, y_tr, g_tr, raw_va_margins, rand
 
 
 def _sigmoid_margins(margins):
+    """Map raw log-odds margins through the numerically clamped logistic sigmoid in (0, 1)."""
+    # Clipping inputs to [-30, 30] eliminates IEEE-754 exp() overflow while keeping
+    # output probabilities accurate to < 1e-13.
     arr = np.asarray(margins, dtype=float)
     return 1.0 / (1.0 + np.exp(-np.clip(arr, -30.0, 30.0)))
 
@@ -537,6 +752,16 @@ def _extract_model_scale_pos_weight(cb_model):
     return 1.0
 
 
+# =============================================================================
+# DEPLOYMENT PLATT SIDECAR SERIALISATION & POLARITY-CONSISTENT L2R FEATURE
+# =============================================================================
+# When training completes, _fit_deploy_platt_calibrator fits BOTH prevalence-
+# calibrated and balanced-prior logistic calibrators strictly on pooled outer-CV
+# OOF raw margins (never in-sample training margins, which are overconfident!).
+# Serialising these two (coef, intercept) pairs into catboost_model.calibration.json
+# lets frozen pretrained inference on unlabelled clinical cohorts (e.g. DDD-Africa)
+# reproduce the exact calibrated probability scale without refitting on target data.
+# =============================================================================
 def _fit_deploy_platt_calibrator(oof_margins, y, feature_names, scale_weight, pg_active):
     """Fit prevalence- and balanced-prior Platt calibrators strictly on OOF raw margins (HIGH-05)."""
     m_arr = np.asarray(oof_margins, dtype=float)
@@ -573,6 +798,15 @@ def _fit_deploy_platt_calibrator(oof_margins, y, feature_names, scale_weight, pg
     }
 
 
+# =============================================================================
+# SIGNED POLARITY-CONCORDANT LOG2 RATIO (SIGN-FLIPPED BY DEL vs DUP)
+# =============================================================================
+# Raw log2 depth ratio is negative for true deletions (approx -1.0) and positive
+# for true duplications (approx +0.58). Multiplying l2r by +1 for DUP (cnv_type=1)
+# and -1 for DEL (cnv_type=0) produces a single unified biophysical strength score
+# that is POSITIVE whenever read depth agrees with the called copy-state polarity
+# and NEGATIVE on polarity-inverted caller artefacts (e.g. a <DEL> over a copy gain).
+# =============================================================================
 def _ensure_polarity_consistent_l2r(df):
     """Derive signed polarity-consistent log2 ratio (+ve when copy signal matches SVTYPE; HIGH-05)."""
     if 'polarity_consistent_l2r' in df.columns and df['polarity_consistent_l2r'].notna().any():
@@ -593,6 +827,15 @@ def _ensure_polarity_consistent_l2r(df):
     )
 
 
+# =============================================================================
+# RECURSIVE TREESHAP FEATURE ELIMINATION (NESTED INSIDE TRAINING FOLD)
+# =============================================================================
+# Pruning collinear or noisy features via CatBoost's native RecursiveByShapValues
+# reduces overfitting and sharpens clinical interpretability. Critically, this
+# routine runs strictly inside each outer training fold (using an internal
+# patient-grouped train/eval split of X_tr alone) so held-out validation patients
+# never influence which features are kept.
+# =============================================================================
 def run_recursive_shap_feature_selection(X, y, sample_ids, n_features=12, eval_metric='PRAUC', random_seed=42):
     """
     Executes automated recursive feature pruning using CatBoost's native RecursiveByShapValues
@@ -681,10 +924,12 @@ def run_group_aware_optuna_tuning(X, y, sample_ids, n_trials=30, eval_metric='PR
             'rsm': 0.8
         }, 0.0
 
-    # Pre-build deterministic StratifiedGroupKFold inner splits once
+    # Pre-build deterministic StratifiedGroupKFold inner splits once so every Optuna
+    # trial is evaluated on the exact same patient partitions (zero fold-jitter noise).
     inner_splits = _make_group_splitter(y, sample_ids, max_splits=5, random_seed=random_seed)
 
     def objective(trial):
+        """Evaluate one Optuna hyperparameter proposal across patient-grouped inner CV folds."""
         params = {
             'iterations': trial.suggest_int('iterations', 100, 350, step=50),
             'depth': trial.suggest_int('depth', 4, 7),
@@ -697,6 +942,8 @@ def run_group_aware_optuna_tuning(X, y, sample_ids, n_trials=30, eval_metric='PR
             'verbose': 0
         }
 
+        # Score candidate hyperparameters strictly without passing (X_val, y_val) to
+        # eval_set / early_stopping_rounds, eliminating validation-fold early-stopping leakage.
         scores = []
         for train_idx, val_idx in inner_splits:
             X_train, y_train = X.iloc[train_idx], y.iloc[train_idx]
@@ -715,6 +962,7 @@ def run_group_aware_optuna_tuning(X, y, sample_ids, n_trials=30, eval_metric='PR
             val_probs = model.predict_proba(X_val)[:, 1]
             val_preds = (val_probs >= 0.5).astype(int)
 
+            # Support PR-AUC (default for imbalanced CNV triage), F2 (recall-weighted), or MCC.
             if eval_metric == 'PRAUC':
                 score = float(average_precision_score(y_val, val_probs))
             elif eval_metric == 'F2':
@@ -738,11 +986,17 @@ def run_group_aware_optuna_tuning(X, y, sample_ids, n_trials=30, eval_metric='PR
 
 
 def main():
+    """Run the complete Pathway B CatBoost training, calibration, bootstrap, and VCF filtering workflow."""
     args = parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
 
     # -------------------------------------------------------------------------
-    # STAGE 1: Feature Matrix Aggregation & Ingestion
+    # STAGE 1: Feature Matrix Aggregation & Sample-ID Crosswalk Ingestion
+    # -------------------------------------------------------------------------
+    # Recursively discovers per-sample *_features.tsv tables emitted by Stage 6
+    # feature_extraction.py, concatenates them into a cohort-wide candidate matrix,
+    # and optionally translates sample IDs via --map-file so feature rows, truth
+    # BED intervals, and multi-sample VCF columns share canonical identifiers.
     # -------------------------------------------------------------------------
     tsv_files = sorted(list(set(
         glob.glob(os.path.join(args.features_dir, '**/*_features.tsv'), recursive=True) +
@@ -824,17 +1078,31 @@ def main():
     _ensure_polarity_consistent_l2r(merged)
 
     # -------------------------------------------------------------------------
-    # STAGE 3: Strict Analytical Quarantining of Confounding Features
+    # STAGE 3: Feature-Contract Lock & Zero-Leakage Exclusions
     # -------------------------------------------------------------------------
-    # METHODOLOGICAL RATIONALE:
-    # 1. 'is_precise' & 'is_sv_refined': Breakpoint reconciliation is naturally restricted in
-    #    short-read exomes because intronic breakpoints remain unsequenced. Penalizing unrefined
-    #    calls would artificially drop true multi-exon deletions.
-    # 2. 'strvctvre', 'strvctvre_score', 'phen2gene_score', 'biological_priority_score':
-    #    Pathogenicity priors belong to CLINICAL UTILITY, not ANALYTICAL VALIDITY. CatBoost must
-    #    discriminate physical CNVs from sequencing artifacts, completely blind to phenotype.
-    # 3. 'chrom_encoded': Excluded to prevent chromosomal memorisation / cohort-specific
-    #    karyotype leakage across folds and to preserve cross-cohort transferability.
+    # Why these four classes of columns are strictly excluded from CatBoost:
+    #   1. Breakpoint-refinement flags ('is_precise', 'is_sv_refined'):
+    #      In short-read exomes, true CNV breakpoints usually lie inside uncaptured
+    #      introns, so split-read refinement succeeds on only a small minority of
+    #      calls. Feeding refinement flags into CatBoost would penalise genuine
+    #      multi-exon read-depth deletions simply because their breakends sit off-bait.
+    #   2. Clinical pathogenicity priors ('strvctvre', 'strvctvre_score',
+    #      'phen2gene_score', 'biological_priority_score'):
+    #      Under Pathway B separation, Stage 7 validates *physical analytical truth*
+    #      blind to disease phenotype; including pathogenicity priors would create
+    #      circularity with Stage 9/14 clinical scoring and drop benign true CNVs
+    #      needed for unbiased benchmark evaluation.
+    #   3. Genomic coordinates & chromosome identity ('chrom_encoded', 'start', 'end'):
+    #      Prevents trees from memorising cohort-specific karyotype hotspots (e.g.
+    #      recurrent 22q11.2 or chrX loci) instead of learning transferable biophysical
+    #      signal-to-noise patterns that generalise from DDD-UK/1KGP to DDD-Africa.
+    #      (Note: DRAGEN outputs are similarly kept absent from cross-cohort open-source
+    #      models unless DRAGEN is genuinely available across both train and target cohorts.)
+    #   4. Exact collinear duplicate aliases ('is_gcnv', 'number_of_callers',
+    #      'bin_weight', 'depth_ratio'):
+    #      Retained in the feature TSV for backward compatibility, but excluded here
+    #      so TreeSHAP attribution is never split arbitrarily across identical twins.
+    # -------------------------------------------------------------------------
     excluded_cols = [
         'sample_id', 'chrom', 'chrom_encoded', 'start', 'end', 'cnv_type_norm',
         'is_precise', 'is_sv_refined', 'strvctvre_score', 'biological_priority_score',
@@ -848,7 +1116,15 @@ def main():
     X = merged[X_cols].select_dtypes(include=[np.number])
     sample_ids = merged['sample_id'].astype(str)
 
-    # Pangenome feature governance: paired ablation switch & mixed-aligner confounding guard
+    # -------------------------------------------------------------------------
+    # Pangenome Feature Governance & Mixed-Aligner Confounding Guard:
+    # Because CatBoost uses nan_mode='Min', mixing vg giraffe pangenome BAMs
+    # (finite pg_* values) with linear BWA-MEM BAMs (all-NaN pg_* columns) in
+    # the same training run lets decision trees branch on "pg_* is NaN" as an
+    # aligner/batch proxy rather than CNV biology! Whenever 0 < n_pg < n_total
+    # training samples carry pg_* metrics, we auto-quarantine all pg_* columns
+    # unless --allow-mixed-aligner-pg-features is explicitly passed.
+    # -------------------------------------------------------------------------
     pg_cols_present = [c for c in X.columns if c.startswith('pg_')]
     bam_pg_cols = [c for c in pg_cols_present if c != 'pg_refgap_overlap_pct']
     mixed_aligner_quarantined = False
@@ -893,12 +1169,24 @@ def main():
     evaluation_protocol_label = "Nested Patient-Grouped Out-of-Fold Cross-Validation"
     evaluation_mode_key = "nested_stratified_patient_grouped_oof_cv"
     if has_pretrained:
+        # ---------------------------------------------------------------------
+        # FROZEN PRETRAINED INFERENCE PATH (FEATURE-CONTRACT LOCK + PLATT SIDECAR)
+        # ---------------------------------------------------------------------
+        # Reconstructs the EXACT ordered feature matrix expected by the serialised
+        # CatBoost .cbm model (filling any absent feature with NaN for native
+        # nan_mode='Min' routing, and warning loudly if >90% of pangenome pg_*
+        # columns are NaN on a linear-aligned target cohort).
+        # Applies the companion OOF Platt calibrator sidecar (.calibration.json)
+        # to raw log-odds margins when present; refuses to mislabel raw skewed
+        # scale_pos_weight scores as calibrated if the sidecar is missing.
+        # ---------------------------------------------------------------------
         logging.info(f"Inference-only deployment mode: loading frozen CatBoost model from {args.pretrained_model}")
         pretrained_model = CatBoostClassifier()
         pretrained_model.load_model(args.pretrained_model)
         model_features = list(pretrained_model.feature_names_ or [])
         if not model_features:
             model_features = list(X.columns)
+        # Align inference columns strictly in the model's frozen feature order (feature-contract lock).
         X_infer = pd.DataFrame(index=merged.index)
         missing_feats = []
         for mf in model_features:
@@ -987,6 +1275,16 @@ def main():
 
         # -------------------------------------------------------------------------
         # STAGES 4 & 5: Nested Zero-Leakage Patient-Grouped Out-of-Fold Evaluation
+        # -------------------------------------------------------------------------
+        # Every adaptive preprocessing and tuning decision — dropping constant
+        # columns, Recursive TreeSHAP feature pruning, Optuna Bayesian TPE
+        # hyperparameter search, scale_pos_weight calculation, and inner-CV Platt
+        # sigmoid calibration — is executed STRICTLY INSIDE each outer training
+        # fold so held-out validation patients remain 100% unseen until scoring.
+        # After all outer folds finish, a single deployment model (catboost_model.cbm)
+        # and its OOF Platt sidecar (catboost_model.calibration.json) are fit on
+        # the full cohort using consensus hyperparameters (median across folds)
+        # strictly for downstream external-cohort inference (never evaluated in-sample).
         # -------------------------------------------------------------------------
         cb_threads = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else min(4, os.cpu_count() or 2)
         base_model_params = {
@@ -1114,6 +1412,8 @@ def main():
                         )
                         fold_hp.update(best_bp)
 
+                    # Compute fold-specific inverse-prevalence weight: w_fold = N_neg_tr / N_pos_tr.
+                    # Recomputing inside each fold guarantees zero label-prevalence leakage from X_va.
                     fold_scale_weight = float(n_neg_tr) / float(n_pos_tr)
                     fold_hp['scale_pos_weight'] = fold_scale_weight
                     fold_hp['random_seed'] = 42 + fold_idx
@@ -1122,7 +1422,8 @@ def main():
                     fold_model.fit(X_tr[fold_feats], y_tr)
 
                     # Out-of-fold margins calibrated via fold-nested Platt scaling so pooled
-                    # OOF scores share a uniform calibrated decision scale across folds (AUD-034)
+                    # OOF scores share a uniform calibrated 50/50 balanced decision scale
+                    # across folds (va_probs_bal) alongside prevalence posteriors (va_probs_prev).
                     va_margins = fold_model.predict(X_va[fold_feats], prediction_type='RawFormulaVal')
                     oof_raw_margins[va_idx] = va_margins
                     va_probs_bal, va_probs_prev = _calibrate_fold_scores_platt(
@@ -1224,10 +1525,38 @@ def main():
 
     merged['pred_prob'] = probs
     merged['pred_prob_calibrated'] = oof_probs_calibrated
-    merged['pred_label'] = (probs >= args.threshold).astype(int)
+    mb_rescue_enabled = bool(getattr(args, 'clinical_mb_rescue', False))
+    mb_rescue_min_bp = int(getattr(args, 'clinical_mb_rescue_min_bp', 1000000))
+    mb_rescue_min_callers = int(getattr(args, 'clinical_mb_rescue_min_callers', 2))
+    if mb_rescue_enabled:
+        k_col = next(
+            (c for c in ('num_tools', 'concordance', 'caller_count', 'n_callers', 'caller_votes') if c in merged.columns),
+            None,
+        )
+        k_vals = pd.to_numeric(merged[k_col], errors='coerce').fillna(0).astype(int) if k_col else pd.Series(0, index=merged.index)
+        span_vals = (pd.to_numeric(merged['end'], errors='coerce').fillna(0) - pd.to_numeric(merged['start'], errors='coerce').fillna(0)).clip(lower=0)
+        merged['mb_rescued'] = (
+            (probs < args.threshold)
+            & (span_vals >= mb_rescue_min_bp)
+            & (k_vals >= mb_rescue_min_callers)
+        ).astype(int)
+        merged['pred_label'] = ((probs >= args.threshold) | (merged['mb_rescued'] == 1)).astype(int)
+        logging.info(
+            f"Hybrid Clinical Mb-Scale Rescue active (>= {mb_rescue_min_bp:,} bp & k >= {mb_rescue_min_callers}): "
+            f"rescued {int(merged['mb_rescued'].sum()):,} candidate rows below P < {args.threshold}."
+        )
+    else:
+        merged['mb_rescued'] = 0
+        merged['pred_label'] = (probs >= args.threshold).astype(int)
 
     # -------------------------------------------------------------------------
     # STAGE 6: Out-of-Fold Diagnostic Discrimination Curves & SHAP Value Export
+    # -------------------------------------------------------------------------
+    # Computes strictly out-of-fold AU-ROC and step-function Precision-Recall AUC
+    # (Average Precision, preferred under strong class imbalance because ROC-AUC
+    # can appear inflated when true negatives vastly outnumber true positives).
+    # Also exports variant-level TreeSHAP attributions computed strictly on held-out
+    # validation folds so feature-importance plots reflect true generalisation.
     # -------------------------------------------------------------------------
     auroc = 0.0
     prauc = 0.0
@@ -1263,9 +1592,18 @@ def main():
     # -------------------------------------------------------------------------
     # STAGE 7: 1,000-Iteration Patient-Clustered Block Bootstrap (95% CI)
     # -------------------------------------------------------------------------
-    # Compares:
-    #   Condition A: Baseline Workflow (Without CatBoost: all consensus calls accepted)
-    #   Condition B: Pathway B (With CatBoost In Silico Validation: score >= threshold)
+    # Why patient-clustered block bootstrap replaces row-level resampling:
+    #   Calls from the same patient are statistically correlated (shared capture
+    #   library, depth variance, and QC tier). Resampling individual variant rows
+    #   treats correlated observations as independent and underestimates variance,
+    #   yielding artificially narrow confidence intervals.
+    #   Instead, we partition patients into positive-carrier patients and
+    #   negative-only patients, resample WHOLE PATIENT BLOCKS with replacement
+    #   within each stratum (1,000 iterations), and extract empirical 2.5th and
+    #   97.5th percentiles comparing:
+    #     Condition A: Baseline Workflow (Without CatBoost: all consensus calls accepted)
+    #     Condition B: Pathway B (With CatBoost In Silico Validation: score >= threshold)
+    # -------------------------------------------------------------------------
     def run_bootstrap_resampling(y_true, y_pred, groups=None, n_bootstraps=1000, seed=42):
         """Stratified patient-clustered block bootstrap preserving positive-patient count (AUD-113)."""
         rng = np.random.RandomState(seed)
@@ -1275,6 +1613,8 @@ def main():
         sens_list, prec_list, spec_list, f2_list, mcc_list = [], [], [], [], []
         n_iters = n_bootstraps if (n >= 10 and n_pos > 0 and n_neg > 0) else 1
 
+        # Partition patient blocks into positive-carrying vs negative-only strata so
+        # every bootstrap replicate preserves the cohort's positive-patient count.
         use_strat_block = False
         use_block = False
         pos_group_indices, neg_group_indices, group_indices = [], [], []
@@ -1317,6 +1657,7 @@ def main():
             cm = confusion_matrix(yt_b, yp_b, labels=[0, 1])
             tn, fp, fn, tp = cm.ravel()
 
+            # Compute per-replicate Sensitivity, Precision, Specificity, F2 (beta=2), and MCC.
             sens = tp / (tp + fn) if (tp + fn) > 0 else np.nan
             prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
             spec = tn / (tn + fp) if (tn + fp) > 0 else np.nan
@@ -1332,6 +1673,7 @@ def main():
             mcc_list.append(mcc)
 
         def _ci(vals):
+            """Return (mean, 2.5th percentile, 97.5th percentile) across bootstrap replicates."""
             if not vals:
                 return (0.0, 0.0, 0.0)
             return (float(np.mean(vals)), float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5)))
@@ -1377,7 +1719,10 @@ def main():
     # STAGE 8: VCF In Silico Prioritization & INFO Annotation Injection
     # -------------------------------------------------------------------------
     # Export complete candidate-level OOF scoring table for downstream dual-track benchmarking
-    scored_cols = [c for c in ['sample_id', 'chrom', 'start', 'end', 'cnv_type', 'cnv_type_norm', 'truth_label', 'pred_prob', 'pred_prob_calibrated', 'pred_label'] if c in merged.columns]
+    scored_base_cols = ['sample_id', 'chrom', 'start', 'end', 'cnv_type', 'cnv_type_norm', 'truth_label', 'pred_prob', 'pred_prob_calibrated', 'pred_label']
+    if mb_rescue_enabled:
+        scored_base_cols.append('mb_rescued')
+    scored_cols = [c for c in scored_base_cols if c in merged.columns]
     merged[scored_cols].to_csv(os.path.join(args.output_dir, 'catboost_scored_candidates.tsv'), sep='\t', index=False)
     logging.info(f"Exported {len(merged):,} scored candidate predictions to catboost_scored_candidates.tsv")
 
@@ -1401,9 +1746,12 @@ def main():
         ]
         logging.info(f"Identified {len(vcf_files)} candidate VCF files to annotate and filter.")
 
-    # Build SVTYPE-concordant lookup maps supporting raw/mapped IDs & Stage 7 ORIG_POS/ORIG_END (AUD-003)
+    # Build SVTYPE-concordant lookup maps supporting raw/mapped IDs & Stage 7 ORIG_POS/ORIG_END (AUD-003).
+    # Because breakpoint refinement can shift coordinates into flanking introns after feature extraction,
+    # lookup_prob queries both refined (POS, END) and pre-refinement (ORIG_POS, ORIG_END) keys cleanly.
     active_id_map = id_map if ('id_map' in locals() and id_map) else {}
     def _norm_sample(sid):
+        """Translate a sample identifier through active_id_map when a sample crosswalk is loaded."""
         s_clean = str(sid).strip()
         return active_id_map.get(s_clean, s_clean)
 
@@ -1420,6 +1768,7 @@ def main():
         pred_by_sample_chrom_type.setdefault((s_id, chrom, svt), []).append((start, end, prob))
 
     def _record_svtype_cb(rec):
+        """Extract canonical DEL, DUP, or CNV copy-state from a pysam VCF record."""
         try:
             svt = rec.info.get('SVTYPE') if 'SVTYPE' in rec.info else None
         except Exception:
@@ -1513,11 +1862,12 @@ def main():
                                     "CatBoost out-of-fold calibrated balanced analytical validity decision score")
             if "IN_SILICO_VALIDATED" not in header_out.info:
                 header_out.info.add("IN_SILICO_VALIDATED", "1", "String",
-                                    "Analytical in silico validation status: PASS (score >= threshold) or FAIL")
+                                    "Analytical in silico validation status: PASS (score >= threshold), PASS_MB_RESCUE (hybrid >=1Mb multi-caller rescue), or FAIL")
 
             vcf_out = pysam.VariantFile(output_vcf_path, 'wz' if write_gz else 'w', header=header_out)
 
             written_count = 0
+            mb_rescued_vcf_count = 0
             total_count = 0
             for record in vcf_in:
                 total_count += 1
@@ -1550,9 +1900,16 @@ def main():
                 except (ValueError, TypeError):
                     orig_pos, orig_end = None, None
 
-                # Evaluate posterior probability strictly across actual carrier samples (AUD-003 / D3-08).
-                # Supports both standard diploid/haploid GT cohort VCFs and legacy SURVIVOR cohort VCFs
-                # where GT is missing (None, None) and carrier status is encoded in FORMAT/TY.
+                # -------------------------------------------------------------
+                # STRICT CARRIER-ONLY SCORE EVALUATION (AUD-003 / D3-08)
+                # -------------------------------------------------------------
+                # On multi-sample cohort VCFs, evaluating scores across non-carrier
+                # (0/0 or ./.) samples would return 0.0 or pull unrelated intervals.
+                # We isolate strictly the samples carrying an alternate allele on
+                # this record — supporting BOTH standard diploid/haploid GT calls
+                # AND legacy SURVIVOR VCFs whose GT is './.' while carrier polarity
+                # is stored in FORMAT/TY — and score the site by max carrier score.
+                # -------------------------------------------------------------
                 if len(vcf_samples) > 1:
                     carrier_samples = []
                     has_any_called_gt = False
@@ -1571,6 +1928,7 @@ def main():
                             if ty_str in ('DEL', 'DUP', 'LOSS', 'GAIN', 'CNV'):
                                 has_any_ty_carrier = True
                                 carrier_samples.append(s)
+                    # Only fall back to all VCF samples if the site lacks any GT or TY carrier tags.
                     eval_samples = carrier_samples if (has_any_called_gt or has_any_ty_carrier) else vcf_samples
                     max_prob = max(
                         (lookup_prob(s, r_chrom, r_svtype, r_start, r_end, orig_pos, orig_end) for s in eval_samples),
@@ -1578,10 +1936,14 @@ def main():
                     )
                     keep = max_prob >= args.threshold
                     prob = max_prob
+                    rescue_eval_samples = eval_samples
                 elif len(vcf_samples) == 1:
+                    # Single-sample VCF fast path: direct score lookup for the sole patient.
                     prob = lookup_prob(sample_id, r_chrom, r_svtype, r_start, r_end, orig_pos, orig_end)
                     keep = prob >= args.threshold
+                    rescue_eval_samples = [vcf_samples[0]]
                 else:
+                    # Sites-only VCF fallback (0 sample columns): match by SVTYPE + >=50% RO or +/-50 bp.
                     site_candidates = []
                     for (s, c, t), cand in pred_by_sample_chrom_type.items():
                         if c != r_chrom or (r_svtype != 'CNV' and t != 'CNV' and t != r_svtype):
@@ -1593,11 +1955,69 @@ def main():
                                 site_candidates.append(p)
                     prob = max(site_candidates, default=0.0)
                     keep = prob >= args.threshold
+                    rescue_eval_samples = None
+
+                # -------------------------------------------------------------
+                # PER-CARRIER HYBRID CLINICAL MEGABASE RESCUE (PASS_MB_RESCUE)
+                # -------------------------------------------------------------
+                # When a site scores below the CatBoost threshold (keep == False)
+                # yet --clinical-mb-rescue is active:
+                #   1. First test whether ANY carrier on the VCF record satisfies
+                #      span >= 1.0 Mb AND k >= 2 supporting callers.
+                #   2. On multi-sample cohort VCFs, strictly re-verify EVERY
+                #      individual carrier with info_k=0 (ignoring site-wide max k):
+                #        * Qualifying carriers (carrier_span >= 1.0 Mb AND
+                #          carrier_k >= 2) remain genotyped on the rescued record.
+                #        * Non-qualifying k = 1 single-caller bystanders (e.g.
+                #          chromosome-arm coverage drift in a noisy library) have
+                #          their genotype masked to (None, None) ('./.') so
+                #          singleton artefact noise can NEVER leak into a
+                #          PASS_MB_RESCUE site via another patient's rescue!
+                #   3. Only emit the record (tagged IN_SILICO_VALIDATED=PASS_MB_RESCUE)
+                #      if at least one qualifying carrier survives per-carrier gating.
+                # -------------------------------------------------------------
+                rescued_here = False
+                if not keep and mb_rescue_enabled:
+                    rec_span, rec_k = _extract_record_caller_count_and_span(
+                        record,
+                        eval_samples=rescue_eval_samples,
+                        default_span=max(0, r_end - r_start),
+                    )
+                    if should_rescue_large_clinical_cnv(
+                        rec_span, rec_k, enabled=True, min_bp=mb_rescue_min_bp, min_callers=mb_rescue_min_callers
+                    ):
+                        # In multi-sample cohort VCFs, enforce strict per-carrier k >= min_callers & span >= min_bp
+                        # so k=1 single-caller arm-drift bystanders cannot piggyback on another carrier's k>=2 rescue.
+                        if len(vcf_samples) > 1 and rescue_eval_samples:
+                            qualifying_carriers = 0
+                            for s in rescue_eval_samples:
+                                s_span, sk = _carrier_rescue_span_and_k(
+                                    record, s, default_span=max(0, r_end - r_start), info_k=0
+                                )
+                                if should_rescue_large_clinical_cnv(
+                                    s_span, sk, enabled=True, min_bp=mb_rescue_min_bp, min_callers=mb_rescue_min_callers
+                                ):
+                                    qualifying_carriers += 1
+                                else:
+                                    # Mask non-qualifying k=1 bystander genotype to missing './.' so singleton
+                                    # noise cannot propagate downstream into IAF filtering or clinical sign-out.
+                                    try:
+                                        record.samples[s]['GT'] = (None, None)
+                                    except Exception:
+                                        pass
+                            if qualifying_carriers > 0:
+                                keep = True
+                                rescued_here = True
+                                mb_rescued_vcf_count += 1
+                        else:
+                            keep = True
+                            rescued_here = True
+                            mb_rescued_vcf_count += 1
 
                 if keep:
                     try:
                         record.info["CATBOOST_SCORE"] = round(prob, 4)
-                        record.info["IN_SILICO_VALIDATED"] = "PASS"
+                        record.info["IN_SILICO_VALIDATED"] = "PASS_MB_RESCUE" if rescued_here else "PASS"
                     except Exception as _exc:
                         _cnv_log_suppressed("train_predict_catboost.py:1078", _exc)
                     vcf_out.write(record)
@@ -1608,13 +2028,25 @@ def main():
 
             if write_gz:
                 pysam.tabix_index(output_vcf_path, force=True, preset='vcf')
-            logging.info(f"Sample {sample_id}: Validated {written_count} / {total_count} candidate calls ({written_count/max(1,total_count)*100:.1f}%).")
+            logging.info(
+                f"Sample {sample_id}: Validated {written_count} / {total_count} candidate calls "
+                f"({written_count/max(1,total_count)*100:.1f}%; mb_rescued={mb_rescued_vcf_count})."
+            )
         except Exception as e:
             logging.error(f"Error filtering VCF {vcf_path}: {e}")
             raise
 
     # -------------------------------------------------------------------------
-    # STAGE 9: Analytical Validation Summary Report & Standard Performance Block
+    # STAGE 9: Analytical Validation Summary Report & Implied Bayes Posterior
+    # -------------------------------------------------------------------------
+    # Note on evaluation granularity: Stage 9 reports CANDIDATE-LEVEL out-of-fold
+    # confusion counts (distinct from Stage 10 probe-level benchmarking) both
+    # overall and stratified across Small (<10 kb), Mid-size (10-100 kb), and
+    # Large (>=100 kb) CNV regimes.
+    # Below, implied_post translates the class-weighted decision threshold t
+    # back onto the true prevalence scale via Bayes' rule under weight w = N_neg / N_pos:
+    #     p_posterior = t / (t + w * (1 - t))
+    # making the exact class-imbalance operating point transparent in the report.
     # -------------------------------------------------------------------------
     if has_truth:
         tp_c = int(((merged['pred_label'] == 1) & (merged['truth_label'] == 1)).sum())
@@ -1695,6 +2127,8 @@ def main():
         f.write("Leakage Safeguards: chrom_encoded excluded; patient-clustered bootstrap\n")
         f.write(f"Total Call Candidates Assessed: {len(merged)}\n")
         f.write(f"Analytically Validated (Score >= {args.threshold}): {merged['pred_label'].sum()}\n")
+        if mb_rescue_enabled:
+            f.write(f"Hybrid Clinical Mb-Scale Rescue (>= {mb_rescue_min_bp:,} bp & k >= {mb_rescue_min_callers}): {int(merged['mb_rescued'].sum())} rescued\n")
         f.write(f"Analytically Rejected (Score < {args.threshold}): {(merged['pred_label'] == 0).sum()}\n")
         f.write(f"Class-Weighted Decision Threshold: {args.threshold} (scale_pos_weight={scale_weight:.2f}; implied Bayes posterior={implied_post:.6f})\n")
         f.write(f"Platt Calibrator Sidecar: {os.path.basename(calibrator_used_path) if calibrator_used_path else 'NONE (pred_prob_calibrated left NaN for uncalibrated pretrained inference)'}\n")

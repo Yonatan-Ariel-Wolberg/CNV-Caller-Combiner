@@ -62,15 +62,21 @@ try:
         __import__('sys').path.insert(0, _bin_dir)
     from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
 except Exception:
+    # Provide standalone fallbacks when invoked outside the repository tree
     def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        """Log a suppressed exception to stderr when CNV_DEBUG is enabled."""
         if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
             __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
     def _cnv_run_diag(fn, *_a, **_kw):
+        """Run a callable directly when shared diagnostic helpers are unavailable."""
         return fn() or 0
 # ---------------------------------------------------------------------------
 
 def classify_phase(proc_name: str) -> str:
+    """Map a Nextflow process name to its canonical pipeline phase label."""
+    # Upper-case process identifiers for case-insensitive matching against PHASE_RULES.
     upper = proc_name.upper()
+    # Evaluate ordered phase regexes from Phase 1 through Phase 7.
     for phase_label, pat in PHASE_RULES:
         if pat.search(upper):
             return phase_label
@@ -79,6 +85,7 @@ def classify_phase(proc_name: str) -> str:
 
 def parse_memory_gb(val: str) -> float:
     """Convert Nextflow trace memory strings (e.g. '4.2 GB', '512 MB', '1048576') to GiB."""
+    # Ignore empty or placeholder trace cells.
     if not val or val.strip() in ("-", "N/A", "0"):
         return 0.0
     s = val.strip().upper()
@@ -87,16 +94,19 @@ def parse_memory_gb(val: str) -> float:
         return 0.0
     num = float(m.group(1))
     unit = m.group(2) or "B"
+    # Scale parsed quantities into binary GiB.
     scale = {"B": 1 / (1024**3), "KB": 1 / (1024**2), "MB": 1 / 1024, "GB": 1.0, "TB": 1024.0}
     return num * scale.get(unit, 0.0)
 
 
 def parse_duration_sec(val: str) -> float:
     """Convert Nextflow duration strings (e.g. '1h 12m 5s', '450ms', '12.3s') to seconds."""
+    # Ignore missing or placeholder trace duration entries.
     if not val or val.strip() in ("-", "N/A"):
         return 0.0
     s = val.strip().lower()
     total = 0.0
+    # Accumulate days, hours, minutes, seconds, and milliseconds in order.
     for amount, unit in re.findall(r"([0-9.]+)\s*(d|h|ms|m|s)", s):
         v = float(amount)
         if unit == "d":
@@ -116,19 +126,23 @@ def find_latest_trace(outdir: Path | None) -> Path | None:
     """Locate the newest Nextflow trace file in pipeline_info/ or legacy exec_reports/."""
     candidates = []
     search_roots = []
+    # Check user-specified output directory before falling back to the current working directory.
     if outdir:
         search_roots.extend([outdir / "pipeline_info", outdir / "exec_reports", outdir])
     search_roots.extend([Path.cwd() / "pipeline_info", Path.cwd() / "exec_reports"])
+    # Collect all candidate *trace*.txt files across existing reporting subdirectories.
     for root in search_roots:
         if root.is_dir():
             candidates.extend(root.glob("*trace*.txt"))
     if not candidates:
         return None
+    # Select the most recently modified trace file across all candidate roots.
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
 def parse_trace_file(trace_path: Path) -> dict:
     """Aggregate Nextflow trace rows by pipeline phase and status."""
+    # Initialise per-phase counters, overall totals, and recent failure history
     phases = defaultdict(lambda: {"completed": 0, "cached": 0, "running": 0, "failed": 0, "peak_rss_gb": 0.0})
     failed_tasks = []
     totals = {"completed": 0, "cached": 0, "running": 0, "failed": 0, "peak_rss_gb": 0.0, "cpu_hours": 0.0}
@@ -140,12 +154,14 @@ def parse_trace_file(trace_path: Path) -> dict:
             status = (row.get("status") or "").strip().upper()
             if not name:
                 continue
+            # Classify task into its pipeline phase and parse resource usage columns
             phase = classify_phase(name)
             rss_gb = parse_memory_gb(row.get("peak_rss", ""))
             rt_sec = parse_duration_sec(row.get("realtime", "") or row.get("duration", ""))
             cpus_raw = (row.get("cpus") or "1").strip()
             cpus = float(cpus_raw) if cpus_raw.replace(".", "", 1).isdigit() else 1.0
 
+            # Increment status buckets; charge CPU-hours only for freshly executed completed tasks
             if status == "COMPLETED":
                 phases[phase]["completed"] += 1
                 totals["completed"] += 1
@@ -166,12 +182,14 @@ def parse_trace_file(trace_path: Path) -> dict:
                     "attempt": (row.get("attempt") or "").strip(),
                 })
 
+            # Track high-water mark RSS at both phase and pipeline scope
             if rss_gb > phases[phase]["peak_rss_gb"]:
                 phases[phase]["peak_rss_gb"] = round(rss_gb, 2)
             if rss_gb > totals["peak_rss_gb"]:
                 totals["peak_rss_gb"] = round(rss_gb, 2)
 
     totals["cpu_hours"] = round(totals["cpu_hours"], 2)
+    # Keep only the 10 most recent failures to keep dashboard output concise
     return {
         "trace_file": str(trace_path),
         "totals": totals,
@@ -182,12 +200,14 @@ def parse_trace_file(trace_path: Path) -> dict:
 
 def query_slurm_queue() -> dict:
     """Query live SLURM queue counts for the current user when squeue is available."""
+    # Bail out cleanly on non-SLURM workstations or when USER is unset
     if shutil.which("squeue") is None:
         return {"available": False}
     user = os.environ.get("USER", "")
     if not user:
         return {"available": False}
     try:
+        # Query compact pipe-delimited fields with a short timeout so the dashboard never hangs
         res = subprocess.run(
             ["squeue", "-u", user, "-h", "-o", "%i|%t|%j|%M|%R"],
             capture_output=True,
@@ -199,6 +219,7 @@ def query_slurm_queue() -> dict:
         running = 0
         pending = 0
         sample_jobs = []
+        # Tally running/pending jobs and keep up to 8 example rows for display
         for line in res.stdout.splitlines():
             parts = line.strip().split("|")
             if len(parts) < 5:
@@ -216,11 +237,14 @@ def query_slurm_queue() -> dict:
 
 
 def render_dashboard(snapshot: dict) -> str:
+    """Format a collected telemetry snapshot into an ASCII terminal dashboard."""
+    # Print the fixed-width dashboard header banner.
     lines = []
     lines.append("=" * 84)
     lines.append("  CNV-Caller-Combiner — Live Pipeline Progress & Telemetry Monitor")
     lines.append("=" * 84)
 
+    # Render trace summary totals, per-phase breakdown, and recent failed task hashes.
     trace_data = snapshot.get("trace")
     if trace_data:
         t = trace_data["totals"]
@@ -233,6 +257,7 @@ def render_dashboard(snapshot: dict) -> str:
         lines.append("-" * 84)
         lines.append(f"  {'Pipeline Phase':<42s} {'Done':>6s} {'Cache':>6s} {'Run':>5s} {'Fail':>5s} {'PeakGB':>8s}")
         lines.append("-" * 84)
+        # Preserve canonical phase ordering regardless of insertion order.
         ordered = [lbl for lbl, _ in PHASE_RULES] + ["Other / Utility Tasks"]
         for lbl in ordered:
             if lbl not in trace_data["phases"]:
@@ -241,6 +266,7 @@ def render_dashboard(snapshot: dict) -> str:
             lines.append(
                 f"  {lbl:<42s} {p['completed']:6d} {p['cached']:6d} {p['running']:5d} {p['failed']:5d} {p['peak_rss_gb']:8.2f}"
             )
+        # List up to 10 recent failing task hashes with a hint to debug_last_failed.sh.
         if trace_data["failed_tasks"]:
             lines.append("-" * 84)
             lines.append("  Recent Failed Tasks (inspect via ./debug_last_failed.sh):")
@@ -249,12 +275,14 @@ def render_dashboard(snapshot: dict) -> str:
     else:
         lines.append("  Trace File   : None found yet (pass --outdir <dir> or --trace <file>)")
 
+    # Append live SLURM queue summary when squeue data was successfully queried.
     slurm = snapshot.get("slurm", {})
     if slurm.get("available"):
         lines.append("-" * 84)
         lines.append(
             f"  SLURM Queue  : Running={slurm['running']}  Pending={slurm['pending']}  Total={slurm['total']}"
         )
+        # Display sample running/pending jobs with elapsed time and nodelist/reason.
         for j in slurm.get("jobs", []):
             lines.append(f"    {j['jobid']:>9s}  {j['state']:<2s}  {j['time']:>10s}  {j['name']:<32s}  {j['node_or_reason']}")
     lines.append("=" * 84)
@@ -263,9 +291,11 @@ def render_dashboard(snapshot: dict) -> str:
 
 def parse_nextflow_log_summary(log_path: Path) -> dict | None:
     """Extract lightweight status/error hints from .nextflow.log if available."""
+    # Return None cleanly when no Nextflow log file exists at log_path.
     if not log_path or not log_path.is_file():
         return None
     try:
+        # Scan for Nextflow process error markers and clean completion banner.
         txt = log_path.read_text(encoding="utf-8", errors="ignore")
         errors = re.findall(r"Error executing process > '([^']+)'", txt)
         completed = "Execution complete -- Goodbye" in txt
@@ -281,15 +311,20 @@ def parse_nextflow_log_summary(log_path: Path) -> dict | None:
 
 
 def collect_snapshot(args) -> dict:
+    """Gather a single timestamped snapshot of trace, Nextflow log, and SLURM queue state."""
+    # Resolve explicit or auto-discovered trace and log paths.
     trace_path = Path(args.trace) if args.trace else find_latest_trace(Path(args.outdir) if args.outdir else None)
     trace_data = parse_trace_file(trace_path) if (trace_path and trace_path.is_file()) else None
     log_path = Path(args.log) if args.log else (Path(".nextflow.log") if Path(".nextflow.log").is_file() else None)
     log_data = parse_nextflow_log_summary(log_path) if log_path else None
+    # Query live SLURM status unless explicitly suppressed via --no-slurm.
     slurm_data = query_slurm_queue() if not args.no_slurm else {"available": False}
     return {"timestamp": time.strftime("%Y-%m-%d %H:%M:%S"), "trace": trace_data, "log": log_data, "slurm": slurm_data}
 
 
 def main() -> int:
+    """CLI entrypoint supporting single-shot and live watch-mode monitoring."""
+    # Parse monitoring target paths, refresh cadence, and output format flags.
     parser = argparse.ArgumentParser(description="Monitor CNV-Caller-Combiner Nextflow & SLURM execution.")
     parser.add_argument("--outdir", "-o", default=None, help="Pipeline output directory containing pipeline_info/")
     parser.add_argument("--trace", "-t", default=None, help="Explicit path to Nextflow trace.txt")
@@ -299,11 +334,13 @@ def main() -> int:
     parser.add_argument("--no-slurm", action="store_true", help="Skip live squeue query")
     args = parser.parse_args()
 
+    # Poll continuously when --watch > 0, clearing the terminal between refreshes.
     while True:
         snap = collect_snapshot(args)
         if args.json:
             print(json.dumps(snap, indent=2))
         else:
+            # Reset cursor to top-left via ANSI escape sequence in watch mode.
             if args.watch > 0:
                 print("\033[2J\033[H", end="")
             print(render_dashboard(snap))
@@ -313,5 +350,6 @@ def main() -> int:
     return 0
 
 
+# Execute under the shared diagnostics wrapper when invoked directly.
 if __name__ == "__main__":
     __import__("sys").exit(_cnv_run_diag(main, "monitor_run.py"))

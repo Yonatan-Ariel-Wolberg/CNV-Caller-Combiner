@@ -21,10 +21,12 @@ else
 fi
 # ----------------------------------------------------------------------
 
+# Initialise default destination path, target reference genome build, and FASTA download toggle
 DEST_DIR="./references"
 BUILD="GRCh38"
 DOWNLOAD_FASTA=true
 
+# Print CLI usage summary and exit cleanly with status 0.
 print_help() {
     cat << HELP_EOF
 Usage: setup_reference_bundle.sh [OPTIONS]
@@ -38,6 +40,7 @@ HELP_EOF
     exit 0
 }
 
+# Parse command-line flags overriding default staging directory, build, or FASTA skip mode
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -d|--dest) DEST_DIR="$2"; shift 2 ;;
@@ -48,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Materialise the staging root and resolve it to an absolute path for reference_paths.json
 mkdir -p "${DEST_DIR}"
 DEST_DIR="$(cd "${DEST_DIR}" && pwd)"
 
@@ -58,11 +62,12 @@ echo "Destination:  ${DEST_DIR}"
 echo "Genome Build: ${BUILD}"
 echo
 
-# 1. Download CLAMMS reference tracks
+# 1. Stage CLAMMS special-regions BED (falls back to an empty placeholder on air-gapped HPCs)
 echo "==> [1/3] Setting up CLAMMS reference tracks..."
 CLAMMS_DIR="${DEST_DIR}/clamms"
 mkdir -p "${CLAMMS_DIR}"
 
+# Attempt online fetch of CLAMMS special-regions BED; fall back to an empty marker if offline
 if [ ! -s "${CLAMMS_DIR}/clamms_special_regions.bed" ]; then
     echo "  Fetching CLAMMS special regions track..."
     curl -fsSL --connect-timeout 5 --max-time 15 \
@@ -73,20 +78,23 @@ if [ ! -s "${CLAMMS_DIR}/clamms_special_regions.bed" ]; then
     }
 fi
 
-# 2. Setup XHMM parameters (official 1x9 tab-separated row expected by XHMM HMM)
+# 2. Write the standard 1x9 XHMM HMM parameter vector (prior rate, mean targets, mean dist,
+#    and Gaussian emission means/SDs for deletion, diploid, and duplication states)
 echo "==> [2/3] Setting up XHMM parameters..."
 XHMM_DIR="${DEST_DIR}/xhmm"
 mkdir -p "${XHMM_DIR}"
+# Preserve any customised params.txt already present; otherwise populate XHMM defaults
 if [ ! -s "${XHMM_DIR}/params.txt" ]; then
     echo "  Configuring standard XHMM 1x9 parameter vector..."
     printf '1e-08\t6\t70\t-3\t1.00\t0\t1.00\t3\t1.00\n' > "${XHMM_DIR}/params.txt"
 fi
 
-# 3. Setup Reference Genome FASTA & Indices (build-aware GRCh38 vs GRCh37)
+# 3. Resolve Broad GATK Resource Bundle FASTA, .fai, and Picard .dict URLs by genome build
 echo "==> [3/3] Setting up Reference Genome (${BUILD})..."
 FASTA_DIR="${DEST_DIR}/fasta"
 mkdir -p "${FASTA_DIR}"
 
+# Map GRCh37/hg19/b37 aliases to b37 filenames and hg19 public bucket URIs; default to GRCh38
 if [ "${BUILD}" = "GRCh37" ] || [ "${BUILD}" = "hg19" ] || [ "${BUILD}" = "b37" ]; then
     REF_FASTA="${FASTA_DIR}/human_g1k_v37.fasta"
     REF_FAI="${REF_FASTA}.fai"
@@ -95,6 +103,7 @@ if [ "${BUILD}" = "GRCh37" ] || [ "${BUILD}" = "hg19" ] || [ "${BUILD}" = "b37" 
     FAI_URL="https://storage.googleapis.com/genomics-public-data/resources/broad/hg19/v0/Homo_sapiens_assembly19.fasta.fai"
     DICT_URL="https://storage.googleapis.com/genomics-public-data/resources/broad/hg19/v0/Homo_sapiens_assembly19.dict"
 else
+    # Standard GRCh38 / hg38 Broad GATK reference assembly filenames and public bucket URIs
     REF_FASTA="${FASTA_DIR}/Homo_sapiens_assembly38.fasta"
     REF_FAI="${REF_FASTA}.fai"
     REF_DICT="${FASTA_DIR}/Homo_sapiens_assembly38.dict"
@@ -103,11 +112,14 @@ else
     DICT_URL="https://storage.googleapis.com/genomics-public-data/resources/broad/hg38/v0/Homo_sapiens_assembly38.dict"
 fi
 
+# Download missing FASTA/index/dictionary artefacts idempotently unless --skip-fasta was given
 if [ "${DOWNLOAD_FASTA}" = true ]; then
+    # Fetch primary reference FASTA only when absent or zero-byte
     if [ ! -s "${REF_FASTA}" ]; then
         echo "  Downloading Broad GATK ${BUILD} FASTA (~3.1 GB)..."
         curl -fSL "${FASTA_URL}" -o "${REF_FASTA}"
     fi
+    # Fetch samtools FASTA index (.fai) and Picard/GATK sequence dictionary (.dict)
     if [ ! -s "${REF_FAI}" ]; then
         echo "  Downloading FASTA index (.fai)..."
         curl -fSL "${FAI_URL}" -o "${REF_FAI}"
@@ -120,7 +132,8 @@ else
     echo "  Skipping FASTA download (--skip-fasta specified)."
 fi
 
-# 4. Setup Curated Developmental/Brain Hi-C TAD Boundaries
+# 4. Stage curated developmental/brain Hi-C TAD boundaries for regulatory disruption annotation
+#    Falls back to embedded GRCh38/GRCh37 neurodevelopmental CTCF insulator loci when offline
 echo "==> [4/4] Setting up Curated Developmental/Brain Hi-C TAD Boundaries..."
 HIC_DIR="${DEST_DIR}/hi_c"
 mkdir -p "${HIC_DIR}"
@@ -155,6 +168,7 @@ chr17	69400000	69440000	TAD_BOUND_SOX9_insulator	0.99	.
 chr22	18800000	18840000	TAD_BOUND_22q11_flank	0.94	.
 TAD_EOF
         else
+            # GRCh37/b37 fallback coordinates using unprefixed contig names (1..22)
             cat << 'TAD_EOF' > "${TAD_BED}"
 #chrom	chromStart	chromEnd	boundary_id	insulation_score	strand
 1	72600000	72640000	TAD_BOUND_NEURO_chr1_01	0.92	.
@@ -169,7 +183,7 @@ TAD_EOF
     }
 fi
 
-# 5. Generate reference_paths.json
+# 5. Emit a Nextflow -params-file JSON manifest pointing to every staged reference artefact
 OUTPUT_JSON="${DEST_DIR}/reference_paths.json"
 cat << JSON_EOF > "${OUTPUT_JSON}"
 {
@@ -182,6 +196,7 @@ cat << JSON_EOF > "${OUTPUT_JSON}"
 }
 JSON_EOF
 
+# Report completion and the generated parameter manifest path for downstream Nextflow runs
 echo
 echo "✅ Reference bundle staging complete!"
 echo "Reference configuration template saved to: ${OUTPUT_JSON}"

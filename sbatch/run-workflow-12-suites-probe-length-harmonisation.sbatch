@@ -14,8 +14,8 @@
 # =============================================================================
 
 #SBATCH --job-name=lw-probe-harmonised-12-suites
-#SBATCH --output=/spaces/ywolberg/probe-length-harmonised-12-suites/slurm-%x-%j.out
-#SBATCH --error=/spaces/ywolberg/probe-length-harmonised-12-suites/slurm-%x-%j.err
+#SBATCH --output=/path/to/workspace/probe-length-harmonised-12-suites/slurm-%x-%j.out
+#SBATCH --error=/path/to/workspace/probe-length-harmonised-12-suites/slurm-%x-%j.err
 #SBATCH --partition=batch
 #SBATCH --time=96:00:00
 #SBATCH --cpus-per-task=4
@@ -54,9 +54,9 @@ fi
 # -----------------------------------------------------------------------------
 # Base Directories & Cache Setup
 # -----------------------------------------------------------------------------
-BASE_OUTDIR="/spaces/ywolberg/probe-length-harmonised-12-suites"
-WORKDIR="/spaces/ywolberg/probe-length-harmonised-12-suites/work"
-CACHE_DIR="/spaces/ywolberg/nxf_cache"
+BASE_OUTDIR="/path/to/workspace/probe-length-harmonised-12-suites"
+WORKDIR="/path/to/workspace/probe-length-harmonised-12-suites/work"
+CACHE_DIR="/path/to/workspace/nxf_cache"
 
 mkdir -p "${BASE_OUTDIR}" "${WORKDIR}" "${CACHE_DIR}" "${BASE_OUTDIR}/.nxf_home"
 export NXF_HOME="${BASE_OUTDIR}/.nxf_home"
@@ -67,25 +67,25 @@ export NXF_ANSI_LOG=false
 # HPC Environment Modules & Virtual Environment
 # -----------------------------------------------------------------------------
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
-if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
-    source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+if [ -f "${CNV_VENV_DIR:-$PWD/test_env}/bin/activate" ]; then
+    source ${CNV_VENV_DIR:-$PWD/test_env}/bin/activate
 fi
 
-cd /spaces/ywolberg/CNV-Caller-Combiner
+cd /path/to/workspace/CNV-Caller-Combiner
 
 # Clean any stale locks in nextflow cache safely
-python3 /spaces/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --force || true
+python3 /path/to/workspace/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --force || true
 
 # -----------------------------------------------------------------------------
 # Input Samplesheet Verification (Reuses Converted BAMs)
 # -----------------------------------------------------------------------------
 BAM_SAMPLESHEET="${BASE_OUTDIR}/samplesheet_bams.tsv"
-if [ -f "/spaces/ywolberg/qc-gated-cnv-combiner/samplesheet_bams_qc_passed.tsv" ]; then
-    cp "/spaces/ywolberg/qc-gated-cnv-combiner/samplesheet_bams_qc_passed.tsv" "${BAM_SAMPLESHEET}"
-elif [ -f "/spaces/ywolberg/qc-gated-cnv-combiner/samplesheet_bams_qc_gated.tsv" ]; then
-    cp "/spaces/ywolberg/qc-gated-cnv-combiner/samplesheet_bams_qc_gated.tsv" "${BAM_SAMPLESHEET}"
+if [ -f "/path/to/workspace/qc-gated-cnv-combiner/samplesheet_bams_qc_passed.tsv" ]; then
+    cp "/path/to/workspace/qc-gated-cnv-combiner/samplesheet_bams_qc_passed.tsv" "${BAM_SAMPLESHEET}"
+elif [ -f "/path/to/workspace/qc-gated-cnv-combiner/samplesheet_bams_qc_gated.tsv" ]; then
+    cp "/path/to/workspace/qc-gated-cnv-combiner/samplesheet_bams_qc_gated.tsv" "${BAM_SAMPLESHEET}"
 else
-    cp "/spaces/ywolberg/2-test-cnv-caller-combiner/samplesheet_bams.tsv" "${BAM_SAMPLESHEET}"
+    cp "/path/to/workspace/2-test-cnv-caller-combiner/samplesheet_bams.tsv" "${BAM_SAMPLESHEET}"
 fi
 echo "Total samples in samplesheet: $(($(wc -l < "${BAM_SAMPLESHEET}") - 1))"
 
@@ -106,7 +106,7 @@ run_suite() {
     echo " Strategy: Target-Aware Probe-Length Harmonisation (Lander-Waterman)"
     echo " Start: $(date)"
     echo "=========================================================================="
-    python3 /spaces/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --force || true
+    python3 /path/to/workspace/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean --force || true
 
     nextflow run cnv-caller-combiner.nf \
       -profile "wits,medium,${profile}" \
@@ -114,7 +114,7 @@ run_suite() {
       --workflow local \
       --merger_mode "${merger}" \
       --enable_probe_length_harmonisation \
-      --consensus_bed "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed" \
+      --consensus_bed "/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed" \
       --samplesheet_bams "${BAM_SAMPLESHEET}" \
       --outdir "${BASE_OUTDIR}/${out_subdir}" \
       -w "${WORKDIR}" \
@@ -122,8 +122,8 @@ run_suite() {
       -resume
 
     # Dynamically compile quality and performance reports directly from empirical run outputs
-    if [ -f "/spaces/ywolberg/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py" ]; then
-        python3 /spaces/ywolberg/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py \
+    if [ -f "/path/to/workspace/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py" ]; then
+        python3 /path/to/workspace/CNV-Caller-Combiner/bin/render_quality_and_performance_reports.py \
           --results-dir "${BASE_OUTDIR}/${out_subdir}" || true
     fi
 }
@@ -155,7 +155,7 @@ run_suite "Suite A6: Control - High Precision (SURVIVOR)" \
 # SUITE B: MOSDEPTH CONSENSUS TARGET BED (ddduk_karyotypic_consensus.bed)
 # =============================================================================
 echo "Starting Suite B: Mosdepth Consensus Target BED Benchmarks..."
-MOSDEPTH_BED="/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
+MOSDEPTH_BED="/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/ddduk_karyotypic_consensus.bed"
 MOSDEPTH_EXTRA_ARGS="--probes ${MOSDEPTH_BED} --probes_bed ${MOSDEPTH_BED} --targets ${MOSDEPTH_BED} --exome_targets ${MOSDEPTH_BED}"
 
 run_suite "Suite B1: Mosdepth - Balanced (Truvari)" \
@@ -181,7 +181,7 @@ run_suite "Suite B6: Mosdepth - High Precision (SURVIVOR)" \
 # =============================================================================
 echo "Running Comparative Statistical Significance Engine..."
 mkdir -p "${BASE_OUTDIR}/benchmarks"
-python3 /spaces/ywolberg/CNV-Caller-Combiner/bin/compare_pipeline_benchmarks.py \
+python3 /path/to/workspace/CNV-Caller-Combiner/bin/compare_pipeline_benchmarks.py \
     --input-eval-dir "${BASE_OUTDIR}" \
     --output-tsv "${BASE_OUTDIR}/benchmarks/pipeline_statistical_comparisons.tsv" \
     --output-report "${BASE_OUTDIR}/benchmarks/pipeline_statistical_significance_report.md" \

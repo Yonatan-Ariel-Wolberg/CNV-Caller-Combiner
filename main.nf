@@ -68,7 +68,7 @@ include {
 // -------------------------------------------------------------------------------------
 // 2. STANDALONE MODULE & HELPER INCLUDES
 // -------------------------------------------------------------------------------------
-include {
+include {  // Shared VCF provenance, caller inference, canonical deduplication, and autosome discovery
     extract_sample_id_from_vcf;
     infer_caller_from_vcf;
     build_tool_vcfs_str;
@@ -78,13 +78,13 @@ include {
     detect_autosomes
 } from './modules/common/vcf_helpers.nf'
 
-include {
+include {  // Reusable single-caller, merger, QC, and clinical annotation wrapper subworkflows
     RUN_CANOES; RUN_XHMM; RUN_CLAMMS; RUN_DRAGEN; RUN_CNVKIT; RUN_GCNV; RUN_EXOMEDEPTH;
     RUN_EVALUATE; RUN_SURVIVOR; RUN_TRUVARI; RUN_FEATURE_EXTRACTION;
     RUN_SURVIVOR_WITH_FEATURES; RUN_TRUVARI_WITH_FEATURES; RUN_QC; RUN_CONSENSUS_ANNOTATION
 } from './modules/workflows/workflows.nf'
 
-include { NORMALISE }                from './modules/normalise/modules-normalise.nf'
+include { NORMALISE }                from './modules/normalise/modules-normalise.nf'  // Individual process/subworkflow modules for standalone stage execution (Stages 4-18)
 include { FEATURE_EXTRACTION }       from './modules/ml/modules-feature-extraction.nf'
 include { BUILD_COHORT_FEATURE_DATABASE } from './modules/ml/modules-cohort-database.nf'
 include { TRAIN }                    from './modules/ml/modules-train.nf'
@@ -93,13 +93,15 @@ include { CATBOOST_ABLATION }        from './modules/ml/modules-ablation.nf'
 include { SVABA }                    from './modules/callers/modules-svaba.nf'
 include { RUN_BREAKPOINT_REFINEMENT } from './modules/refinement/breakpoint-refinement.nf'
 include { MERGE_CONSENSUS_COHORT }   from './modules/consensus/consensus-postprocess.nf'
+include { SCORE_ANNOTSV_FUNCTIONAL; FUNCTIONAL_ANNOTATION_SCORING } from './modules/annotation/functional-annotation-scoring.nf'
+include { PHEN2GENE_COHORT_PRIORITIZATION } from './modules/annotation/phen2gene.nf'
 include { DOWNLOAD_ANNOTSV_DB }      from './modules/annotation/annotsv.nf'
 include { runClassifyCNV }           from './modules/annotation/classifycnv.nf'
 include { BGZIP_SORT_INDEX_SV_VCF }  from './modules/common/bgzip-sort-index.nf'
 include { EVALUATE_COMPARATIVE }     from './modules/evaluation/performance-metric-evaluation.nf'
 include { ASSESS_CALLSET_QUALITY_METRICS } from './modules/evaluation/quality-metric-evaluation.nf'
 
-include {
+include {  // Phase 1 verified alignment format conversions, BWA-MEM alignment, and 1KGP S3 acquisition
     RUN_CRAM_TO_BAM_CONVERSION;
     RUN_BAM_TO_CRAM_CONVERSION;
     RUN_CRAM_TO_TARGET_PADDED_BAM_CONVERSION;
@@ -112,18 +114,19 @@ include {
     RUN_1KGP_FASTQ_ACQUISITION
 } from './modules/conversions/modules-conversions.nf'
 
-include {
+include {  // Phase 1 open-source HPRC pangenome graph realignment & GRCh38 BAM surjection wrappers
     RUN_PANGENOME_BAM_REALIGNMENT;
     RUN_PANGENOME_CRAM_REALIGNMENT;
     RUN_PANGENOME_FASTQ_ALIGNMENT
 } from './modules/alignment/modules-pangenome.nf'
 
-// Backward-compatible standalone wrappers preserved for downstream callers & unit tests
+// Backward-compatible standalone Stage 6 quality-normalisation wrapper preserved for downstream callers, legacy entrypoints, and automated unit tests.
 workflow RUN_NORMALISE {
     take: vcf_ch
     main: NORMALISE(vcf_ch)
 }
 
+// Backward-compatible standalone Stage 12 supervised classifier training wrapper preserved for downstream callers and legacy XGBoost/CatBoost regression suites.
 workflow RUN_TRAIN {
     take:
         features_tsv_ch
@@ -139,12 +142,10 @@ workflow RUN_TRAIN {
 workflow_mode    = params.workflow
 params.test_size = params.get('test_size', -1)
 
-// Harmonise aliases (--samplesheet, --ref/--fasta, --probes/--targets/--target_bed) & auto-derive .fai/.dict
-WorkflowUtils.harmoniseParams(params)
+WorkflowUtils.harmoniseParams(params)  // Harmonise aliases (--samplesheet, --ref/--fasta, --probes/--targets/--target_bed) & auto-derive .fai/.dict
 
-// Opt-in global denet process telemetry bootstrap (Apptainer / Singularity / Docker / Podman)
-if (params.get('enable_denet_telemetry', false)) {
-    def requestedBin = new File(params.get('denet_bin', "${projectDir}/bin/denet").toString())
+if (params.get('enable_denet_telemetry', false)) {  // Opt-in global denet process telemetry bootstrap (Apptainer / Singularity / Docker / Podman)
+    def requestedBin = new File(params.get('denet_bin', "${projectDir}/bin/denet").toString())  // Resolve requested static denet binary path, falling back under params.outdir if projectDir is read-only
     def denetBinFile = requestedBin
     if ((!denetBinFile.exists() || !denetBinFile.canExecute()) && params.outdir) {
         if (!(denetBinFile.parentFile?.canWrite() ?: false)) {
@@ -152,10 +153,10 @@ if (params.get('enable_denet_telemetry', false)) {
             params.denet_bin = denetBinFile.absolutePath
         }
     }
-    def localSifFile  = new File("${projectDir}/containers/denet.sif")
+    def localSifFile  = new File("${projectDir}/containers/denet.sif")  // Prefer local Singularity/Apptainer SIF image before falling back to remote Docker URI
     def denetImageUri = localSifFile.exists() ? localSifFile.absolutePath : params.get('denet_container', 'docker://ywolberg/cnv-caller-combiner:denet-1.0.0').toString()
     if (!denetBinFile.exists() || !denetBinFile.canExecute()) {
-        try {
+        try {  // Extract the static denet binary once on the head node using the active container runtime
             denetBinFile.parentFile?.mkdirs()
             def engine = (workflow.containerEngine ?: '').toString().toLowerCase()
             def extractCmd = (engine in ['docker', 'podman'])
@@ -174,7 +175,7 @@ if (params.get('enable_denet_telemetry', false)) {
             log.warn "[denet] Could not auto-extract static denet binary from ${denetImageUri}: ${e.message}"
         }
     }
-    if (params.outdir) { new File("${params.outdir}/telemetry/denet/raw").mkdirs() }
+    if (params.outdir) { new File("${params.outdir}/telemetry/denet/raw").mkdirs() }  // Pre-create raw telemetry output folder and report whether process wrapping is active
     if (denetBinFile.exists() && denetBinFile.canExecute()) {
         log.info "[denet] Global process telemetry ENABLED (binary=${denetBinFile}, interval=${params.get('denet_interval_ms', 500)}ms)"
     } else {
@@ -185,18 +186,16 @@ if (params.get('enable_denet_telemetry', false)) {
 // -------------------------------------------------------------------------------------
 // 4. PRE-FLIGHT VALIDATION (Beginner-Friendly Errors & Strict Input Checks)
 // -------------------------------------------------------------------------------------
-@Field def CALLER_DIR_PARAMS               = WorkflowUtils.CALLER_DIR_PARAMS
+@Field def CALLER_DIR_PARAMS               = WorkflowUtils.CALLER_DIR_PARAMS  // Shared pre-flight validation constants (disk floor, caller lists, VCF sampling cap)
 @Field def VALID_NORMALISE_CALLERS         = WorkflowUtils.VALID_NORMALISE_CALLERS
 @Field def BYTES_PER_GIB                   = 1024D * 1024D * 1024D
 @Field def DEFAULT_MIN_FREE_GB             = 5
 @Field def MAX_VCF_SCHEMA_VALIDATION_FILES = 5
 
-@Field def REQUIRED_PARAMS_BY_WORKFLOW = [
-    // Phase 1 (Stages 1-3)
-    'qc':                 ['input_dir'],
+@Field def REQUIRED_PARAMS_BY_WORKFLOW = [  // Declarative table of mandatory CLI parameters per standalone and end-to-end workflow mode
+    'qc':                 ['input_dir'],  // Phase 1 (Stages 1-3)
     'mosdepth_consensus': ['outdir', 'samplesheet_bams', 'ref', 'fai', 'dict', 'target_bed'],
-    // Phase 2 (Stages 4-6)
-    'canoes':     ['outdir', 'samplesheet_bams', 'ref', 'fai', 'probes', 'canoes_batch_size'],
+    'canoes':     ['outdir', 'samplesheet_bams', 'ref', 'fai', 'probes', 'canoes_batch_size'],  // Phase 2 (Stages 4-6)
     'xhmm':       ['outdir', 'samplesheet_bams', 'ref', 'probes', 'xhmm_conf', 'xhmm_batch_size'],
     'clamms':     ['outdir', 'samplesheet_bams', 'ref', 'fai', 'probes', 'interval_list', 'mappability', 'special_reg', 'sexinfo'],
     'dragen':     ['outdir', 'projectId', 'pipelineId', 'userReference', 'storageSize',
@@ -212,41 +211,36 @@ if (params.get('enable_denet_telemetry', false)) {
     'svaba':      ['outdir', 'samplesheet_bams', 'ref', 'fai', 'target_bed'],
     'filter':     ['outdir'],
     'normalise':  ['outdir', 'vcf_dir', 'caller'],
-    // Phase 3 (Stages 7-9)
-    'merge':                  ['outdir', 'canoes_dir', 'clamms_dir'],
+    'merge':                  ['outdir', 'canoes_dir', 'clamms_dir'],  // Phase 3 (Stages 7-9)
     'survivor':               ['outdir', 'canoes_dir', 'clamms_dir'],
     'truvari':                ['outdir', 'canoes_dir', 'clamms_dir'],
     'survivor_with_features': ['outdir', 'canoes_dir', 'clamms_dir'],
     'truvari_with_features':  ['outdir', 'canoes_dir', 'clamms_dir'],
     'refine':                 ['outdir', 'merged_vcf_dir', 'sv_vcf_dir'],
     'cohort_merge':           ['outdir', 'vcf_dir'],
-    // Phase 4 (Stages 10-13)
-    'feature_extraction': ['outdir', 'merged_vcf_dir'],
+    'feature_extraction': ['outdir', 'merged_vcf_dir'],  // Phase 4 (Stages 10-13)
     'cohort_db':          ['outdir', 'cohort_vcf', 'features_dir'],
     'train':              ['outdir', 'features_dir', 'truth_labels'],
     'predict':            ['outdir', 'features_dir', 'vcf_dir', 'truth_labels'],
     'ablation':           ['outdir', 'ablation_pangenome_features_dir', 'ablation_truth_bed'],
-    // Phase 5 (Stages 14-15)
-    'evaluate': ['outdir', 'vcf_dir', 'caller', 'truth_bed', 'probes_bed'],
-    // Part 2: Clinical Utility (Phases 6-8, Stages 16-20)
-    'iaf':         ['outdir'],
+    'evaluate': ['outdir', 'vcf_dir', 'caller', 'truth_bed', 'probes_bed'],  // Phase 5 (Stages 14-15)
+    'iaf':         ['outdir'],  // Part 2: Clinical Utility (Phases 6-8, Stages 16-20)
     'annotate':    ['outdir', 'probes_bed'],
     'classifycnv': ['outdir'],
     'seenv':       ['outdir', 'samplesheet_bams', 'ref', 'probes_bed'],
     'igv':         ['outdir', 'samplesheet_bams', 'ref'],
     'visualize':   ['outdir', 'samplesheet_bams', 'ref', 'probes_bed'],
-    // End-to-End Orchestration
-    'full':             ['truth_labels'],
+    'full':             ['truth_labels'],  // End-to-End Orchestration
     'local':            ['truth_labels'],
     'diagnostic':       ['truth_labels'],
     'full_with_dragen': ['truth_labels'],
 ]
 
-def is_param_set(param_name) { WorkflowUtils.isParamSet(params, param_name.toString()) }
+def is_param_set(param_name) { WorkflowUtils.isParamSet(params, param_name.toString()) }  // Convenience delegates to WorkflowUtils parameter and caller-toggle predicates
 def is_caller_enabled(caller_name, workflow_name) { WorkflowUtils.isCallerEnabled(params, caller_name.toString(), workflow_name?.toString()) }
 
-def validate_required_params(workflow_name) {
-    if (REQUIRED_PARAMS_BY_WORKFLOW.containsKey(workflow_name)) {
+def validate_required_params(workflow_name) {  // Validate required CLI parameters, minimum caller counts, numeric parameter bounds, and merger-engine compatibility before launching any Nextflow task.
+    if (REQUIRED_PARAMS_BY_WORKFLOW.containsKey(workflow_name)) {  // 1. Check workflow-specific mandatory parameter keys (relaxing truth_labels for pretrained/skip-ML runs)
         def required_keys = ['merge', 'survivor', 'truvari', 'survivor_with_features', 'truvari_with_features'].contains(workflow_name)
             ? REQUIRED_PARAMS_BY_WORKFLOW[workflow_name].findAll { !it.endsWith('_dir') }
             : REQUIRED_PARAMS_BY_WORKFLOW[workflow_name]
@@ -259,7 +253,7 @@ def validate_required_params(workflow_name) {
         }
     }
 
-    if (['filter', 'merge', 'survivor', 'truvari', 'survivor_with_features', 'truvari_with_features'].contains(workflow_name)) {
+    if (['filter', 'merge', 'survivor', 'truvari', 'survivor_with_features', 'truvari_with_features'].contains(workflow_name)) {  // 2. Enforce minimum caller VCF directory count for standalone filter/merge workflows
         def configured_caller_dirs = CALLER_DIR_PARAMS.findAll { is_param_set(it) }
         def min_callers = params.get('min_callers', 1) as int
         if (workflow_name != 'filter' && min_callers > 1 && configured_caller_dirs.size() < 2) {
@@ -269,13 +263,19 @@ def validate_required_params(workflow_name) {
         }
     }
 
-    if (['iaf', 'annotate', 'classifycnv', 'seenv', 'igv', 'visualize'].contains(workflow_name)) {
+    if (['iaf', 'annotate', 'classifycnv', 'seenv', 'igv', 'visualize'].contains(workflow_name)) {  // 3. Verify Part 2 clinical standalone stages receive either --cohort_vcf, --vcf_dir, or --annotated_tsv
         if (!is_param_set('cohort_vcf') && !is_param_set('vcf_dir')) {
             exit 1, "Error: --workflow ${workflow_name} requires either --cohort_vcf <cohort.vcf.gz> or --vcf_dir <dir_of_vcfs>."
         }
     }
+    if (workflow_name == 'functional_scoring' && !is_param_set('annotated_tsv') && !is_param_set('cohort_vcf') && !is_param_set('vcf_dir')) {
+        exit 1, "Error: --workflow functional_scoring requires --annotated_tsv <annotsv.tsv>, --cohort_vcf <cohort.vcf.gz>, or --vcf_dir <dir_of_vcfs>."
+    }
+    if (workflow_name == 'phen2gene' && (!is_param_set('hpo_manifest') || !is_param_set('annotated_tsv'))) {
+        exit 1, "Error: --workflow phen2gene requires both --hpo_manifest <manifest.tsv> and --annotated_tsv <annotsv_or_prioritized.tsv>."
+    }
 
-    if (['full', 'local', 'diagnostic', 'full_with_dragen'].contains(workflow_name)) {
+    if (['full', 'local', 'diagnostic', 'full_with_dragen'].contains(workflow_name)) {  // 4. Count enabled & input-satisfied CNV callers for end-to-end orchestration modes
         def configured_caller_count = 0
         def has_prebuilt    = is_param_set('prebuilt_caller_vcfs')
         def has_samplesheet = is_param_set('samplesheet_bams') || is_param_set('samplesheet_crams')
@@ -308,7 +308,7 @@ def validate_required_params(workflow_name) {
         }
     }
 
-    if (workflow_name == 'normalise' && is_param_set('caller')) {
+    if (workflow_name == 'normalise' && is_param_set('caller')) {  // 5. Validate caller enum, numeric batch/scatter bounds, and SV merger mode names
         def caller_val = params.caller.toString().trim().toUpperCase()
         if (!VALID_NORMALISE_CALLERS.contains(caller_val)) {
             exit 1, "Error: --caller '${params.caller}' is not a supported caller for --workflow normalise. Valid values are: ${VALID_NORMALISE_CALLERS.collect { "'${it}'" }.join(', ')}"
@@ -341,28 +341,28 @@ def validate_required_params(workflow_name) {
     }
 }
 
-def to_java_file(def path_value) { path_value == null ? null : ((path_value instanceof File) ? path_value : new File(path_value.toString())) }
-def resolve_input_path(def raw_path, File base_dir = null) {
+def to_java_file(def path_value) { path_value == null ? null : ((path_value instanceof File) ? path_value : new File(path_value.toString())) }  // Low-level filesystem assertion helpers for pre-flight input/output validation
+def resolve_input_path(def raw_path, File base_dir = null) {  // Resolve relative samplesheet paths against their containing parent directory when base_dir is provided
     if (raw_path == null) return null
     def p = raw_path.toString().trim()
     if (!p) return null
     def f = new File(p)
     return (f.isAbsolute() || base_dir == null) ? f : new File(base_dir, p)
 }
-def fail_validation(String message) { exit 1, message }
-def require_readable_file(def path_value, String param_name) {
+def fail_validation(String message) { exit 1, message }  // Terminate Nextflow immediately with exit status 1 and a clear diagnostic message
+def require_readable_file(def path_value, String param_name) {  // Assert that a parameter points to an existing, readable regular file
     if (!path_value) fail_validation("Error: missing required path for ${param_name}")
     def p = to_java_file(path_value)
     if (!p.exists() || !p.isFile() || !p.canRead()) fail_validation("Error: unreadable file for ${param_name}: ${path_value}")
     return p
 }
-def require_readable_dir(def path_value, String param_name) {
+def require_readable_dir(def path_value, String param_name) {  // Assert that a parameter points to an existing, readable directory
     if (!path_value) fail_validation("Error: missing required directory for ${param_name}")
     def p = to_java_file(path_value)
     if (!p.exists() || !p.isDirectory() || !p.canRead()) fail_validation("Error: unreadable directory for ${param_name}: ${path_value}")
     return p
 }
-def require_writable_dir(def path_value, String label) {
+def require_writable_dir(def path_value, String label) {  // Assert that an output directory exists (creating parents if needed) and is writable
     if (!path_value) fail_validation("Error: output path not writable (${label}): ${path_value}")
     def p = to_java_file(path_value)
     if (!p.exists() && !p.mkdirs()) fail_validation("Error: output path not writable (${label}): ${path_value}")
@@ -370,14 +370,14 @@ def require_writable_dir(def path_value, String label) {
     return p
 }
 
-def validate_truth_labels_schema(def truth_labels_path) {
+def validate_truth_labels_schema(def truth_labels_path) {  // Validate truth_labels TSV/CSV or headerless 5-column truth BED schema prior to Stage 12/13.
     def truth_labels_file = require_readable_file(truth_labels_path, 'truth_labels')
     def header_line = null
     truth_labels_file.withReader { reader -> header_line = reader.readLine() }
     if (header_line == null || header_line.trim().isEmpty()) {
         fail_validation("Error: malformed truth_labels '${truth_labels_path}': file is empty or missing header")
     }
-    def header_cols = header_line.trim().split(/[\t,]+|\s+/).collect { it.trim().toLowerCase() }
+    def header_cols = header_line.trim().split(/[\t,]+|\s+/).collect { it.trim().toLowerCase() }  // Accept either a headerless 5-column BED or a headered table containing required coordinate/label columns
     def is_headerless_5col_bed = (header_cols.size() >= 5 && header_cols[1].isInteger() && header_cols[2].isInteger())
     if (!is_headerless_5col_bed) {
         def missing = []
@@ -392,14 +392,14 @@ def validate_truth_labels_schema(def truth_labels_path) {
     }
 }
 
-def validate_samplesheet_and_bam_indices(def samplesheet_path) {
+def validate_samplesheet_and_bam_indices(def samplesheet_path) {  // Validate BAM/CRAM samplesheet headers, SampleID uniqueness, file readability, and companion `.bai`/`.crai` index availability before dispatching any alignment or calling jobs.
     def samplesheet_file = require_readable_file(samplesheet_path, 'samplesheet_bams')
     def header_line = null
     samplesheet_file.withReader { reader -> header_line = reader.readLine() }
     if (header_line == null || header_line.trim().isEmpty()) {
         fail_validation("Error: malformed samplesheet '${samplesheet_path}': file is empty or missing header")
     }
-    def header_cols = header_line.split('\t', -1).collect { it.trim() }
+    def header_cols = header_line.split('\t', -1).collect { it.trim() }  // Verify mandatory tab-separated SampleID and BAM header columns
     if (!header_cols.contains('SampleID') || !header_cols.contains('BAM')) {
         fail_validation("Error: malformed samplesheet '${samplesheet_path}': expected tab-separated columns 'SampleID' and 'BAM'")
     }
@@ -407,7 +407,7 @@ def validate_samplesheet_and_bam_indices(def samplesheet_path) {
     def bam_idx    = header_cols.indexOf('BAM')
     def seen_ids   = [] as Set
     def row_count  = 0
-    samplesheet_file.eachLine { line, line_number ->
+    samplesheet_file.eachLine { line, line_number ->  // Audit every data row for non-empty unique SampleIDs, readable alignments, and sibling indices
         if (line_number == 1 || line.trim().isEmpty()) return
         def fields = line.split('\t', -1)
         if (fields.size() <= Math.max(sample_idx, bam_idx)) fail_validation("Error: malformed samplesheet '${samplesheet_path}': line ${line_number} has missing columns")
@@ -419,7 +419,7 @@ def validate_samplesheet_and_bam_indices(def samplesheet_path) {
         if (bam_path == null || !bam_path.exists() || !bam_path.isFile() || !bam_path.canRead()) {
             fail_validation("Error: malformed samplesheet '${samplesheet_path}': unreadable BAM path '${bam_raw}' for sample '${sample_id}'")
         }
-        def index_candidates = []
+        def index_candidates = []  // Check both foo.bam.bai / foo.bai (and .cram.crai / .crai) naming conventions
         if (bam_path.name.toLowerCase().endsWith('.bam')) {
             index_candidates << new File(bam_path.toString() + '.bai')
             index_candidates << new File(bam_path.parentFile, bam_path.name.replaceAll(/(?i)\.bam$/, '.bai'))
@@ -435,7 +435,7 @@ def validate_samplesheet_and_bam_indices(def samplesheet_path) {
     if (row_count == 0) fail_validation("Error: malformed samplesheet '${samplesheet_path}': no data rows found")
 }
 
-def validate_full_reference_assets_consistency() {
+def validate_full_reference_assets_consistency() {  // Verify readability and cross-asset completeness of reference FASTA, FAI, dict, targets, and refFlat
     ['fasta', 'fai', 'dict', 'targets', 'refflat', 'exome_targets'].each { param_name ->
         if (is_param_set(param_name)) require_readable_file(params[param_name], param_name)
     }
@@ -447,7 +447,7 @@ def validate_full_reference_assets_consistency() {
     }
 }
 
-def validate_icav2_runtime_assets() {
+def validate_icav2_runtime_assets() {  // Verify local ICAv2 container SIF readability, credentials mount directory, and mirror download directory
     if (is_param_set('icav2_container')) {
         def container_str = params.icav2_container.toString()
         if (!container_str.startsWith('docker://') && !container_str.startsWith('shub://') && !container_str.startsWith('oras://')) {
@@ -462,6 +462,7 @@ def validate_icav2_runtime_assets() {
     if (is_param_set('localDownloadPath'))      require_writable_dir(params.localDownloadPath, 'localDownloadPath')
 }
 
+// Open a BufferedReader transparently over plain-text or gzip/BGZF-compressed VCF files
 def open_maybe_gzip_reader(File f) {
     if (f.name.toLowerCase().endsWith('.gz')) {
         FileInputStream fis = new FileInputStream(f)
@@ -472,6 +473,7 @@ def open_maybe_gzip_reader(File f) {
     return new BufferedReader(new FileReader(f))
 }
 
+// Confirm that a VCF contains a valid 8-column mandatory #CHROM..INFO header row
 def validate_single_vcf_schema(File vcf_file, String context_label) {
     def saw_header = false; def valid_header = false
     def reader = open_maybe_gzip_reader(vcf_file)
@@ -489,6 +491,7 @@ def validate_single_vcf_schema(File vcf_file, String context_label) {
     if (!saw_header || !valid_header) fail_validation("Error: VCF schema incompatibility in ${context_label}: ${vcf_file}")
 }
 
+// Spot-check up to MAX_VCF_SCHEMA_VALIDATION_FILES VCF headers in standalone downstream modes
 def validate_vcf_schema_preconditions() {
     if (['normalise', 'evaluate'].contains(workflow_mode) && is_param_set('vcf_dir')) {
         def vcf_dir = require_readable_dir(params.vcf_dir, 'vcf_dir')
@@ -507,6 +510,7 @@ def validate_vcf_schema_preconditions() {
     }
 }
 
+// Ensure output directory is writable and meets the minimum free-space threshold (default 5 GiB)
 def validate_io_permissions_and_disk(def output_dir_path, Integer min_free_gb = DEFAULT_MIN_FREE_GB) {
     if (output_dir_path) {
         def output_dir = require_writable_dir(output_dir_path, 'outdir')
@@ -517,6 +521,7 @@ def validate_io_permissions_and_disk(def output_dir_path, Integer min_free_gb = 
     }
 }
 
+// Orchestrate all filesystem, samplesheet, schema, reference, and ICAv2 pre-flight checks applicable to the active `--workflow` mode before task submission begins.
 def validate_runtime_inputs(String workflow_name) {
     validate_io_permissions_and_disk(params.get('outdir', null))
     if (['canoes', 'xhmm', 'clamms', 'exomedepth', 'svaba', 'mosdepth_consensus', 'seenv', 'igv', 'visualize', 'full', 'local', 'diagnostic', 'full_with_dragen'].contains(workflow_name) && is_param_set('samplesheet_bams')) {
@@ -540,11 +545,13 @@ def validate_runtime_inputs(String workflow_name) {
     }
 }
 
+// Return true when --validate_only or -stub-run (without --run_stub_dag) requests dry pre-flight only
 def is_validation_only_mode() {
     if (params.get('validate_only', false)) return true
     return workflow.stubRun && !params.get('run_stub_dag', false)
 }
 
+// Shared helper for standalone merge workflows: enforces min caller dirs and runs Stages 5-6
 def gather_vcfs() {
     def dir_count = CALLER_DIR_PARAMS.count { params.get(it, false) }
     def min_dirs  = (params.get('min_callers', 1) != null ? params.get('min_callers', 1) : 1) as int
@@ -555,6 +562,7 @@ def gather_vcfs() {
     return PHASE2_FILTER_NORMALISE.out.vcfs
 }
 
+// Emit formatted CLI usage banner from WorkflowUtils
 def print_pipeline_help() {
     log.info WorkflowUtils.formatHelpBanner()
 }
@@ -562,9 +570,11 @@ def print_pipeline_help() {
 // -------------------------------------------------------------------------------------
 // 5. END-TO-END 20-STAGE PIPELINE (Reads Top-to-Bottom: Phases 1 -> 8)
 // -------------------------------------------------------------------------------------
+// Master continuous 8-phase / 20-stage orchestration subworkflow (`local`, `diagnostic`, `full`, `full_with_dragen`). Chains Phase 1 alignment/pangenome staging through Phase 2 multi-caller discovery, Phase 3 merging/refinement, Phase 4 feature DB & CatBoost ML (Pathway CatBoost [ML -> IAF] or Pathway IAF [IAF -> ML]), Phases 6-8 clinical annotation and visualisation, and Phase 5 longitudinal quality/truthset benchmarking.
 workflow RUN_BENCHMARK_PIPELINE {
+    // Resolve active intra-sample SV merger engine and Pathway CatBoost (default ML -> IAF) vs Pathway IAF ordering
     def mergerMode   = resolve_merger_mode('truvari')
-    def is_pathway_b = !(params.get('ml_pathway', 'B') ?: 'B').toString().trim().equalsIgnoreCase('A')
+    def is_pathway_b = !((params.get('ml_pathway', 'B') ?: 'B').toString().trim().toLowerCase() in ['a', 'iaf', 'pathway_iaf', 'iaf_first'])
 
     // PART 1, PHASE 1 (Stages 1-3): Alignment Staging, Pangenome Surjection & Reference Resolution
     PHASE1_PREPROCESSING()
@@ -578,10 +588,12 @@ workflow RUN_BENCHMARK_PIPELINE {
         workflow_mode
     )
 
+    // Compute DAG activation flags for CNV callers, SV breakpoint refinement, and CatBoost ML
     boolean has_cnv_callers = ['canoes', 'clamms', 'xhmm', 'cnvkit', 'gatk', 'dragen', 'exomedepth'].any { is_caller_enabled(it, workflow_mode) }
     boolean sv_ran          = (params.get('run_svaba', false) || params.get('dragen_sv_dir', false) || (is_caller_enabled('dragen', workflow_mode) && workflow_mode != 'local' && workflow_mode != 'diagnostic' && params.get('cramFilePairsUploadPath', false)))
     boolean ran_catboost    = !params.skip_ml_training && (is_param_set('truth_labels') || is_param_set('truth_bed') || is_param_set('catboost_pretrained_model'))
 
+    // Initialise downstream checkpoint channels to empty so Phase 5 evaluation stays safely wired
     def ch_intrasample_merged  = Channel.empty()
     def ch_refined_intrasample = Channel.empty()
     def ch_cohort_merged_raw   = Channel.empty()
@@ -614,12 +626,14 @@ workflow RUN_BENCHMARK_PIPELINE {
             mergerMode
         )
 
+        // Collect all per-sample feature tables and determine whether Stage 16 IAF filtering is active
         def ch_features_list = PHASE4_FEATURES_AND_DB.out.features_tsv.map { it[1] }.collect()
         def ch_rare_data     = Channel.empty()
         boolean has_rare_csv = !params.get('skip_cohort_merge', false) && !params.get('skip_af_filtering', false)
 
         if (is_pathway_b) {
-            // PATHWAY B (Canonical): Stages 12-13 CatBoost -> Stage 16 IAF Filtering
+            // PATHWAY CATBOOST (Canonical, legacy B): Stages 12-13 CatBoost -> Stage 16 IAF Filtering
+            // ML triage suppresses technical noise across the full cohort before internal AF computation
             def vcfs_for_ml = !params.get('skip_cohort_merge', false)
                 ? PHASE3_MERGING.out.cohort_merged.map { it[1] }.collect()
                 : ch_refined_intrasample.map { it[1] }.collect()
@@ -635,8 +649,8 @@ workflow RUN_BENCHMARK_PIPELINE {
                 ch_rare_data   = PHASE6_IAF_FILTER.out.rare_data
             }
         } else {
-            // PATHWAY A (Exploratory): Stage 16 IAF Filtering -> Stages 12-13 CatBoost
-            if (has_rare_csv) {
+            // PATHWAY IAF (Exploratory, legacy A): Stage 16 IAF Filtering -> Stages 12-13 CatBoost
+            if (has_rare_csv) {  // Isolates rare cohort variants first, then scores the rare callset with CatBoost
                 PHASE6_IAF_FILTER(PHASE3_MERGING.out.cohort_merged)
                 ch_af_filtered = PHASE6_IAF_FILTER.out.rare_vcf
                 ch_rare_data   = PHASE6_IAF_FILTER.out.rare_data
@@ -653,12 +667,14 @@ workflow RUN_BENCHMARK_PIPELINE {
         // PART 2, PHASE 7 (Stages 17-18): AnnotSV Variant Annotation & ClassifyCNV ACMG Scoring
         def has_cohort_or_af = !params.get('skip_cohort_merge', false) || ran_catboost
         if (!params.get('skip_annotation', false) && has_cohort_or_af) {
+            // Re-key CatBoost predicted VCFs to 'full_cohort' (cohort mode) or SampleID (per-sample mode)
             def catboost_keyed = { ch_pred ->
                 def cohort_mode = !params.get('skip_cohort_merge', false)
                 ch_pred.flatten()
                     .filter { f -> !f.name.endsWith('.tbi') && !f.name.endsWith('.csi') }
                     .map { f -> [cohort_mode ? 'full_cohort' : extract_sample_id_from_vcf(f), f] }
             }
+            // Select the terminal filtered/validated VCF matching Pathway CatBoost vs Pathway IAF order
             def vcf_for_annotsv = is_pathway_b
                 ? (has_rare_csv ? ch_af_filtered : (ran_catboost ? catboost_keyed(ch_catboost_predicted) : PHASE3_MERGING.out.cohort_merged))
                 : (ran_catboost ? catboost_keyed(ch_catboost_predicted) : (has_rare_csv ? ch_af_filtered : PHASE3_MERGING.out.cohort_merged))
@@ -668,7 +684,7 @@ workflow RUN_BENCHMARK_PIPELINE {
                 ch_rare_data,
                 ch_refined_intrasample,
                 has_rare_csv,
-                (!is_pathway_b && ran_catboost)
+                ((!is_pathway_b && ran_catboost) || params.get('quarantine_outlier_samples', false))
             )
             ch_annotated_vcf      = PHASE7_ANNOTATE_AND_SCORE.out.annotated_vcf
             ch_acmg_vcfs          = PHASE7_ANNOTATE_AND_SCORE.out.acmg_vcfs
@@ -679,6 +695,7 @@ workflow RUN_BENCHMARK_PIPELINE {
         def want_seenv = params.get('run_seenv', false) || params.get('visualize', false)
         def want_igv   = params.get('generate_igv_reports', false) || params.get('run_igv', false) || params.get('visualize', false)
         if (want_seenv || want_igv) {
+            // Determine whether visualisations consume the annotated cohort VCF or per-sample VCFs
             def use_cohort_vis    = (!params.get('skip_annotation', false) && !params.get('skip_cohort_merge', false))
             def use_persample_vis = (!params.get('skip_annotation', false) && params.get('skip_cohort_merge', false) && ran_catboost)
             PHASE8_VISUALISE(
@@ -721,12 +738,13 @@ workflow RUN_BENCHMARK_PIPELINE {
 // -------------------------------------------------------------------------------------
 // 6. TOP-LEVEL WORKFLOW ROUTER (End-to-End OR Any Single Stage 1..20)
 // -------------------------------------------------------------------------------------
+// Unnamed root Nextflow DSL2 entry workflow. Handles `--help`, executes strict pre-flight parameter and filesystem validation, short-circuits on `--validate_only` / stub validation, and dispatches either a single standalone stage (Stages 1-20) or the continuous end-to-end pipeline via `--workflow`.
 workflow {
-    if (params.get('help', false)) {
+    if (params.get('help', false)) {  // Print formatted help banner and exit cleanly when --help is requested
         print_pipeline_help()
         return
     }
-    validate_required_params(workflow_mode)
+    validate_required_params(workflow_mode)  // Execute strict pre-flight CLI, samplesheet, schema, and disk-space gates
     validate_runtime_inputs(workflow_mode)
     if (is_validation_only_mode()) {
         log.info "Validation-only execution mode detected (stub-run); exiting before process execution."
@@ -738,15 +756,15 @@ workflow {
         // =========================================================================
         // PART 1, PHASE 1 (Stages 1-3): Pre-Processing, Pangenome, QC & Target BED
         // =========================================================================
-        case['qc']:
+        case['qc']:  // Standalone Stage 2: Target-aware BAM/CRAM QC, MultiQC, sex/ploidy & contamination
             RUN_QC(params.input_dir, params.output_dir, params.ref_genome, params.target_bed, params.mapq_threshold, params.threads)
             break
 
-        case['mosdepth_consensus']:
+        case['mosdepth_consensus']:  // Standalone Stage 3: Mosdepth empirical consensus target BED + Picard interval_list
             PHASE1_MOSDEPTH_CONSENSUS()
             break
 
-        case ['cram_to_bam', 'cram_to_target_bam']:
+        case ['cram_to_bam', 'cram_to_target_bam']:  // Standalone Stage 1: Forensically verified CRAM -> BAM (unsliced or target-padded)
             def ref_fa_c2b  = file(WorkflowUtils.resolveParam(params, 'ref'))
             def ref_fai_c2b = file(WorkflowUtils.resolveParam(params, 'fai'))
             if (params.get('samplesheet_crams', false)) {
@@ -769,7 +787,7 @@ workflow {
             }
             break
 
-        case['bam_to_cram']:
+        case['bam_to_cram']:  // Standalone Stage 1: Forensically verified BAM -> reference-compressed CRAM + CRAI
             def ref_fa_b2c  = file(WorkflowUtils.resolveParam(params, 'ref'))
             def ref_fai_b2c = file(WorkflowUtils.resolveParam(params, 'fai'))
             if (params.get('samplesheet_bams', false)) {
@@ -786,13 +804,13 @@ workflow {
             RUN_BAM_TO_CRAM_CONVERSION(ch_bam_pairs, ref_fa_b2c, ref_fai_b2c)
             break
 
-        case ['fastq_to_bam', 'align_fastq', 'fastq_to_cram', 'fastq_to_sanger_bam', 'fastq_to_bam_sanger', 'fastq_to_sanger_cram', 'fastq_to_cram_sanger']:
+        case ['fastq_to_bam', 'align_fastq', 'fastq_to_cram', 'fastq_to_sanger_bam', 'fastq_to_bam_sanger', 'fastq_to_sanger_cram', 'fastq_to_cram_sanger']:  // Standalone Stage 1: Verified FASTQ -> BAM/CRAM alignment (standard BWA-MEM or Sanger protocol)
             def active_wf = params.workflow ?: workflow_mode
             if (active_wf.contains('sanger')) log.warn "DEPRECATION: '--workflow ${active_wf}' is a legacy alias; prefer '--workflow fastq_to_bam' or 'fastq_to_cram'."
             def ref_fa_fq  = file(WorkflowUtils.resolveParam(params, 'ref'))
             def ref_fai_fq = file(WorkflowUtils.resolveParam(params, 'fai'))
             if (params.get('manifest', false) && active_wf in ['fastq_to_bam', 'align_fastq']) {
-                Channel.fromPath(params.manifest).splitCsv(header: true, sep: '\t')
+                Channel.fromPath(params.manifest).splitCsv(header: true, sep: '\t')  // Acquire 1KGP exome FASTQs from S3 manifest prior to alignment
                     .map { row -> [ "${row.SampleID}", "${row.RunAccession ?: (row.RunID ?: row.Run)}", "${row.FastqR1_URL ?: ''}", "${row.FastqR2_URL ?: ''}" ] }
                     .set { ch_manifest_f2b }
                 RUN_1KGP_FASTQ_ACQUISITION(ch_manifest_f2b)
@@ -814,7 +832,7 @@ workflow {
             else                                                                    RUN_FASTQ_TO_BAM_ALIGNMENT(ch_fastq_pairs, ref_fa_fq, ref_fai_fq)
             break
 
-        case ['bam_to_fastq']:
+        case ['bam_to_fastq']:  // Standalone Stage 1: Read-count verified BAM -> paired R1/R2 FASTQ extraction
             if (params.get('samplesheet_bams', false)) {
                 Channel.fromPath(params.samplesheet_bams).splitCsv(header: true, sep: '\t')
                     .map { row -> [ "${row.SampleID}".replaceAll(/\.md$/, ''), file("${row.BAM}"), file(WorkflowUtils.resolveIndexPath("${row.BAM}", row.BAI ?: null)) ] }
@@ -829,7 +847,7 @@ workflow {
             RUN_BAM_TO_FASTQ_EXTRACTION(ch_bam_pairs_f)
             break
 
-        case ['cram_to_fastq']:
+        case ['cram_to_fastq']:  // Standalone Stage 1: Read-count verified CRAM -> paired R1/R2 FASTQ extraction
             def ref_fa_c2f  = file(WorkflowUtils.resolveParam(params, 'ref'))
             def ref_fai_c2f = file(WorkflowUtils.resolveParam(params, 'fai'))
             if (params.get('samplesheet_crams', false)) {
@@ -846,7 +864,7 @@ workflow {
             RUN_CRAM_TO_FASTQ_EXTRACTION(ch_cram_pairs_f, ref_fa_c2f, ref_fai_c2f)
             break
 
-        case ['pangenome_realign']:
+        case ['pangenome_realign']:  // Standalone Stage 1: HPRC pangenome graph realignment + GRCh38 BAM surjection from BAM/CRAM
             def ref_fa_pg  = file(WorkflowUtils.resolveParam(params, 'ref'))
             def ref_fai_pg = file(WorkflowUtils.resolveParam(params, 'fai'))
             if (params.get('samplesheet_crams', false)) {
@@ -855,6 +873,7 @@ workflow {
                     .set { ch_pg_crams }
                 RUN_PANGENOME_CRAM_REALIGNMENT(ch_pg_crams, ref_fa_pg, ref_fai_pg)
             } else if (params.get('samplesheet_bams', false)) {
+                // Auto-detect CRAM rows inside --samplesheet_bams and route to matching extraction path
                 def pg_ss_file = file(params.samplesheet_bams)
                 def pg_first   = pg_ss_file.exists() ? pg_ss_file.readLines().find { it.trim() && !it.startsWith('SampleID') } : null
                 if (pg_first && pg_first.trim().toLowerCase().split('\t').any { it.endsWith('.cram') }) {
@@ -885,7 +904,7 @@ workflow {
             }
             break
 
-        case ['pangenome_align_fastq']:
+        case ['pangenome_align_fastq']:  // Standalone Stage 1: Direct paired FASTQ -> HPRC pangenome graph -> linear GRCh38 BAM
             def ref_fa_pgf  = file(WorkflowUtils.resolveParam(params, 'ref'))
             def ref_fai_pgf = file(WorkflowUtils.resolveParam(params, 'fai'))
             if (params.get('samplesheet_fastqs', false)) {
@@ -905,7 +924,7 @@ workflow {
         // =========================================================================
         // PART 1, PHASE 2 (Stages 4-6): Single Callers, Filtering & Normalisation
         // =========================================================================
-        case['canoes']:
+        case['canoes']:  // Standalone Stage 4: CANOES Negative Binomial HMM caller across detected autosomes
             def canoes_chroms = detect_autosomes(params.probes ?: params.probes_bed ?: params.targets)
             Channel.fromPath(params.samplesheet_bams).splitCsv(header: true, sep: '\t')
                 .map { row ->
@@ -917,7 +936,7 @@ workflow {
             RUN_CANOES(ch_bams, canoes_chroms, file(params.fai))
             break
 
-        case['xhmm']:
+        case['xhmm']:  // Standalone Stage 4: XHMM PCA/SVD denoising + Viterbi HMM caller
             Channel.fromPath(params.samplesheet_bams).splitCsv(header: true, sep: '\t')
                 .map { row ->
                     def bai_p = row.BAI ?: (file("${row.BAM}.bai").exists() ? "${row.BAM}.bai" : "${row.BAM}".replaceAll(/\.bam$/, '.bai'))
@@ -928,7 +947,7 @@ workflow {
             RUN_XHMM(ch_bams)
             break
 
-        case['clamms']:
+        case['clamms']:  // Standalone Stage 4: CLAMMS mappability-aware mixture-model caller
             Channel.fromPath(params.samplesheet_bams).splitCsv(header: true, sep: '\t')
                 .map { row ->
                     def bai_p = row.BAI ?: (file("${row.BAM}.bai").exists() ? "${row.BAM}.bai" : "${row.BAM}".replaceAll(/\.bam$/, '.bai'))
@@ -939,7 +958,7 @@ workflow {
             RUN_CLAMMS(ch_bams, file(params.fai))
             break
 
-        case['dragen']:
+        case['dragen']:  // Standalone Stage 4: Illumina ICAv2 DRAGEN Germline Enrichment cloud caller
             Channel.fromPath(params.cramFilePairsUploadPath, checkIfExists: true)
                 .filter { f -> f.name.endsWith('.cram') || f.name.endsWith('.bam') }
                 .map { primary ->
@@ -953,7 +972,7 @@ workflow {
             RUN_DRAGEN(ch_cramPairs)
             break
 
-        case['cnvkit']:
+        case['cnvkit']:  // Standalone Stage 4: CNVkit dual on-target + antitarget CBS segmentation caller
             def glob_pattern = params.bams.contains('{') ? params.bams : params.bams.replaceAll(/\.bam$/, '.{bam,bai,bam.bai}')
             Channel.fromPath(glob_pattern)
                 .map { it ->
@@ -971,7 +990,7 @@ workflow {
             RUN_CNVKIT(ch_bams_final, file(params.fasta), file(params.targets), file(params.refflat))
             break
 
-        case['gcnv']:
+        case['gcnv']:  // Standalone Stage 4: GATK-gCNV sharded hierarchical Bayesian CNV caller
             Channel.fromPath(params.samples_path)
                 .filter { it.name.endsWith('.bam') || it.name.endsWith('.cram') }
                 .map { it -> [ it.baseName.replaceAll(/\.md$/, ''), it, file(WorkflowUtils.resolveIndexPath(it.toString(), null)) ] }
@@ -980,7 +999,7 @@ workflow {
             RUN_GCNV(ch_bams, file(params.fasta), file(params.fai), file(params.dict), file(params.exome_targets))
             break
 
-        case['exomedepth']:
+        case['exomedepth']:  // Standalone Stage 4: ExomeDepth Beta-Binomial dynamic-reference CNV caller
             Channel.fromPath(params.samplesheet_bams).splitCsv(header: true, sep: '\t')
                 .map { row ->
                     def sid   = "${row.SampleID}".replaceAll(/\.md$/, '')
@@ -992,7 +1011,7 @@ workflow {
             RUN_EXOMEDEPTH(ch_bams, file(params.fai))
             break
 
-        case['svaba']:
+        case['svaba']:  // Standalone Stage 4b: SvABA local de novo assembly SV caller for Stage 8 refinement
             def svaba_bams = Channel.fromPath(params.samplesheet_bams).splitCsv(header: true, sep: '\t')
                 .map { row -> [ "${row.SampleID}".replaceAll(/\.md$/, ''), file("${row.BAM}"), file(WorkflowUtils.resolveIndexPath("${row.BAM}", row.BAI ?: null)) ] }
             SVABA(svaba_bams, file(params.fasta ?: params.ref), file(params.fai), file(params.target_bed ?: params.probes ?: params.exome_targets))
@@ -1017,7 +1036,7 @@ workflow {
         // =========================================================================
         // PART 1, PHASE 3 (Stages 7-9): Merging, Breakpoint Refinement & Cohort Merge
         // =========================================================================
-        case['merge']:
+        case['merge']:  // Standalone Stage 7: Merger-agnostic intra-sample consensus merge (+ optional features)
             def ch_merge_vcfs = gather_vcfs()
             def m_mode  = resolve_merger_mode('truvari')
             def do_feat = params.get('extract_features', false).toString().toBoolean()
@@ -1028,7 +1047,7 @@ workflow {
             }
             break
 
-        case['survivor']:
+        case['survivor']:  // Standalone Stage 7: SURVIVOR intra-sample merge + optional truthset evaluation & annotation
             def ch_surv_vcfs = gather_vcfs()
             RUN_SURVIVOR(ch_surv_vcfs)
             def qc_str      = params.get('run_qc', false) ? "QC" : "NoQC"
@@ -1047,7 +1066,7 @@ workflow {
             }
             break
 
-        case['truvari']:
+        case['truvari']:  // Standalone Stage 7: Truvari intra-sample merge + optional truthset evaluation & annotation
             def ch_truv_vcfs = gather_vcfs()
             RUN_TRUVARI(ch_truv_vcfs)
             def qc_str_tr   = params.get('run_qc', false) ? "QC" : "NoQC"
@@ -1066,11 +1085,11 @@ workflow {
             }
             break
 
-        case['survivor_with_features']:
+        case['survivor_with_features']:  // Standalone Stage 7+10: SURVIVOR merge chained directly into biophysical feature extraction
             RUN_SURVIVOR_WITH_FEATURES(gather_vcfs())
             break
 
-        case['truvari_with_features']:
+        case['truvari_with_features']:  // Standalone Stage 7+10: Truvari merge chained directly into biophysical feature extraction
             RUN_TRUVARI_WITH_FEATURES(gather_vcfs())
             break
 
@@ -1103,8 +1122,9 @@ workflow {
         // =========================================================================
         // PART 1, PHASE 4 (Stages 10-13): Feature Extraction, Cohort DB & CatBoost
         // =========================================================================
-        case['feature_extraction']:
+        case['feature_extraction']:  // Standalone Stage 10: Extract multidimensional genomic/coverage/concordance features
             if (resolve_merger_mode('truvari') == 'truvari') {
+                // Truvari branch: pair each merged/refined VCF with its sibling _truvari_collapsed VCF if present
                 Channel.fromPath(params.merged_vcf_dir + '/**/*{_truvari_merged.vcf*,.intra-merge*.vcf*,.intra-sample-merged*.vcf*,.breakpoint-refined*.vcf*}')
                     .filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
                     .map { f ->
@@ -1116,6 +1136,7 @@ workflow {
                     .set { feature_inputs_ch }
                 FEATURE_EXTRACTION(feature_inputs_ch)
             } else {
+                // SURVIVOR branch: read caller provenance directly from INFO/SUPP_VEC without collapsed VCFs
                 Channel.fromPath(params.merged_vcf_dir + '/**/*{_survivor_union.vcf*,.intra-merge*.vcf*,.intra-sample-merged*.vcf*,.breakpoint-refined*.vcf*}')
                     .filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
                     .map { f ->
@@ -1191,7 +1212,7 @@ workflow {
         // =========================================================================
         // PART 1, PHASE 5 (Stages 14-15): Quality & Performance Benchmarking
         // =========================================================================
-        case['evaluate']:
+        case['evaluate']:  // Standalone Stage 15: Probe-level truthset evaluation for a single caller VCF directory
             Channel.fromPath(params.vcf_dir + '/*.vcf*')
                 .filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
                 .ifEmpty { error "evaluate workflow: no VCF files found in '${params.vcf_dir}'." }
@@ -1228,7 +1249,7 @@ workflow {
                     vcf_for_stage17 = PHASE6_IAF_FILTER.out.rare_vcf
                     rare_data_ch    = PHASE6_IAF_FILTER.out.rare_data
                 }
-                PHASE7_ANNOTATE_AND_SCORE(vcf_for_stage17, rare_data_ch, Channel.empty(), has_rare, false)
+                PHASE7_ANNOTATE_AND_SCORE(vcf_for_stage17, rare_data_ch, Channel.empty(), has_rare, params.get('quarantine_outlier_samples', false))
             } else {
                 def ann_vcfs = Channel.fromPath("${params.vcf_dir}/*.vcf*").filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }
                 def ann_db   = params.get('annotsv_db', false) ? Channel.value(file(params.annotsv_db)) : (DOWNLOAD_ANNOTSV_DB() ? DOWNLOAD_ANNOTSV_DB.out.db_dir.first() : Channel.empty())
@@ -1243,6 +1264,27 @@ workflow {
                 ? Channel.of([cls_run, file(params.cohort_vcf, checkIfExists: true)])
                 : Channel.fromPath("${params.vcf_dir}/*.vcf*").filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }.map { f -> [extract_sample_id_from_vcf(f), f] }
             runClassifyCNV(cls_in)
+            break
+
+        case['functional_scoring']:
+            // Standalone Stage 18b: Frequency-agnostic biological constraint scoring (Collins pHaplo/pTriplo, DDG2P, StrVCTVRE)
+            def fs_run = params.get('run_name', 'full_cohort')
+            if (is_param_set('annotated_tsv')) {
+                SCORE_ANNOTSV_FUNCTIONAL(Channel.of([fs_run, file(params.annotated_tsv, checkIfExists: true)]))
+            } else {
+                def fs_vcfs = is_param_set('cohort_vcf')
+                    ? Channel.of([fs_run, file(params.cohort_vcf, checkIfExists: true)])
+                    : Channel.fromPath("${params.vcf_dir}/*.vcf*").filter { !it.name.endsWith('.tbi') && !it.name.endsWith('.csi') }.map { f -> [extract_sample_id_from_vcf(f), f] }
+                FUNCTIONAL_ANNOTATION_SCORING(fs_vcfs)
+            }
+            break
+
+        case['phen2gene']:
+            // Standalone Stage 18c: Per-proband HPO clinical prioritisation via Phen2Gene
+            PHEN2GENE_COHORT_PRIORITIZATION(
+                Channel.value(file(params.hpo_manifest, checkIfExists: true)),
+                Channel.of([params.get('run_name', 'full_cohort'), file(params.annotated_tsv, checkIfExists: true)])
+            )
             break
 
         case ['seenv', 'igv', 'visualize']:
@@ -1311,7 +1353,9 @@ Tip: Run `nextflow run main.nf --help` or `nextflow run main.nf -profile test,do
 // -------------------------------------------------------------------------------------
 // 7. COMPLETION & FAILURE HOOKS (Telemetry Aggregation + Automated Root-Cause Diagnosis)
 // -------------------------------------------------------------------------------------
+// Post-run summary banner + opt-in denet process telemetry aggregation and resource tuning
 workflow.onComplete {
+    // Emit run metadata, container/FIPS mode, and next-step summary or resume command
     def statusBanner = workflow.success ? "COMPLETED SUCCESSFULLY" : "COMPLETED WITH ERRORS (exit=${workflow.exitStatus})"
     def nextLines = workflow.success
         ? "  Next Step       : python3 ${projectDir}/bin/summarize_results.py --results-dir ${params.outdir}"
@@ -1331,11 +1375,12 @@ ${nextLines}
 ===============================================================================
 """.stripIndent()
 
-    if (params.get('enable_denet_telemetry', false) && params.outdir) {
+    if (params.get('enable_denet_telemetry', false) && params.outdir) {  // Aggregate per-task denet telemetry traces and synthesise right-sized SLURM resource recommendations
         def rawDir    = new File("${params.outdir}/telemetry/denet/raw")
         def outDir    = new File("${params.outdir}/telemetry/denet")
         def aggScript = new File("${projectDir}/bin/aggregate_denet_telemetry.py")
         if (rawDir.exists() && aggScript.exists()) {
+            // Step 1: Roll up raw per-process JSONL telemetry into cohort summary TSV
             try {
                 def proc = ['python3', aggScript.absolutePath, '--input-dir', rawDir.absolutePath, '--outdir', outDir.absolutePath].execute()
                 def outBuf = new StringBuilder(); def errBuf = new StringBuilder()
@@ -1345,6 +1390,7 @@ ${nextLines}
                 else                       log.warn "[denet] Telemetry aggregation exited ${proc.exitValue()}: ${errBuf}"
             } catch (Exception e) { log.warn "[denet] Failed to aggregate telemetry traces: ${e.message}" }
         }
+        // Step 2: Combine denet peak RSS/CPU with latest Nextflow execution trace for resource tuning
         def optScript = new File("${projectDir}/bin/optimise_resources_from_denet.py")
         if (optScript.exists() && (params.get('denet_auto_optimise', false) || rawDir.exists())) {
             try {
@@ -1366,6 +1412,7 @@ ${nextLines}
     }
 }
 
+// Failure hook: emit actionable diagnostics and invoke automated root-cause failure classifier
 workflow.onError {
     log.error """
 ===============================================================================
@@ -1380,7 +1427,7 @@ CNV-Caller-Combiner Execution Failed
 ===============================================================================
 """.stripIndent()
 
-    def diagScript = new File("${projectDir}/bin/diagnose_failure.py")
+    def diagScript = new File("${projectDir}/bin/diagnose_failure.py")  // Execute automated failure classifier against failed workdir stderr/exit logs if available
     if (diagScript.exists() && params.outdir) {
         try {
             def proc = ['python3', diagScript.absolutePath, '--outdir', params.outdir.toString(), '--work-dir', workflow.workDir.toString(), '--report-dir', "${params.outdir}/pipeline_info"].execute()

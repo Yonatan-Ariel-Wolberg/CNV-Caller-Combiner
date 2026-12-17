@@ -25,23 +25,31 @@ try:
         __import__('sys').path.insert(0, _bin_dir)
     from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
 except Exception:
+    # Provide standalone fallback hooks when executed outside the repository layout
     def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        """Log a suppressed exception to stderr when CNV_DEBUG is enabled."""
         if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
             __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
     def _cnv_run_diag(fn, *_a, **_kw):
+        """Execute fn directly when shared diagnostic helpers cannot be imported."""
         return fn() or 0
 # ---------------------------------------------------------------------------
 
+# Placeholder tokens excluded when tallying affected clinical gene symbols
 _INVALID_GENE_TOKENS = {"", ".", "-", "NA", "NAN", "NONE", "<NA>"}
 
 
 def _detect_delimiter(sample_line: str, path: Path) -> str:
+    """Return tab or comma delimiter inferred from file extension and header line."""
+    # Prefer tab whenever the file is a .tsv or contains a literal tab character
     if path.suffix.lower() == ".tsv" or "\t" in sample_line:
         return "\t"
     return ","
 
 
 def _find_col(fieldnames, candidates):
+    """Return the first header name matching any lowercase candidate alias, or None."""
+    # Build a case-insensitive column map to tolerate AnnotSV vs ClassifyCNV header variants
     lookup = {c.strip().lower(): c for c in (fieldnames or []) if c}
     for cand in candidates:
         if cand in lookup:
@@ -50,6 +58,8 @@ def _find_col(fieldnames, candidates):
 
 
 def summarize_acmg_files(outdir: Path) -> dict:
+    """Scan outdir for ACMG-stratified TSV/CSV tables and compute deduplicated tier and gene counts."""
+    # Track the richest (highest-row-count) report file discovered for each ACMG tier
     tier_best = {
         tier: (-1, None, Counter(), {})
         for tier in ("ACMG_5", "ACMG_4", "ACMG_4_5", "ACMG_3", "ACMG_2", "ACMG_1", "ACMG_NA")
@@ -57,6 +67,7 @@ def summarize_acmg_files(outdir: Path) -> dict:
 
     # Search for stratified TSVs/CSVs (supports both ACMG_4_5 and ACMG4_5 naming styles)
     files = sorted(set(list(outdir.rglob("*ACMG*.tsv")) + list(outdir.rglob("*ACMG*.csv"))))
+    # Check combined ACMG_4_5 before individual ACMG_4 / ACMG_5 so substring matching is unambiguous
     tier_patterns = [
         ("ACMG_4_5", ("ACMG_4_5", "ACMG4_5")),
         ("ACMG_5",   ("ACMG_5",   "ACMG5")),
@@ -67,6 +78,7 @@ def summarize_acmg_files(outdir: Path) -> dict:
         ("ACMG_NA",  ("ACMG_NA",  "ACMGNA")),
     ]
 
+    # Classify each candidate report file by filename stem and parse its variant rows
     for fpath in files:
         stem = fpath.stem.upper()
         tier = None
@@ -88,6 +100,7 @@ def summarize_acmg_files(outdir: Path) -> dict:
                 if not reader.fieldnames:
                     continue
 
+                # Locate optional gene, sample, coordinate, and SV type columns across schemas
                 gene_col = _find_col(reader.fieldnames, ["overlapped_genes", "gene_name", "genes", "gene", "symbol", "annotsv_genes"])
                 sample_col = _find_col(reader.fieldnames, ["sample", "sampleid", "sample_id", "samples"])
                 chrom_col = _find_col(reader.fieldnames, ["chrom", "sv_chrom", "chr"])
@@ -99,6 +112,7 @@ def summarize_acmg_files(outdir: Path) -> dict:
                 file_genes = Counter()
                 file_sample_keys = {}
 
+                # Tally non-empty, non-comment records and extract pathogenic gene/carrier metadata
                 for row in reader:
                     if not any(str(v or "").strip() for v in row.values()):
                         continue
@@ -107,9 +121,11 @@ def summarize_acmg_files(outdir: Path) -> dict:
                         continue
                     count += 1
 
+                    # Collect per-gene recurrence and per-sample variant keys for ACMG Classes 4 & 5
                     if tier in ("ACMG_5", "ACMG_4", "ACMG_4_5"):
                         if gene_col:
                             raw_g = str(row.get(gene_col, "") or "")
+                            # Deduplicate repeated gene symbols within a single CNV row before counting
                             row_genes = {
                                 g.strip()
                                 for g in re.split(r"[;,|]+", raw_g)
@@ -120,6 +136,7 @@ def summarize_acmg_files(outdir: Path) -> dict:
                         if sample_col:
                             s = str(row.get(sample_col, "") or "").strip()
                             if s:
+                                # Key each variant by locus and SV type to prevent duplicate carrier counts
                                 vkey = (
                                     str(row.get(chrom_col, "") if chrom_col else ""),
                                     str(row.get(pos_col, "") if pos_col else count),
@@ -128,12 +145,14 @@ def summarize_acmg_files(outdir: Path) -> dict:
                                 )
                                 file_sample_keys.setdefault(s, set()).add(vkey)
 
+                # Retain the file with the largest variant count for this tier
                 prev_count, _, _, _ = tier_best[tier]
                 if count > prev_count:
                     tier_best[tier] = (count, str(fpath), file_genes, file_sample_keys)
         except Exception as _exc:
             _cnv_log_suppressed("summarize_results.py:summarize_acmg_files", _exc)
 
+    # Assemble canonical summary dictionary with non-negative counts for every ACMG tier
     summary = {
         "ACMG_5": max(0, tier_best["ACMG_5"][0]),
         "ACMG_4": max(0, tier_best["ACMG_4"][0]),
@@ -149,10 +168,12 @@ def summarize_acmg_files(outdir: Path) -> dict:
         "files_found": {},
     }
 
+    # Record exact source file paths for auditability in the Markdown report
     for tier, (cnt, best_path, _, _) in tier_best.items():
         if best_path is not None:
             summary["files_found"][tier] = best_path
 
+    # Sum disjoint individual tiers (excluding the composite ACMG_4_5 slice) for total rare calls
     summary["total"] = sum(
         summary[t] for t in ("ACMG_5", "ACMG_4", "ACMG_3", "ACMG_2", "ACMG_1", "ACMG_NA")
     )
@@ -178,6 +199,8 @@ def summarize_acmg_files(outdir: Path) -> dict:
 
 
 def main():
+    """CLI entrypoint that compiles ACMG tier counts and writes CLINICAL_SUMMARY_REPORT.md."""
+    # Parse command-line paths and validate the results directory exists
     parser = argparse.ArgumentParser(
         description="Aggregate and summarize CNV-Caller-Combiner output results."
     )
@@ -198,12 +221,14 @@ def main():
         sys.stderr.write(f"Error: Results directory does not exist: {results_dir}\n")
         sys.exit(1)
 
+    # Aggregate ACMG-stratified reports and stamp the Markdown header in UTC
     print(f"Analyzing pipeline results in: {results_dir} ...")
     summary = summarize_acmg_files(results_dir)
 
     out_file = Path(args.output) if args.output else (results_dir / "CLINICAL_SUMMARY_REPORT.md")
     now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
+    # Compose the ACMG tier breakdown table
     report_lines = [
         "# CNV-Caller-Combiner: Executive Summary Report",
         "",
@@ -233,6 +258,7 @@ def main():
         "",
     ]
 
+    # List the top 25 recurrent pathogenic genes sorted by frequency descending then alphabetically
     if summary["pathogenic_gene_counts"]:
         ranked_genes = sorted(
             summary["pathogenic_gene_counts"].items(),
@@ -250,6 +276,7 @@ def main():
     else:
         report_lines.append("*(No pathogenic genes identified or annotation step in progress)*\n")
 
+    # Append clinical viewing instructions for spreadsheets, IGV, and MultiQC
     report_lines.extend([
         "---",
         "",
@@ -267,6 +294,7 @@ def main():
         "*Report generated automatically by CNV-Caller-Combiner.*",
     ])
 
+    # Write Markdown report to disk and echo headline counts to stdout
     report_text = "\n".join(report_lines)
     with open(out_file, "w", encoding="utf-8") as f:
         f.write(report_text + "\n")

@@ -12,8 +12,8 @@
 # =============================================================================
 
 #SBATCH --job-name=rerun-a5-a6
-#SBATCH --output=/spaces/ywolberg/qc-gated-cnv-combiner/slurm-rerun-a5-a6-%j.out
-#SBATCH --error=/spaces/ywolberg/qc-gated-cnv-combiner/slurm-rerun-a5-a6-%j.err
+#SBATCH --output=/path/to/workspace/qc-gated-cnv-combiner/slurm-rerun-a5-a6-%j.out
+#SBATCH --error=/path/to/workspace/qc-gated-cnv-combiner/slurm-rerun-a5-a6-%j.err
 #SBATCH --partition=batch
 #SBATCH --time=12:00:00
 #SBATCH --cpus-per-task=4
@@ -49,24 +49,24 @@ CKPT_STAGE="${CKPT_STAGE:-rerun-suite-a5-a6-high-precision}"
 fi
 # <<< CNV-CALLER-COMBINER CHECKPOINT GUARD <<<
 
-BASE_OUTDIR="/spaces/ywolberg/qc-gated-cnv-combiner"
-WORKDIR="/spaces/ywolberg/2-test-cnv-caller-combiner/work"
-CACHE_DIR="/spaces/ywolberg/nxf_cache"
+BASE_OUTDIR="/path/to/workspace/qc-gated-cnv-combiner"
+WORKDIR="/path/to/workspace/2-test-cnv-caller-combiner/work"
+CACHE_DIR="/path/to/workspace/nxf_cache"
 QC_PASSED_SAMPLESHEET="${BASE_OUTDIR}/samplesheet_bams_qc_passed.tsv"
 
 export NXF_SINGULARITY_CACHEDIR="${CACHE_DIR}"
 export NXF_ANSI_LOG=false
 
 module load java/21 nextflow/25.10 samtools/1.23 bedtools/2.30.0 SURVIVOR/1.0.7 || true
-if [ -f "/home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate" ]; then
-    source /home/ywolberg/dragen-germline-enrichment-v4-4-6/ddd-test/100x-ddduk-run/filter-merge-freq/.venv/bin/activate
+if [ -f "${CNV_VENV_DIR:-$PWD/test_env}/bin/activate" ]; then
+    source ${CNV_VENV_DIR:-$PWD/test_env}/bin/activate
 fi
 
-cd /home/ywolberg/CNV-Caller-Combiner
+cd /path/to/CNV-Caller-Combiner
 
 # Ensure converted_bams symlinks are intact in case storage cleanup ran
 mkdir -p "${BASE_OUTDIR}/converted_bams"
-for bam in /spaces/ywolberg/2-test-cnv-caller-combiner/converted_bams/*.bam; do
+for bam in /path/to/workspace/2-test-cnv-caller-combiner/converted_bams/*.bam; do
     [ -f "$bam" ] || continue
     fname=$(basename "$bam")
     [ -e "${BASE_OUTDIR}/converted_bams/${fname}" ] || ln -sf "$bam" "${BASE_OUTDIR}/converted_bams/${fname}"
@@ -85,7 +85,7 @@ run_rerun_phase() {
     echo " Merger: ${merger} | Profile: ${profile}"
     echo " Start: $(date)"
     echo "=========================================================================="
-    python3 /home/ywolberg/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean || true
+    python3 /path/to/CNV-Caller-Combiner/bin/nxf_lock_manager.py clean || true
 
     nextflow run cnv-caller-combiner.nf \
       -profile "wits,medium,${profile}" \
@@ -114,7 +114,7 @@ echo " Start Time: $(date)"
 echo "=========================================================================="
 
 mkdir -p "${BASE_OUTDIR}/benchmarks"
-python3 /home/ywolberg/CNV-Caller-Combiner/bin/compare_pipeline_benchmarks.py \
+python3 /path/to/CNV-Caller-Combiner/bin/compare_pipeline_benchmarks.py \
     --input-eval-dir "${BASE_OUTDIR}" \
     --output-tsv "${BASE_OUTDIR}/benchmarks/pipeline_statistical_comparisons.tsv" \
     --output-report "${BASE_OUTDIR}/benchmarks/pipeline_statistical_significance_report.md" \

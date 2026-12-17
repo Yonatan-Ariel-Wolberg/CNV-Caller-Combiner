@@ -1,41 +1,57 @@
 # ==============================================================================
-# Dockerfile.classifycnv — Self-Contained ClassifyCNV v1.1.1 + BEDTools Image
+# Dockerfile.classifycnv — Tier B Standardised ClassifyCNV v1.1.1 + BEDTools
 # ==============================================================================
-# Purpose:
-#   Eliminates host-mounted ClassifyCNV.py paths for 100% portable, air-gapped
-#   Part 2, Phase 7, Stage 18 ACMG/ClinGen rubric cross-validation.
+# Policy Tier: Tier B (Standardised In-House Container: Python 3.12.8)
+# Security:    Non-root user (appuser, UID/GID 10001) per CIS Docker Benchmark 4.1,
+#              exact pinned versions, zero host-mounted ClassifyCNV.py dependency.
 #
 # Build:
 #   docker build -f containers/Dockerfile.classifycnv \
 #       -t ywolberg/cnv-caller-combiner:classifycnv-1.1.1 .
-#   apptainer build containers/classifycnv-1.1.1.sif \
-#       docker-daemon://ywolberg/cnv-caller-combiner:classifycnv-1.1.1
+#   apptainer build --fakeroot ywolberg-cnv-caller-combiner-classifycnv-1.1.1.img \
+#       containers/classifycnv.def
 # ==============================================================================
 FROM mambaorg/micromamba:1.5.8
 
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
 LABEL org.opencontainers.image.title="CNV-Caller-Combiner ClassifyCNV" \
       org.opencontainers.image.version="1.1.1" \
-      org.opencontainers.image.description="Self-contained ClassifyCNV v1.1.1 + bedtools + python3 for Stage 18 ACMG CNV scoring" \
+      org.opencontainers.image.description="Self-contained ClassifyCNV v1.1.1 + bedtools + Python 3.12.8 for Stage 18 ACMG CNV scoring" \
+      org.opencontainers.image.authors="Yonatan Wolberg" \
       org.opencontainers.image.source="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner"
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl git unzip \
+        ca-certificates curl git procps unzip \
     && rm -rf /var/lib/apt/lists/*
 
 USER $MAMBA_USER
 RUN micromamba install -y -n base -c conda-forge -c bioconda \
-        python=3.11 \
+        python=3.12.8 \
         bedtools=2.31.1 \
         pysam=0.22.1 \
     && micromamba clean --all --yes
 
-ENV PATH="/opt/conda/bin:/opt/ClassifyCNV:${PATH}"
+ENV PATH="/opt/conda/bin:/opt/ClassifyCNV:${PATH}" \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    CLASSIFYCNV_HOME="/opt/ClassifyCNV"
 
 USER root
 RUN git clone --depth 1 --branch v1.1.1 https://github.com/Genotek/ClassifyCNV.git /opt/ClassifyCNV \
-    && chmod +x /opt/ClassifyCNV/ClassifyCNV.py
+    && rm -rf /opt/ClassifyCNV/.git \
+    && chmod -R a+rX /opt/ClassifyCNV /opt/conda \
+    && chmod 0755 /opt/ClassifyCNV/ClassifyCNV.py \
+    && groupadd -g 10001 appuser \
+    && useradd -u 10001 -g 10001 -m -s /bin/bash appuser \
+    && mkdir -p /workspace \
+    && chown -R 10001:10001 /workspace \
+    && chmod 0755 /workspace
 
-WORKDIR /work
+WORKDIR /workspace
+USER 10001:10001
 ENTRYPOINT []
 CMD ["python3", "/opt/ClassifyCNV/ClassifyCNV.py", "--help"]

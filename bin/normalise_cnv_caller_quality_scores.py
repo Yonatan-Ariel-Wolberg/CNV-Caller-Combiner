@@ -19,6 +19,13 @@
 #   - Employs caller-specific heuristic formulas to normalize metrics (Q_SOME,
 #     Q_EXACT, SQ, QS, CNQ, GQ, etc.) to a universal baseline (default 100.0).
 # =============================================================================
+"""Normalise heterogeneous CNV caller quality scores onto a unified [0, 1000] scale.
+
+Supports seven exome CNV callers (CANOES, CLAMMS, XHMM, GATK-gCNV, CNVkit,
+DRAGEN Germline, and ExomeDepth), optional C^1-smooth Adjusted Lander-Waterman
+probe-length harmonisation (Phi_eff), and continuous Soft-QC sample reliability
+attenuation (Omega_j in [0.10, 1.00]) prior to multi-caller consensus merging.
+"""
 
 import os
 import sys
@@ -35,14 +42,18 @@ try:
     from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
 except Exception:
     def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        """Log suppressed exception details to stderr when CNV_DEBUG is enabled."""
         if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
             __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
     def _cnv_run_diag(fn, *_a, **_kw):
+        """Fallback entrypoint wrapper invoking fn directly when diagnostics are unavailable."""
         return fn() or 0
 # ---------------------------------------------------------------------------
 
 def _finite_float(val):
     """Convert val to a finite Python float, returning None on missing or NaN/Inf."""
+    # Reject None, non-numeric VCF placeholder tokens (e.g. '.'), and IEEE-754
+    # NaN/Inf/-Inf values so corrupted caller metrics never propagate into QUAL.
     if val is None:
         return None
     try:
@@ -52,6 +63,24 @@ def _finite_float(val):
     return fv if math.isfinite(fv) else None
 
 
+# =============================================================================
+# GATK-gCNV UNIFIED QUALITY DIVISOR: T_GATK(NP) = min(400, max(50, 4 * NP))
+# =============================================================================
+# Why GATK-gCNV uses a copy-state-invariant divisor:
+#   GATK-gCNV outputs a Phred-scaled posterior log-odds Quality Score (QS) that
+#   already accounts for the likelihood contrast between each copy-number state
+#   (CN = 0, 1, 3, 4+) and the local baseline ploidy (Babadi et al., 2023).
+#   Older heuristics divided homozygous deletions (CN = 0) by 400, heterozygous
+#   deletions (CN = 1) by 100, and duplications (CN >= 3) by 50. That imposed
+#   an artificial 8-fold penalty against clear homozygous deletions relative to
+#   duplications of identical statistical support!
+#
+#   Instead, anchoring a single divisor at the balanced filter entry threshold
+#   (T_min = 50.0) and scaling gently with probe count NP (4.0 * NP, capped at
+#   400.0 for events spanning >= 100 probes) prevents copy-state inversion while
+#   avoiding immediate saturation on long multi-exon segments whose summed log-
+#   likelihood grows linearly with probe count.
+# =============================================================================
 def compute_gatk_divisor(
     n_probes,
     cn=None,
@@ -78,9 +107,12 @@ def compute_gatk_divisor(
     segments lacking explicit <DEL>/<DUP> tags return None rather than being
     misclassified as copy-number variants.
     """
+    # Clamp probe count to >= 1 so degenerate NP = 0 records never shrink the divisor
+    # below the balanced entry floor of 50.0.
     n_int = max(1.0, float(n_probes))
     unified_divisor = min(400.0, max(50.0, 4.0 * n_int))
 
+    # Strip UCSC 'chr' prefixes to compare sex chromosomes uniformly as 'X' or 'Y'.
     chrom_clean = (
         str(chrom).replace('chr', '').replace('CHR', '').strip().upper()
         if chrom is not None
@@ -92,12 +124,19 @@ def compute_gatk_divisor(
     if sample_sex == "F" and chrom_clean == "Y" and cn is not None and int(cn) == 0:
         return None
 
+    # Explicit symbolic <DEL>/<DUP> calls (once female chrY CN=0 is excluded) always receive
+    # the unified copy-state-invariant divisor regardless of integer CN.
     if is_explicit_dup or is_explicit_del:
         return unified_divisor
 
     if cn is None:
         return None
 
+    # For segment-mode GATK-gCNV records without explicit <DEL>/<DUP> ALT tokens,
+    # exclude normal baseline ploidy states by karyotypic sex:
+    #   - Autosomes: CN = 2 is normal diploid -> returns None (not a variant)
+    #   - Male (XY) chrX/chrY: CN = 1 is normal hemizygous -> only CN = 0 or CN >= 2 are CNVs
+    #   - Female (XX) chrX: CN = 2 is normal diploid -> only CN = 0, CN = 1, or CN >= 3 are CNVs
     cn_int = int(cn)
     if cn_int == 0:
         return unified_divisor
@@ -112,6 +151,28 @@ def compute_gatk_divisor(
     return None
 
 
+# =============================================================================
+# ADJUSTED LANDER-WATERMAN PROBE-LENGTH HARMONISATION (Phi_raw & Phi_eff)
+# =============================================================================
+# In hybrid-capture exome sequencing, statistical evidence for a copy-number
+# change depends on how many independent bait probes support the segment and,
+# for single-exon events, how wide that solitary exon is relative to a typical
+# 300 bp reference exon (L_ref = 300 bp).
+#
+# Step 1 — Bounded raw probe-multiplicity factor Phi_raw in [0.50, 2.00]:
+#   - Single-probe focal event (N_probes == 1):
+#       Phi_raw = clip(sqrt(L_span / L_ref), min_lw_factor, min(1.00, max_lw_factor))
+#     Short exons (< 300 bp) have greater read-count shot noise, so Phi_raw
+#     damps weak sub-threshold calls (down to 0.50). Capping single-probe calls
+#     at <= 1.00 guarantees strict monotonicity across the N_probes = 1 -> 2
+#     boundary regardless of exon length.
+#   - Multi-probe event (N_probes >= 2):
+#       Phi_raw = min(max_lw_factor, 1.00 + 0.20 * log2(N_probes))
+#     Using logarithmic probe scaling (rather than span-per-probe ratios)
+#     eliminates intronic-length inflation and stops passing multi-exon CNVs
+#     from saturating flatly at the 1,000.0 ceiling:
+#       N=2 -> 1.20 | N=4 -> 1.40 | N=8 -> 1.60 | N=16 -> 1.80 | N>=32 -> 2.00
+# =============================================================================
 def compute_probe_length_phi_raw(
     n_probes,
     record_length,
@@ -133,17 +194,37 @@ def compute_probe_length_phi_raw(
     This preserves dynamic range across [100, 1000], eliminates intronic inflation,
     and retains strict C^1 continuity at QUAL_base = 100.0 via apply_probe_length_harmonisation.
     """
+    # Clamp probe count and interval length to >= 1.0 to guard log2() and sqrt() domains.
     n_p = max(1.0, float(n_probes))
     rec_len = max(1.0, float(record_length))
     if n_p < 2.0:
+        # Single-probe branch: scale smoothly by sqrt(length / ref_exon_length) up to 1.00.
         single_cap = min(1.00, float(max_lw_factor))
         return min(
             single_cap,
             max(float(min_lw_factor), math.sqrt(rec_len / max(1e-6, float(ref_exon_length)))),
         )
+    # Multi-probe branch: gentle log2(N_probes) boost bounded by max_lw_factor (2.00).
     return min(float(max_lw_factor), 1.0 + 0.20 * math.log2(n_p))
 
 
+# =============================================================================
+# Step 2 — C^1-Smooth Effective Factor Phi_eff(q) (Eliminating the q = 100 Cliff):
+#   If we multiplied a short single-exon call (Phi_raw = 0.50) directly by q,
+#   a strong focal exon deletion with QUAL_base = 120 would be dragged below
+#   the universal PASS threshold (120 * 0.50 = 60 < 100). Conversely, a crude
+#   if-else floor at q = 100 created a 2x jump discontinuity (99.99 -> 49.995,
+#   100.00 -> 100.00), distorting rank-based downstream ML and merger tie-breaks.
+#
+#   For Phi_raw < 1.0, we define u = min(1, q / U) with U = 100.0 and blend via:
+#       Phi_eff(q) = 1 - (1 - Phi_raw) * (1 - u)^2
+#   Checking the calculus at the join point q = U (u = 1):
+#     - Value:      Phi_eff(U) = 1.0  =>  QUAL_norm(U) = U = 100.0  (C^0 continuous)
+#     - Derivative: d/dq [q * Phi_eff(q)] at q = U^- equals 1.0, matching the
+#       right-hand slope 1.0 for q > U  (C^1 smooth, zero kink, strictly increasing).
+#   Thus weak short-exon noise (q << 100) is attenuated near Phi_raw, while any
+#   call reaching the PASS threshold (q >= 100) stays unpenalised (Phi_eff = 1.0).
+# =============================================================================
 def apply_probe_length_harmonisation(
     qual_base,
     n_probes,
@@ -168,6 +249,7 @@ def apply_probe_length_harmonisation(
     non-decreasing monotonicity in Phi_raw, and zero sub-baseline degradation
     for threshold-passing focal calls (q >= 100.0 => QUAL_norm >= 100.0).
     """
+    # Clamp base quality at 0.0 so negative caller scores cannot invert the quadratic blend.
     q = max(0.0, float(qual_base))
     phi_raw = compute_probe_length_phi_raw(
         n_probes=n_probes,
@@ -177,10 +259,14 @@ def apply_probe_length_harmonisation(
         max_lw_factor=max_lw_factor,
     )
     if phi_raw < 1.0:
+        # Smoothly relax the single-exon damping penalty as q approaches the universal
+        # PASS baseline U = 100.0, reaching Phi_eff = 1.0 cleanly with zero derivative jump.
         u = min(1.0, q / max(1e-6, float(universal_baseline)))
         phi_eff = 1.0 - (1.0 - phi_raw) * ((1.0 - u) ** 2)
     else:
+        # Multi-probe events (Phi_raw >= 1.0) keep their exact logarithmic multiplicity boost.
         phi_eff = phi_raw
+    # Enforce the universal upper saturation cap of 1,000.0 on the normalised scale.
     qual_norm = min(1000.0, q * phi_eff)
     return qual_norm, phi_eff, phi_raw
 
@@ -294,7 +380,13 @@ def standardize_cnv_qual(
         except Exception as e:
             print(f"Warning: could not parse sexinfo file {sexinfo}: {e}")
 
-    # Load sample QC penalties mapping if supplied
+    # -------------------------------------------------------------------------
+    # Stage A: Load Continuous Soft-QC Sample Reliability Multipliers (Omega_j)
+    # -------------------------------------------------------------------------
+    # Reads sample_qc_penalties.tsv produced in Stage 2. Any corrupt or non-finite
+    # Omega/Tier cell fails closed to (Omega = 0.10, Tier = 3), and corrupt gate
+    # metrics fail closed to worst-case bounds (dup=1.0, depth/corr/breadth/map=0.0)
+    # so degraded libraries always receive transparent FILTER warnings below.
     penalties = {}
     if sample_qc_penalties and os.path.exists(sample_qc_penalties):
         try:
@@ -315,6 +407,7 @@ def standardize_cnv_qual(
                         sid = parts[s_i].strip()
                         if not sid:
                             continue
+                        # Clamp valid Omega values strictly onto [0.10, 1.00]; fail closed on NaN.
                         omega_v = _finite_float(parts[o_i])
                         tier_f = _finite_float(parts[t_i])
                         if omega_v is None or tier_f is None:
@@ -322,6 +415,8 @@ def standardize_cnv_qual(
                         else:
                             omega_v = max(0.10, min(1.00, omega_v))
                             tier_i = int(tier_f)
+                        # Absent optional columns take neutral passing defaults; present
+                        # columns with unparseable/NaN entries fail closed to worst-case values.
                         raw_dup = _finite_float(parts[u_i]) if u_i >= 0 and len(parts) > u_i else 0.10
                         raw_breadth = _finite_float(parts[b_i]) if b_i >= 0 and len(parts) > b_i else 0.85
                         raw_map = _finite_float(parts[m_i]) if m_i >= 0 and len(parts) > m_i else 0.98
@@ -337,6 +432,7 @@ def standardize_cnv_qual(
                             raw_depth = 0.0
                         if raw_corr is None:
                             raw_corr = 0.0
+                        # Normalise percentage-encoded rates (> 1.0) back onto [0, 1].
                         penalties[sid] = {
                             'omega': omega_v,
                             'tier': tier_i,
@@ -398,17 +494,20 @@ def standardize_cnv_qual(
 
         try:
             # -------------------------------------------------------------------------
-            # 1. CANOES Normalization:
-            # - Metric: Q_SOME (Phred likelihood capped at 99 by CANOES.R:376).
-            # - Baseline: 65.0 (clinically validated high-confidence threshold).
-            # - Piecewise scaling matching XHMM: [0, baseline] -> [0, 100];
-            #   (baseline, 99] -> (100, 1000] so max-confidence CANOES reaches 1000.0.
+            # 1. CANOES Normalisation (Piecewise Linear with Phred Ceiling at 99):
+            # - Metric: Q_SOME (Negative Binomial HMM Phred posterior, capped at 99 by
+            #   CANOES.R). A simple linear ratio (100 * Q_SOME / 65) would cap at 152.3,
+            #   leaving CANOES artificially compressed relative to unbounded callers.
+            # - Piecewise mapping resolves this cleanly:
+            #     [0, baseline]  -> [0, 100]      (linear up to calibrated PASS anchor)
+            #     (baseline, 99] -> (100, 1000]   (stretches high-confidence tail to 1,000)
             # -------------------------------------------------------------------------
             if caller == "CANOES":
                 if sample is not None and "Q_SOME" in sample and sample["Q_SOME"] is not None:
                     q_some = _finite_float(sample["Q_SOME"])
                     if q_some is not None:
                         raw_metric = q_some
+                        # Clamp negative Phred scores to 0.0 before piecewise interpolation.
                         q_pos = max(0.0, q_some)
                         if q_pos <= canoes_baseline:
                             qual_norm = universal_baseline * (q_pos / max(1e-6, canoes_baseline))
@@ -419,11 +518,13 @@ def standardize_cnv_qual(
                         metric_used = "Q_SOME"
 
             # -------------------------------------------------------------------------
-            # 2. CLAMMS Normalization:
-            # - Metric: Q_SOME (overall event confidence) gated by Q_EXACT (boundary fit).
-            # - Baseline: 50.0 for Q_SOME.
-            # - Multi-allelic safe: only inspect "<DUP>" in alts when len(alts) == 1;
-            #   resolve multi-allelic <DEL>,<DUP> strictly from GT or INFO/SVTYPE.
+            # 2. CLAMMS Normalisation (Boundary-Gated Linear Saturation):
+            # - Metrics: Q_SOME (overall mixture-model event confidence) gated by
+            #   Q_EXACT (breakpoint boundary precision).
+            # - Baseline: 50.0 -> 100.0, saturating smoothly at 1,000.0 (Q_SOME >= 500).
+            # - Multi-allelic safety: inspect ALT directly only when len(alts) == 1;
+            #   on multi-allelic <DEL>,<DUP> records, infer polarity strictly from the
+            #   sample's called GT allele index (or INFO/SVTYPE fallback).
             # -------------------------------------------------------------------------
             elif caller == "CLAMMS":
                 if sample is not None and "Q_SOME" in sample and "Q_EXACT" in sample:
@@ -434,6 +535,7 @@ def standardize_cnv_qual(
                         alts = record.alts or ()
                         gt = sample.get("GT", (None,))
                         svtype_info = str(record.info["SVTYPE"]).upper() if "SVTYPE" in record.info and record.info["SVTYPE"] is not None else ""
+                        # Determine DEL vs DUP safely across single- and multi-allelic VCF records.
                         if len(alts) == 1:
                             is_dup = "DUP" in alts[0].upper()
                         elif len(alts) > 1:
@@ -454,9 +556,10 @@ def standardize_cnv_qual(
                         metric_used = "Q_SOME"
 
             # -------------------------------------------------------------------------
-            # 3. XHMM Normalization (Atomic Contract: supports 1-element compliant SQ
-            #    AND legacy 2-element SQ on both single-ALT and multi-allelic <DEL>,<DUP>):
-            # - Metric: SQ (Phred-scaled genotype quality score from Viterbi HMM).
+            # 3. XHMM Normalisation (Atomic Multi-Allelic SQ Contract + Piecewise Scale):
+            # - Metric: SQ (Viterbi HMM Phred genotype quality, capped at 99 by XHMM).
+            # - Supports both atomic 1-element SQ and legacy 2-element SQ=(del_sq, dup_sq)
+            #   tuples without accidentally reading deletion SQ for a duplication record.
             # - Baseline: 50.0; piecewise [0, 50] -> [0, 100], (50, 99] -> (100, 1000].
             # -------------------------------------------------------------------------
             elif caller == "XHMM":
@@ -489,6 +592,7 @@ def standardize_cnv_qual(
                             sq = _finite_float(sq_val)
                         if sq is not None:
                             raw_metric = sq
+                            # Piecewise stretch from Phred ceiling 99 onto universal cap 1,000.0.
                             sq_pos = max(0.0, sq)
                             if sq_pos <= xhmm_baseline:
                                 qual_norm = universal_baseline * (sq_pos / max(1e-6, xhmm_baseline))
@@ -499,10 +603,12 @@ def standardize_cnv_qual(
                             metric_used = "SQ"
 
             # -------------------------------------------------------------------------
-            # 4. GATK-gCNV Normalization:
-            # - Metric: QS (Phred-scaled Quality Score from hybrid Variational Inference).
-            # - Baseline: Unified copy-state-invariant divisor T_GATK(NP) = min(400, max(50, 4*NP))
-            #   with sex-aware female chrY CN=0 / chrX CN=2 / male chrX CN=1 reference exclusion.
+            # 4. GATK-gCNV Normalisation (Unified Copy-State-Invariant Divisor):
+            # - Metric: QS (Phred-scaled posterior log-odds from hybrid MCMC/VI).
+            # - Divisor: T_GATK(NP) = min(400, max(50, 4 * NP)) computed by
+            #   compute_gatk_divisor() with sex-aware exclusion of normal reference
+            #   segments (autosomal CN=2, female chrY CN=0, male chrX/Y CN=1).
+            # - Formula: QUAL_base = clip(100.0 * max(0, QS) / T_GATK(NP), 0, 1000).
             # -------------------------------------------------------------------------
             elif caller == "GATK":
                 if sample is not None and "QS" in sample and "CN" in sample and "NP" in sample:
@@ -533,15 +639,17 @@ def standardize_cnv_qual(
                             chrom=chrom_clean,
                         )
 
+                        # Segments matching normal baseline ploidy return t_gatk=None and remain unscored.
                         if t_gatk is not None:
                             qual_norm = min(1000.0, max(0.0, universal_baseline * (max(0.0, qs) / t_gatk)))
                             metric_used = "QS"
 
             # -------------------------------------------------------------------------
-            # 5. CNVkit Normalization:
-            # - Metric: CNQ / GQ if available; fallback to |FOLD_CHANGE_LOG| (cnvkit.py export vcf)
-            #   or legacy |log2| depth ratio.
-            # - Baseline: 15.0 for CNQ/GQ; 0.5 for |FOLD_CHANGE_LOG| / |log2|.
+            # 5. CNVkit Normalisation (Hierarchical Metric Fallback):
+            # - Prefers probabilistic CNQ/GQ (baseline 15.0 -> 100.0) when available;
+            #   falls back cleanly to absolute log2 copy ratio |FOLD_CHANGE_LOG| or
+            #   legacy |log2| (baseline 0.50 -> 100.0, matching a heterozygous gain/
+            #   loss magnitude threshold) when CNVkit exports segment-only VCFs.
             # -------------------------------------------------------------------------
             elif caller == "CNVKIT":
                 if sample is not None:
@@ -563,6 +671,7 @@ def standardize_cnv_qual(
                             fcl_raw = fcl_raw[0] if fcl_raw else None
                         fcl_f = _finite_float(fcl_raw)
                         if fcl_f is not None:
+                            # Take |log2| magnitude so both negative DEL and positive DUP map positively.
                             log2_val = abs(fcl_f)
                             raw_metric = log2_val
                             qual_norm = min(1000.0, max(0.0, universal_baseline * (log2_val / max(1e-6, cnvkit_baseline_log2))))
@@ -579,10 +688,11 @@ def standardize_cnv_qual(
                             metric_used = "log2"
 
             # -------------------------------------------------------------------------
-            # 6. DRAGEN Germline Normalization:
-            # - Metric: Standard VCF QUAL score emitted by Illumina FPGA pipeline.
-            # - Permits PASS, '.', cnvLength, and cnvQual when profile thresholds allow.
-            # - Baseline: 30.0; piecewise [0, 30] -> [0, 100], (30, 300] -> (100, 1000].
+            # 6. DRAGEN Germline Normalisation (Piecewise Linear up to QUAL = 300):
+            # - Metric: Standard VCF QUAL emitted by the Illumina DRAGEN pipeline.
+            # - Permits PASS, '.', and soft-threshold flags (cnvLength, cnvQual,
+            #   cnvBinCount) so max_sensitivity profile calls retain calibrated scores.
+            # - Piecewise mapping: [0, 30] -> [0, 100]; (30, 300] -> (100, 1000].
             # -------------------------------------------------------------------------
             elif caller == "DRAGEN":
                 dragen_allowed_filters = {"PASS", ".", "cnvLength", "cnvQual", "cnvBinCount"}
@@ -601,13 +711,15 @@ def standardize_cnv_qual(
                         metric_used = "QUAL"
 
             # -------------------------------------------------------------------------
-            # 7. ExomeDepth Normalization:
-            # - Metric: BF (Bayes Factor: log10 ratio of CNV likelihood to diploid).
-            # - Baseline: 10.0 (aligned with balanced quality-filter gate BF >= 10.0).
-            # - Formula: QUAL_base = min(1000.0, 100.0 * (max(0, BF) / exomedepth_baseline))
+            # 7. ExomeDepth Normalisation (Log10 Bayes Factor Saturation):
+            # - Metric: BF = log10(P(data | CNV) / P(data | diploid)) from the
+            #   Beta-Binomial likelihood ratio test.
+            # - Baseline: BF = 10.0 maps to 100.0 (matching the balanced quality
+            #   filter gate), saturating cleanly at 1,000.0 when BF >= 100.0.
             # -------------------------------------------------------------------------
             elif caller == "EXOMEDEPTH":
                 bf_val = None
+                # Search FORMAT/BF first, then INFO/BF, then VCF QUAL column for maximal compatibility.
                 if sample is not None and "BF" in sample and sample["BF"] is not None:
                     bf_val = _finite_float(sample["BF"])
                 if bf_val is None and "BF" in record.info and record.info["BF"] is not None:
@@ -629,10 +741,15 @@ def standardize_cnv_qual(
         # -----------------------------------------------------------------------------
         # TARGET-AWARE PROBE-LENGTH HARMONISATION (HYBRID CAPTURE LANDER-WATERMAN)
         # -----------------------------------------------------------------------------
+        # Applied after caller-specific normalisation and BEFORE sample Soft-QC
+        # attenuation so that Phi_eff modulates intrinsic locus support while Omega_j
+        # scales uniformly by overall sample library integrity.
+        # -----------------------------------------------------------------------------
         if qual_norm is not None and enable_probe_length_harmonisation:
             record_length = max(1, record.stop - record.pos)
 
-            # Probe multiplicity: include GATK (NP), DRAGEN (BC), XHMM (NUMT), CNVkit (PROBES), etc.
+            # Resolve probe multiplicity across caller-specific FORMAT/INFO tags:
+            # GATK (NP), DRAGEN (BC), XHMM (NUMT), CNVkit (PROBES), ExomeDepth (NEXONS), etc.
             probe_tags = ["NP", "BC", "NUMT", "PROBES", "N_TARGETS", "NUM_TARG", "TARGETS", "NEXONS", "NUM_POINTS"]
             n_probes = None
             if sample is not None:
@@ -656,6 +773,7 @@ def standardize_cnv_qual(
                         except (ValueError, TypeError) as _exc:
                             _cnv_log_suppressed("normalise_cnv_caller_quality_scores.py:443", _exc)
 
+            # Default conservatively to a single probe when no positive probe tag is present.
             if n_probes is None or n_probes <= 0:
                 n_probes = 1.0
 
@@ -669,12 +787,20 @@ def standardize_cnv_qual(
                 universal_baseline=universal_baseline,
             )
 
+            # Record effective Lander-Waterman factor (LWF) and probe count (NPEFF) for auditing.
             if sample is not None:
                 sample["LWF"] = round(float(phi_eff), 3)
                 sample["NPEFF"] = round(float(n_probes), 1)
 
         # -----------------------------------------------------------------------------
         # CONTINUOUS SAMPLE QC INTEGRITY PENALTY (ASYMMETRIC QUERY ATTENUATION)
+        # -----------------------------------------------------------------------------
+        # Multiply QUAL_norm by Omega_j in [0.10, 1.00]:
+        #   QUAL_final = clip(QUAL_norm * Omega_j, 0.0, 1000.0)
+        # Healthy Tier 1 samples (Omega_j = 1.00) pass unmodified, whereas noisy
+        # Tier 2/3 libraries are smoothly down-weighted without discarding the
+        # sample outright, and every failed QC gate is stamped transparently into
+        # VCF FILTER so downstream CatBoost and clinical review see exact provenance.
         # -----------------------------------------------------------------------------
         sample_name = list(record.samples.keys())[0] if len(record.samples) > 0 else None
         if sample_name and sample_name in penalties:
@@ -699,7 +825,7 @@ def standardize_cnv_qual(
             if p_info.get('map_rate', 1.0) < 0.95:
                 record.filter.add("QC_LOW_MAPPING")
 
-        # Set the normalized quality score in the QUAL field (clamped [0, 1000], None if missing/non-finite)
+        # Final boundary clamp onto [0.0, 1000.0]; non-finite scores revert cleanly to VCF '.' (None).
         if qual_norm is not None and math.isfinite(float(qual_norm)):
             qual_norm = float(qual_norm)
             record.qual = round(max(0.0, min(1000.0, qual_norm)), 2)
@@ -707,7 +833,8 @@ def standardize_cnv_qual(
             record.qual = None
 
         if sample is not None:
-            # Always prefer uncapped caller raw_metric in FORMAT/OQ; fall back to orig_qual only if None
+            # Always preserve the uncapped raw caller metric in FORMAT/OQ so downstream audits
+            # can inspect original signal strength even when QUAL_norm saturated at 1,000.0.
             if raw_metric is not None and math.isfinite(float(raw_metric)):
                 sample["OQ"] = round(float(raw_metric), 2)
             elif orig_qual is not None and math.isfinite(float(orig_qual)):
@@ -728,7 +855,9 @@ def standardize_cnv_qual(
         except Exception as _exc:
             _cnv_log_suppressed("normalise_cnv_caller_quality_scores.py:stamp_tool", _exc)
 
-        # Guard against hostile/corrupted coordinates (POS<1, END<POS) or non-finite INFO/FORMAT floats
+        # Defensive record sanitisation before htslib write: clamp malformed POS < 1 or
+        # inverted END < POS coordinates and scrub any non-finite (NaN/Inf) INFO or FORMAT
+        # floats that would otherwise trigger htslib serialization errors downstream.
         try:
             if record.pos is not None and record.pos < 1:
                 record.pos = 1

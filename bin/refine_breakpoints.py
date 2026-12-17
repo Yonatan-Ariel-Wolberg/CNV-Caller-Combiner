@@ -32,6 +32,14 @@
 # 5. Zero-Attrition Sensitivity Preservation: Calls without matching SV breakends are NOT discarded;
 #    they are gracefully preserved with their original exon-bounded coordinates and marked IMPRECISE.
 # =================================================================================================
+"""Post-consensus nucleotide-resolution breakpoint refinement engine.
+
+Reconciles exon-bounded multi-caller read-depth consensus CNVs against orthogonal
+split-read and local de novo assembly breakends (SvABA or DRAGEN-SV) using
+size-adaptive focal/macro displacement bounds, classifies junction mutational
+mechanisms (NHEJ, MMBIR/FoSTeS, NAHR, Complex Insertions), and strictly preserves
+the zero-attrition conservation invariant (PRECISE + IMPRECISE = Total Input).
+"""
 
 import argparse
 import gzip
@@ -50,9 +58,11 @@ try:
     from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
 except Exception:
     def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
+        """Log suppressed exception details to stderr when CNV_DEBUG is enabled."""
         if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
             __import__('sys').stderr.write(f"[DEBUG] Suppressed {type(_exc).__name__} in {_ctx}: {_exc}\n")
     def _cnv_run_diag(fn, *_a, **_kw):
+        """Fallback entrypoint wrapper invoking fn directly when diagnostics are unavailable."""
         return fn() or 0
 # ---------------------------------------------------------------------------
 
@@ -170,6 +180,13 @@ def normalize_svtype(alt, info_dict, id_val=None):
     and INFO/SVLEN sign conventions. Multi-allelic ALT lists (e.g. '<DEL>,<DUP>') defer
     to explicit INFO/SVTYPE rather than defaulting to the first symbolic allele.
     """
+    # -------------------------------------------------------------------------
+    # Step 1: Inspect symbolic ALT alleles (<DEL>, <DUP>, <INS>, <INV>).
+    # Collect all distinct types across comma-separated multi-allelic records:
+    # if a record carries both <DEL> and <DUP> on the same line, we do NOT
+    # blindly grab the first allele; instead we fall through to explicit
+    # INFO/SVTYPE or signed INFO/SVLEN so polarity is never misassigned.
+    # -------------------------------------------------------------------------
     alt_types = set()
     for raw_tok in str(alt or "").split(","):
         tok = raw_tok.strip().upper()
@@ -187,6 +204,9 @@ def normalize_svtype(alt, info_dict, id_val=None):
     if len(alt_types) == 1:
         return next(iter(alt_types))
 
+    # -------------------------------------------------------------------------
+    # Step 2: Check explicit INFO/SVTYPE tag (handling LOSS/GAIN synonyms).
+    # -------------------------------------------------------------------------
     svtype = info_dict.get("SVTYPE", None) if info_dict else None
     if svtype:
         s = str(svtype).upper()
@@ -201,6 +221,10 @@ def normalize_svtype(alt, info_dict, id_val=None):
         if s != "CNV":
             return s
 
+    # -------------------------------------------------------------------------
+    # Step 3: Check VCF ID tokens (e.g. DRAGEN:LOSS:... or SURVIVOR IDs),
+    # then fall back to the algebraic sign of INFO/SVLEN (negative = DEL).
+    # -------------------------------------------------------------------------
     if id_val:
         id_upper = str(id_val).upper()
         if "LOSS" in id_upper or "DEL" in id_upper:
@@ -259,11 +283,18 @@ def classify_mutational_mechanism(homlen=None, homseq="", inslen=None, insertion
     Returns:
         str: Mutational mechanism classification label.
     """
+    # -------------------------------------------------------------------------
+    # Guard against missing junction tags: if the SV caller emitted neither a
+    # homology metric nor an insertion metric, return 'UNKNOWN' rather than
+    # silently defaulting 0 bp microhomology into a false NHEJ classification.
+    # -------------------------------------------------------------------------
     has_hom = (homlen is not None) or bool(homseq)
     has_ins = (inslen is not None) or bool(insertion)
     if not has_hom and not has_ins:
         return "UNKNOWN"
 
+    # Parse integer homology length, deriving length from raw HOMSEQ whenever
+    # HOMLEN was omitted or recorded as 0 alongside a non-empty nucleotide motif.
     parsed_homlen = None
     if homlen is not None:
         try:
@@ -273,6 +304,7 @@ def classify_mutational_mechanism(homlen=None, homseq="", inslen=None, insertion
     if homseq and (parsed_homlen is None or parsed_homlen == 0):
         parsed_homlen = len(homseq)
 
+    # Parse non-templated junction insertion length symmetrically from INSLEN / INSERTION.
     parsed_inslen = None
     if inslen is not None:
         try:
@@ -288,19 +320,20 @@ def classify_mutational_mechanism(homlen=None, homseq="", inslen=None, insertion
     h_val = parsed_homlen if parsed_homlen is not None else 0
     i_val = parsed_inslen if parsed_inslen is not None else 0
 
-    # 1. Complex Rearrangements with large non-templated inserts
+    # Mutational mechanism hierarchy (Carvalho & Lupski, Nat Rev Genet 2016):
+    # 1. Complex Rearrangements with large (> 10 bp) non-templated junction inserts
     if i_val > 10:
         return "COMPLEX_INS"
 
-    # 2. Non-Allelic Homologous Recombination (NAHR) mediated by extended homology blocks
+    # 2. Non-Allelic Homologous Recombination (NAHR) mediated by >= 25 bp homology blocks
     if h_val >= 25:
         return "NAHR_CANDIDATE"
 
-    # 3. Microhomology-Mediated Break-Induced Replication (MMBIR) / Fork Stalling (FoSTeS)
+    # 3. Microhomology-Mediated Break-Induced Replication (MMBIR) / FoSTeS (4-24 bp)
     if 4 <= h_val < 25:
         return "MMBIR_FOSTES"
 
-    # 4. Canonical Non-Homologous End Joining (NHEJ) with blunt or minimal microhomology
+    # 4. Canonical Non-Homologous End Joining (NHEJ) with blunt or 0-3 bp microhomology
     if 0 <= h_val <= 3:
         return "NHEJ"
 
@@ -315,9 +348,12 @@ def extract_sv_mechanisms_and_signatures(info):
     DRAGEN-SV (SVINSSEQ, INSLEN, SVINSLEN) to populate uniform biological annotations.
     Returns mech='UNKNOWN' when no junction homology/insertion tags are reported.
     """
+    # Extract microhomology nucleotide motif (HOMSEQ) while filtering VCF missing markers ('.').
     homseq_raw = info.get("HOMSEQ", "")
     homseq = "" if (homseq_raw is True or homseq_raw is None or str(homseq_raw) in (".", "None")) else str(homseq_raw)
 
+    # Parse scalar or comma-delimited microhomology length (HOMLEN); if omitted or zero
+    # alongside a valid HOMSEQ motif, infer length directly from len(homseq).
     homlen_opt = None
     if "HOMLEN" in info and info["HOMLEN"] not in (True, None, ".", "None", ""):
         try:
@@ -327,6 +363,8 @@ def extract_sv_mechanisms_and_signatures(info):
     if (homlen_opt is None or homlen_opt == 0) and homseq:
         homlen_opt = len(homseq)
 
+    # Unify SvABA (INSERTION / INSLEN) and DRAGEN-SV (SVINSSEQ / SVINSLEN) non-templated
+    # insertion annotations into a single canonical length and sequence representation.
     ins_raw = info.get("INSERTION", info.get("SVINSSEQ", ""))
     insertion = "" if (ins_raw is True or ins_raw is None or str(ins_raw) in (".", "None")) else str(ins_raw)
 
@@ -341,6 +379,7 @@ def extract_sv_mechanisms_and_signatures(info):
     if (inslen_opt is None or inslen_opt == 0) and insertion:
         inslen_opt = len(insertion)
 
+    # Delegate junction taxonomy to Carvalho & Lupski (2016) mutational mechanism rules.
     mech = classify_mutational_mechanism(
         homlen=homlen_opt,
         homseq=homseq,
@@ -386,6 +425,14 @@ def load_sv_records(sv_vcf_path, allow_filtered_sv=False):
             except ValueError:
                 continue
 
+            # -----------------------------------------------------------------
+            # Filter Gate 1: Reject failed SV records while permitting MaxDepth.
+            # In exome sequencing, whole-chromosome median depth is ~0.1x across
+            # uncaptured introns, so captured exons (> 60x) routinely trigger
+            # DRAGEN-SV's MaxDepth filter even on genuine assembly breakends.
+            # Using a strict subset check ensures MaxDepth passes ONLY when no
+            # real quality-failure tag (e.g. LowQual, Ploidy) co-occurs.
+            # -----------------------------------------------------------------
             filt = parts[6]
             if not allow_filtered_sv:
                 filt_tokens = {t.strip() for t in filt.split(";") if t.strip()}
@@ -394,7 +441,9 @@ def load_sv_records(sv_vcf_path, allow_filtered_sv=False):
                     continue
 
             info = parse_info(parts[7])
-            # Reject IMPRECISE SVs so low-resolution read-pair-only SVs are never promoted to PRECISE
+            # Filter Gate 2: Reject IMPRECISE SVs (read-pair-only calls without
+            # split-read or assembled contig support) so a depth CNV is never
+            # falsely promoted to single-nucleotide PRECISE status.
             if "IMPRECISE" in info:
                 continue
 
@@ -403,7 +452,19 @@ def load_sv_records(sv_vcf_path, allow_filtered_sv=False):
             alt_allele = parts[4].strip()
             first_alt = alt_allele.split(",")[0].strip()
 
-            # Resolve end coordinate: direct INFO/END, BND mate notation, sequence-resolved REF, or SVLEN
+            # -----------------------------------------------------------------
+            # Coordinate & BND Orientation Decoding:
+            # Resolve the candidate SV end coordinate across four VCF encodings:
+            #   1. Explicit INFO/END (standard symbolic <DEL>/<DUP> records);
+            #   2. VCF 4.2 breakend (BND) mate notation emitted by SvABA
+            #      (e.g. A[chr1:12345[ or ]chr1:12345]A) — we decode both the
+            #      intrachromosomal span [min(pos, mate), max(pos, mate)] and
+            #      the exact biophysical polarity (DEL vs DUP vs INV) from
+            #      bracket orientation, while dropping interchromosomal mates;
+            #   3. Sequence-resolved explicit REF alleles (e.g. Manta/DRAGEN-SV
+            #      focal deletions with full deleted nucleotide sequence in REF);
+            #   4. Fallback to POS + |SVLEN| when END was omitted.
+            # -----------------------------------------------------------------
             bnd_inferred_type = None
             end = None
             end_val = info.get("END")
@@ -426,7 +487,7 @@ def load_sv_records(sv_vcf_path, allow_filtered_sv=False):
                             # VCF 4.2 intrachromosomal BND orientation decoding (SvABA):
                             #   t[p[ with raw_pos < mate_p OR ]p]t with raw_pos > mate_p -> DEL
                             #   ]p]t with raw_pos < mate_p OR t[p[ with raw_pos > mate_p -> DUP
-                            #   t]p] or [p[t -> INV
+                            #   t]p] or [p[t -> INV (head-to-head or tail-to-tail inversion)
                             if b1 == '[' and b2 == '[' and not alt_s.startswith('['):
                                 bnd_inferred_type = "DEL" if raw_pos < mate_p else "DUP"
                             elif b1 == ']' and b2 == ']' and alt_s.startswith(']'):
@@ -435,7 +496,7 @@ def load_sv_records(sv_vcf_path, allow_filtered_sv=False):
                                 bnd_inferred_type = "INV"
                             pos, end = min(raw_pos, mate_p), max(raw_pos, mate_p)
                         else:
-                            # Interchromosomal translocation cannot refine intrachromosomal CNV
+                            # Interchromosomal translocation cannot refine an intrachromosomal CNV
                             continue
                     except ValueError:
                         continue
@@ -456,6 +517,7 @@ def load_sv_records(sv_vcf_path, allow_filtered_sv=False):
             if end is None or end <= pos:
                 continue
 
+            # Resolve final canonical SVTYPE, promoting decoded BND orientation or explicit sequence length contrast.
             svtype = normalize_svtype(alt_allele, info, id_val=parts[2])
             if svtype == "BND" and bnd_inferred_type in ("DEL", "DUP", "INV"):
                 svtype = bnd_inferred_type
@@ -491,6 +553,13 @@ def load_sv_records(sv_vcf_path, allow_filtered_sv=False):
 
 
 def main():
+    """Orchestrate breakpoint reconciliation, karyotypic sorting, BGZF/Tabix indexing, and audit reporting.
+
+    Streams every record in the read-depth consensus VCF and attempts to pair it with
+    the closest type-concordant, nucleotide-exact split-read/assembly SV breakend under
+    size-adaptive focal vs macro displacement limits. Strictly guarantees the
+    zero-attrition conservation invariant: PRECISE + IMPRECISE == Total Input CNVs.
+    """
     args = parse_args()
 
     if not os.path.exists(args.consensus_vcf):
@@ -658,11 +727,26 @@ def main():
                 c_type = normalize_svtype(parts[4], info, id_val=parts[2])
 
                 # -----------------------------------------------------------------
-                # SIZE-AWARE SLACK DELTA FORMULATION (GIAB Zook 2020 / Truvari 2022)
+                # SIZE-ADAPTIVE FOCAL vs MACRO SLACK FORMULATION (GIAB / Truvari)
                 # -----------------------------------------------------------------
-                # For focal events (<10 kb), allowable boundary delta is dynamically scaled:
-                #   allowed_delta = min(max_delta, max(min_focal_delta, focal_slack_ratio * length))
-                # For macro CNVs (>=10 kb), allowed_delta defaults to max_delta (25 kb).
+                # Why exome breakpoint refinement requires size-adaptive bounds:
+                #   Read-depth callers pin start/end coordinates to the outermost
+                #   captured exons, while real structural breakpoints typically fall
+                #   inside unsequenced flanking introns (which is also why overall
+                #   exome refinement rates are naturally modest — split reads only
+                #   exist when a breakend lands inside or right beside a bait probe).
+                #
+                #   - Focal CNVs (< 10 kb): a fixed 25 kb window would allow a tiny
+                #     500 bp single-exon deletion to snap onto an unrelated intronic
+                #     SV 20 kb away. We therefore scale allowable total boundary
+                #     displacement proportionally to CNV length:
+                #       allowed_delta = min(max_delta, max(min_focal_delta,
+                #                                          focal_slack_ratio * L))
+                #     with a 1,000 bp floor so ultra-focal single-exon events can
+                #     still reach immediate flanking intronic splice-site breakends.
+                #   - Macro CNVs (>= 10 kb): governed by the fixed ceiling
+                #     allowed_delta = max_delta (default 25,000 bp across both ends).
+                # -----------------------------------------------------------------
                 is_focal = (c_len < args.focal_threshold)
                 if is_focal:
                     total_focal += 1
@@ -681,7 +765,8 @@ def main():
 
                 candidates = sv_by_chrom.get(standardize_chrom(chrom), [])
                 for sv in candidates:
-                    # Require biophysical type matching (DEL to DEL, DUP to DUP; never snap CNV onto INS/INV)
+                    # Gate 1 — Biophysical copy-state polarity: DEL only matches DEL,
+                    # DUP only matches DUP; never snap a depth CNV onto an INS or INV.
                     if c_type in ("DEL", "DUP") and sv["svtype"] != c_type:
                         continue
                     if c_type == "CNV" and sv["svtype"] not in ("DEL", "DUP"):
@@ -691,28 +776,36 @@ def main():
                     s_end = sv["end"]
                     s_len = s_end - s_pos + 1
 
-                    # Spatial flank gating: reject candidates outside search horizon
+                    # Gate 2 — Coarse flanking search horizon (+/- max_flank = 50 kb):
+                    # fast-rejects distant candidates outside the intronic search window.
                     if s_pos > c_end + args.max_flank:
                         continue
                     if s_end < c_pos - args.max_flank:
                         continue
 
-                    # Total coordinate displacement: sum of start and end boundary deltas
+                    # Gate 3 — Total Manhattan boundary displacement:
+                    #   delta = |s_pos - c_pos| + |s_end - c_end| <= allowed_delta
+                    # Bounds the combined upstream + downstream coordinate shift.
                     delta = abs(s_pos - c_pos) + abs(s_end - c_end)
                     if delta > allowed_delta:
                         continue
 
-                    # Compute intersection and reciprocal metrics
+                    # Gate 4 — Physical intersection and reciprocal overlap geometry:
+                    # Require strict physical overlap (> 0 bp) for BOTH focal and macro
+                    # CNVs so a depth call can never snap onto a disjoint neighbouring SV.
                     overlap = max(0, min(c_end, s_end) - max(c_pos, s_pos) + 1)
-                    # Require physical overlap > 0 for BOTH focal AND macro CNVs (never snap onto disjoint SVs)
                     if overlap <= 0:
                         continue
                     ro = overlap / max(c_len, s_len) if max(c_len, s_len) > 0 else 0.0
                     size_sim = min(c_len, s_len) / max(c_len, s_len) if max(c_len, s_len) > 0 else 0.0
 
-                    # Enforce reciprocal overlap for BOTH focal (permitting full encapsulation of
-                    # ultra-focal exons within flanking intronic SVs) AND macro CNVs (blocking
-                    # 1-bp abutting adjacent/disjoint SV snapping and false PRECISE stamping).
+                    # Gate 5 — Reciprocal overlap & focal encapsulation rule:
+                    #   - Macro CNVs: strictly require ro >= min_recip_overlap (0.20),
+                    #     blocking 1-bp abutting adjacent SVs from false PRECISE stamping.
+                    #   - Focal CNVs: accept ro >= 0.20 OR full encapsulation
+                    #     (s_pos <= c_pos and s_end >= c_end), because a 200 bp single-exon
+                    #     read-depth interval sits completely inside a 1.5 kb intronic deletion
+                    #     (ro = 200 / 1500 = 0.13 < 0.20) yet represents the exact same event!
                     if is_focal:
                         encapsulates = (s_pos <= c_pos and s_end >= c_end)
                         if ro < args.min_recip_overlap and not encapsulates:
@@ -720,7 +813,8 @@ def main():
                     elif ro < args.min_recip_overlap:
                         continue
 
-                    # Greedily retain the candidate with minimal coordinate displacement (ties broken by higher RO)
+                    # Greedy optimum: retain the candidate with smallest total boundary
+                    # displacement delta, breaking exact distance ties by higher reciprocal overlap.
                     if delta < min_delta or (delta == min_delta and ro > best_ro):
                         min_delta = delta
                         best_sv = sv
@@ -728,7 +822,18 @@ def main():
                         best_size_sim = size_sim
 
                 # -----------------------------------------------------------------
-                # RECONCILIATION & RECORD EMISSION
+                # RECONCILIATION & ZERO-ATTRITION CONSERVATION INVARIANT
+                # -----------------------------------------------------------------
+                # Every input consensus CNV takes EXACTLY ONE branch below:
+                #   - Branch A (Matched): coordinates upgrade to nucleotide-exact
+                #     assembly breakends, stamped INFO/PRECISE + ORIG_POS/ORIG_END
+                #     (so Stage 7 CatBoost can still map back to pre-refinement
+                #     exon feature coordinates without key loss!).
+                #   - Branch B (Unmatched): preserved verbatim at exon-bounded
+                #     coordinates with INFO/IMPRECISE and MECH=UNREFINED.
+                # Conservation invariant:
+                #   refined_cnvs (PRECISE) + unrefined_cnvs (IMPRECISE) == total_cnvs
+                # Guaranteeing 100.0% retention of clinical sensitivity (zero drops).
                 # -----------------------------------------------------------------
                 if best_sv is not None and min_delta <= allowed_delta:
                     refined_cnvs += 1
@@ -745,7 +850,7 @@ def main():
                     mech = best_sv["mech"]
                     mech_counts[mech] = mech_counts.get(mech, 0) + 1
 
-                    # Update coordinates to base-pair exact assembly positions
+                    # Update POS, INFO/END, and signed INFO/SVLEN to base-pair exact assembly coordinates.
                     new_pos = best_sv["pos"]
                     new_end = best_sv["end"]
                     parts[1] = str(new_pos)
@@ -754,7 +859,8 @@ def main():
                         new_len = new_end - new_pos
                         info["SVLEN"] = str(-new_len if c_type == "DEL" else new_len)
 
-                    # Preserve audit trail of original depth coordinates
+                    # Preserve exact audit trail of original exon-bounded coordinates alongside
+                    # quantitative match quality (SLACK_DIST, REFINED_RECIP_OVERLAP, REFINED_SIZE_SIM).
                     info["ORIG_POS"] = str(c_pos)
                     info["ORIG_END"] = str(c_end)
                     info["PRECISE"] = True
@@ -764,7 +870,7 @@ def main():
                     info["REFINED_RECIP_OVERLAP"] = f"{best_ro:.4f}"
                     info["REFINED_SIZE_SIM"] = f"{best_size_sim:.4f}"
 
-                    # Annotate junction mutational signatures (only when actually reported)
+                    # Annotate junction mutational signatures strictly when explicitly reported by the SV caller.
                     if best_sv.get("has_homlen") or best_sv["homseq"]:
                         info["HOMLEN"] = str(best_sv["homlen"])
                     if best_sv["homseq"]:
@@ -778,7 +884,7 @@ def main():
                     if "IMPRECISE" in info:
                         del info["IMPRECISE"]
 
-                    # Reconstruct INFO string
+                    # Reconstruct semicolon-delimited VCF INFO string (boolean flags without '=True').
                     info_items = []
                     for k, v in info.items():
                         if v is True:
@@ -788,7 +894,11 @@ def main():
                     parts[7] = ";".join(info_items)
                     out_f.write("\t".join(parts) + "\n")
                 else:
-                    # ZERO ATTRITION: Preserve unrefined depth calls with IMPRECISE tag
+                    # ZERO-ATTRITION CONSERVATION BRANCH:
+                    # Because intronic breakpoints are largely unsequenced in exomes,
+                    # most valid depth CNVs lack split-read partners. Retaining every
+                    # unrefined call with INFO/IMPRECISE preserves 100% recall while
+                    # transparently signalling exon-bounded coordinate uncertainty.
                     unrefined_cnvs += 1
                     info["IMPRECISE"] = True
                     if "PRECISE" in info:
@@ -810,6 +920,11 @@ def main():
     # -------------------------------------------------------------------------
     # STAGE 4: Karyotypic Header-Contig Sorting, Block-Compression & Tabix Indexing
     # -------------------------------------------------------------------------
+    # Moving a refined CNV's start coordinate slightly upstream into a flanking
+    # intron can perturb strict ascending POS order relative to an adjacent call.
+    # Re-sorting strictly by VCF ##contig declaration order (with karyotypic
+    # 1..22, X, Y, M fallback for undeclared scaffolds) guarantees valid Tabix
+    # indexing without out-of-order failures.
     sorted_tmp = f"{temp_out_uncompressed}.sorted"
     with open(temp_out_uncompressed, "r", encoding="utf-8") as f_in:
         lines = f_in.readlines()
@@ -825,6 +940,7 @@ def main():
                 contig_order[cm.group(1)] = len(contig_order)
 
     def _karyo_fallback(chrom_name):
+        """Return a deterministic karyotypic sort tuple (autosomes 1..22, X, Y, M, other)."""
         c = standardize_chrom(chrom_name).upper()
         if c.isdigit():
             return (0, int(c), c)
@@ -837,6 +953,7 @@ def main():
         return (2, 999, c)
 
     def sort_key(rec):
+        """Sort VCF body records by header ##contig order (or karyotypic fallback) then POS."""
         parts = rec.split("\t", 3)
         chrom = parts[0]
         pos = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
@@ -851,6 +968,8 @@ def main():
     if os.path.exists(temp_out_uncompressed):
         os.remove(temp_out_uncompressed)
 
+    # Prefer native bgzip/tabix binaries when available; otherwise fall back to pysam's
+    # bundled htslib bindings so containerised and minimal Python environments both work.
     if args.output_vcf.endswith(".gz"):
         has_bgzip = shutil.which("bgzip") is not None
         has_tabix = shutil.which("tabix") is not None
@@ -873,8 +992,11 @@ def main():
         shutil.move(sorted_tmp, args.output_vcf)
 
     # -------------------------------------------------------------------------
-    # STAGE 5: Refinement Performance Audit Summary
+    # STAGE 5: Refinement Performance Audit Summary & Conservation Verification
     # -------------------------------------------------------------------------
+    # Compute stratified refinement fractions (guarding against zero denominators
+    # on empty or single-regime VCFs). By construction, refined_cnvs + unrefined_cnvs
+    # equals total_cnvs (100% zero-attrition sensitivity retention).
     pct_refined = (refined_cnvs / total_cnvs * 100.0) if total_cnvs > 0 else 0.0
     pct_focal_refined = (focal_refined / total_focal * 100.0) if total_focal > 0 else 0.0
     pct_macro_refined = (macro_refined / total_macro * 100.0) if total_macro > 0 else 0.0

@@ -8,10 +8,10 @@
 #SBATCH --mem=8G
 
 # Define paths
-CONTROL_BED="/dataG/ddd/data/resources/canoes/probes_sanger.bed"
-MOSDEPTH_BED="/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/mosdepth_sanger.bed"
-MOSDEPTH_BED_QC_PASSED="/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/mosdepth_sanger_qc_passed.bed"
-PARAMS_FILE="/home/ywolberg/CNV-Caller-Combiner/params/ddd-uk/params-local-master.json"
+CONTROL_BED="/path/to/references/ddd/data/resources/canoes/probes_sanger.bed"
+MOSDEPTH_BED="/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/mosdepth_sanger.bed"
+MOSDEPTH_BED_QC_PASSED="/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/mosdepth/mosdepth_sanger_qc_passed.bed"
+PARAMS_FILE="/path/to/CNV-Caller-Combiner/params/ddd-uk/params-local-master.json"
 
 # Configurations to run:
 # 1. QC=false, BED=Control, Merger=SURVIVOR

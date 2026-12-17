@@ -30,7 +30,7 @@ def parse_args():
 
 def resolve_default_input_dir():
     candidates = [
-        "/spaces/ywolberg/qc-gated-cnv-combiner",
+        "/path/to/workspace/qc-gated-cnv-combiner",
         os.path.abspath(os.path.join(os.path.dirname(__file__), "../data/pipeline_results")),
         os.path.abspath("data/pipeline_results")
     ]

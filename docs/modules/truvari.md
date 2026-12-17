@@ -4,7 +4,7 @@
 **Truvari** v5.4.0 (English et al., *Genome Biology* 2022) is the default geometric intra-sample structural variant merging engine in **CNV-Caller-Combiner**:
 * **Geometric Reciprocal Overlap & Size Matching**: Collapses redundant multi-caller calls only when SV types agree, reciprocal overlap reaches $\ge 50\%$, and size similarity reaches $\ge 50\%$, preventing over-clustering of nested focal vs. macro-CNVs.
 * **Symbolic Allele Compatibility (`--pctseq 0`)**: Explicitly sets `--pctseq 0` because exome read-depth callers emit symbolic alleles (`<DEL>`, `<DUP>`) without nucleotide sequence strings, while setting `--sizemax 50000000` (`params.truvari_sizemax`) to preserve multi-megabase syndromic CNVs.
-* **Caller Provenance Preservation**: Tags merged records with contributing callers (`CALLERS`) and support counts (`NUM_CALLERS`) for both rule-based consensus ($k \ge 2$) and full-union ($k \ge 1$) Pathway B CatBoost feature extraction.
+* **Caller Provenance Preservation**: Tags merged records with contributing callers (`CALLERS`) and support counts (`NUM_CALLERS`) for both rule-based consensus ($k \ge 2$) and full-union ($k \ge 1$) Pathway CatBoost feature extraction.
 
 ---
 

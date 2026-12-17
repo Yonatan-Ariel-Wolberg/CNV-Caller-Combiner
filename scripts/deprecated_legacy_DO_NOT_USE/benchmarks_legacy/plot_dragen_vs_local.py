@@ -88,7 +88,7 @@ def main():
     plt.tight_layout(rect=[0, 0.08, 1, 0.95])
     
     # Save locations
-    output_dir = "/spaces/ywolberg/cnv_caller_combiner_results_20260819"
+    output_dir = "/path/to/workspace/cnv_caller_combiner_results_20260819"
     artifact_dir = "benchmarks/output"
     
     out_path = os.path.join(output_dir, "dragen_vs_local_progression.png")

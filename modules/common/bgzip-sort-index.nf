@@ -11,7 +11,10 @@ nextflow.enable.dsl=2
 //   - Tabix indexing (*.tbi)
 // =====================================================================================
 
-// Helper to normalize caller token
+/**
+ * Map a publish directory suffix and tool annotation label to the canonical lowercase
+ * caller token used in standardised VCF filenames (e.g. 'gatk-gcnv', 'exomedepth').
+ */
 def get_canonical_caller(String dir_suffix, String tool_annot) {
     def caller = dir_suffix.replaceAll(/^out_/, '').replaceAll(/\/.*$/, '').toLowerCase()
     if (caller == 'gatk' || caller == 'gcnv' || tool_annot.toLowerCase().contains('gcnv') || tool_annot.toLowerCase().contains('gatk')) {
@@ -38,6 +41,7 @@ process BGZIP_SORT_INDEX_VCF {
     path("*.cnv.vcf.gz.tbi"), emit: sorted_vcf_index
 
     script:
+    // Strip caller, stage, extension, and markdup tokens to derive canonical bare SampleID
     def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
     def sample_name = vcf_file.name
         .replaceAll(/(?i)_(CANOES|CLAMMS|XHMM|CNVKIT|GATK[-_]?GCNV|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*/, '')
@@ -50,8 +54,10 @@ process BGZIP_SORT_INDEX_VCF {
     #!/bin/bash
     set -euo pipefail
 
+    # Define INFO/TOOL header line so downstream mergers and feature extractors know caller provenance
     printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
 
+    # Reheader single-sample VCFs to the sanitised SampleID; pass multi-sample VCFs through unchanged
     n_samples=\$(bcftools query -l "${vcf_file}" 2>/dev/null | wc -l || echo 0)
     if [ "\${n_samples}" -eq 1 ]; then
         echo "${sample_name}" > sample_id.txt
@@ -70,6 +76,7 @@ process BGZIP_SORT_INDEX_VCF {
         }' | \\
         LC_ALL=C sort -k1,1 -k2,2n -k3,3n -u > ${sample_name}_tool_annot.bed || true
 
+    # Annotate INFO/TOOL via tabix-indexed BED when records exist, else inject header metadata only
     if [ -s ${sample_name}_tool_annot.bed ]; then
         bgzip -c ${sample_name}_tool_annot.bed > ${sample_name}_tool_annot.bed.gz
         tabix -p bed ${sample_name}_tool_annot.bed.gz
@@ -86,6 +93,7 @@ process BGZIP_SORT_INDEX_VCF {
             -O z -o ${sample_name}_annotated.vcf.gz
     fi
 
+    # Coordinate-sort, BGZF-compress, tabix-index, and remove temporary staging files
     bcftools sort ${sample_name}_annotated.vcf.gz -o ${sorted_gz} -O z
     tabix -p vcf ${sorted_gz}
 
@@ -112,6 +120,7 @@ process BGZIP_SORT_INDEX_TUPLE_VCF {
     tuple val(clean_sample_id), path("*.cnv.vcf.gz"), path("*.cnv.vcf.gz.tbi"), emit: sorted_vcf_tuple
 
     script:
+    // Use explicit tuple sample_id (stripping legacy .md suffix) for deterministic output naming
     def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
     clean_sample_id = sample_id.toString().replaceAll(/(?i)\.md$/, '')
     def sorted_gz = "${clean_sample_id}.raw.${caller}.cnv.vcf.gz"
@@ -119,6 +128,7 @@ process BGZIP_SORT_INDEX_TUPLE_VCF {
     #!/bin/bash
     set -euo pipefail
 
+    # Emit INFO/TOOL header definition and standardise single-sample VCF column label
     printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
 
     n_samples=\$(bcftools query -l "${vcf_file}" 2>/dev/null | wc -l || echo 0)
@@ -129,6 +139,7 @@ process BGZIP_SORT_INDEX_TUPLE_VCF {
         bcftools view "${vcf_file}" -O v -o reheadered.vcf
     fi
 
+    # Build uncompressed interval BED for INFO/TOOL tagging, clamping missing END to POS0 + 1
     bcftools query -f '%CHROM\\t%POS0\\t%END\\n' reheadered.vcf 2>/dev/null | \\
         awk -v tool="${tool_annot}" 'BEGIN{OFS="\\t"} NF>=2 {
             s = \$2 + 0;
@@ -137,6 +148,7 @@ process BGZIP_SORT_INDEX_TUPLE_VCF {
         }' | \\
         LC_ALL=C sort -k1,1 -k2,2n -k3,3n -u > ${clean_sample_id}_tool_annot.bed || true
 
+    # Apply INFO/TOOL annotation when non-empty, otherwise preserve header-only VCF safely
     if [ -s ${clean_sample_id}_tool_annot.bed ]; then
         bgzip -c ${clean_sample_id}_tool_annot.bed > ${clean_sample_id}_tool_annot.bed.gz
         tabix -p bed ${clean_sample_id}_tool_annot.bed.gz
@@ -153,6 +165,7 @@ process BGZIP_SORT_INDEX_TUPLE_VCF {
             -O z -o ${clean_sample_id}_annotated.vcf.gz
     fi
 
+    # Coordinate-sort, index with tabix, and clean up intermediate files
     bcftools sort ${clean_sample_id}_annotated.vcf.gz -o ${sorted_gz} -O z
     tabix -p vcf ${sorted_gz}
 
@@ -179,6 +192,7 @@ process BGZIP_SORT_INDEX_SV_TUPLE_VCF {
     path("*.sv.vcf.gz.tbi"),                                                  emit: sorted_vcf_index
 
     script:
+    // Standardise SV callset filename to <sample_id>.raw.<caller>.sv.vcf.gz
     def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
     clean_sample_id = sample_id.toString().replaceAll(/(?i)\.md$/, '')
     def sorted_gz = "${clean_sample_id}.raw.${caller}.sv.vcf.gz"
@@ -186,6 +200,7 @@ process BGZIP_SORT_INDEX_SV_TUPLE_VCF {
     #!/bin/bash
     set -euo pipefail
 
+    # Define INFO/TOOL header and normalise single-sample column ID before breakend annotation
     printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
 
     n_samples=\$(bcftools query -l "${vcf_file}" 2>/dev/null | wc -l || echo 0)
@@ -206,6 +221,7 @@ process BGZIP_SORT_INDEX_SV_TUPLE_VCF {
         }' | \\
         LC_ALL=C sort -k1,1 -k2,2n -k3,3n -u > ${clean_sample_id}_tool_annot.bed || true
 
+    # Inject INFO/TOOL tags onto all SV/BND records and compress directly to BGZF
     if [ -s ${clean_sample_id}_tool_annot.bed ]; then
         bgzip -c ${clean_sample_id}_tool_annot.bed > ${clean_sample_id}_tool_annot.bed.gz
         tabix -p bed ${clean_sample_id}_tool_annot.bed.gz
@@ -222,6 +238,7 @@ process BGZIP_SORT_INDEX_SV_TUPLE_VCF {
             -O z -o ${sorted_gz}
     fi
 
+    # Coordinate-sort in place via temp file, build tabix index, and purge staging files
     bcftools sort ${sorted_gz} -o ${sorted_gz}.tmp -O z
     mv ${sorted_gz}.tmp ${sorted_gz}
     tabix -p vcf ${sorted_gz}
@@ -249,6 +266,7 @@ process BGZIP_SORT_INDEX_SV_VCF {
     tuple val(sample_name), path("*.sv.vcf.gz"), path("*.sv.vcf.gz.tbi"),     emit: sv_vcf_tuple
 
     script:
+    // Derive canonical bare SampleID from external SV VCF filename (e.g. DRAGEN *.sv.vcf.gz)
     def caller = get_canonical_caller(dir_suffix.toString(), tool_annot.toString())
     sample_name = vcf_file.name
         .replaceAll(/(?i)_(CANOES|CLAMMS|XHMM|CNVKIT|GATK[-_]?GCNV|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*/, '')
@@ -261,6 +279,7 @@ process BGZIP_SORT_INDEX_SV_VCF {
     #!/bin/bash
     set -euo pipefail
 
+    # Inject INFO/TOOL header and align single-sample VCF column label to bare SampleID
     printf '##INFO=<ID=TOOL,Number=1,Type=String,Description="Calling tool">\\n' > extra_header.txt
 
     n_samples=\$(bcftools query -l "${vcf_file}" 2>/dev/null | wc -l || echo 0)
@@ -271,6 +290,7 @@ process BGZIP_SORT_INDEX_SV_VCF {
         bcftools view "${vcf_file}" -O v -o reheadered.vcf
     fi
 
+    # Extract 0-based coordinate spans for INFO/TOOL tagging (clamping BND records without END)
     bcftools query -f '%CHROM\\t%POS0\\t%END\\n' reheadered.vcf 2>/dev/null | \\
         awk -v tool="${tool_annot}" 'BEGIN{OFS="\\t"} NF>=2 {
             s = \$2 + 0;
@@ -279,6 +299,7 @@ process BGZIP_SORT_INDEX_SV_VCF {
         }' | \\
         LC_ALL=C sort -k1,1 -k2,2n -k3,3n -u > ${sample_name}_tool_annot.bed || true
 
+    # Annotate INFO/TOOL across SV records (or header-only if zero SVs present)
     if [ -s ${sample_name}_tool_annot.bed ]; then
         bgzip -c ${sample_name}_tool_annot.bed > ${sample_name}_tool_annot.bed.gz
         tabix -p bed ${sample_name}_tool_annot.bed.gz
@@ -295,6 +316,7 @@ process BGZIP_SORT_INDEX_SV_VCF {
             -O z -o ${sorted_gz}
     fi
 
+    # Coordinate-sort, create tabix index for Stage 8 breakpoint refinement, and clean temps
     bcftools sort ${sorted_gz} -o ${sorted_gz}.tmp -O z
     mv ${sorted_gz}.tmp ${sorted_gz}
     tabix -p vcf ${sorted_gz}

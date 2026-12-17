@@ -33,9 +33,16 @@ nextflow.enable.dsl=2
  * =================================================================================================
  */
 
+/**
+ * Resolves a numeric filter threshold for a given caller metric key.
+ * Precedence order: explicit CLI/config parameter override -> active `filter_profile`
+ * (`balanced`, `high_precision`, or `max_sensitivity`) -> caller's balanced fallback.
+ */
 def get_filter_threshold(String key, def default_balanced) {
+    // Accept both hyphenated (`--filter-profile`) and underscored (`--filter_profile`) parameter spellings
     def raw_profile = params.get('filter-profile', params.get('filter_profile', 'balanced'))
     def profile = (raw_profile == 'default') ? 'balanced' : raw_profile
+    // Lookup table of calibrated per-caller thresholds across the three operational profiles
     def profile_map = [
         'balanced': [
             canoes_q_some_min: 65, canoes_min_size: 500,
@@ -68,6 +75,7 @@ def get_filter_threshold(String key, def default_balanced) {
             exomedepth_bf_min: 5.0, exomedepth_min_size: 0
         ]
     ]
+    // Alias 'default' to 'balanced' and allow any explicit CLI/config parameter to override the profile
     profile_map['default'] = profile_map['balanced']
     def chosen_profile = profile_map.get(profile, profile_map['balanced'])
     def profile_default = chosen_profile.get(key, default_balanced)
@@ -75,6 +83,12 @@ def get_filter_threshold(String key, def default_balanced) {
     return (val != null) ? val : profile_default
 }
 
+/**
+ * Filters raw CANOES CNV VCFs by Negative Binomial HMM quality (`FMT/Q_SOME >= canoes_q_some_min`)
+ * and minimum genomic span (`canoes_min_size`), standardising `INFO/SVTYPE`, promoting passing
+ * `LowQual`/`.` records to `PASS`, and normalising single-sample headers.
+ * Emits: `filtered_data` tuple `(run_name, vcf_list.txt, *.vcf.gz)` and optional `filtered_indices`.
+ */
 process FILTER_CANOES_QUALITY {
     label 'bcftools'
     tag { vcfs instanceof Collection ? "${run_name}_${vcfs.size()}vcfs" : "${run_name}:${vcfs.name.tokenize('.')[0]}" }
@@ -88,6 +102,7 @@ process FILTER_CANOES_QUALITY {
     path('*.vcf.gz.tbi'), emit: filtered_indices, optional: true
 
     script:
+    // Resolve active thresholds and embed a signature string so Nextflow -resume invalidates cache on profile changes
     def _nxf_profile = params.filter_profile
     def _p_q_some    = params.canoes_q_some_min
     def _p_min_size  = params.canoes_min_size
@@ -98,15 +113,18 @@ process FILTER_CANOES_QUALITY {
     #!/bin/bash
     set -euo pipefail
     # NXF_FILTER_SIGNATURE=${filter_sig}
+    # Discover staged VCFs and track processed sample IDs to avoid duplicate outputs
     shopt -s nullglob
     > vcf_list.txt
     input_vcfs=( *.raw.*.vcf.gz *.vcf.gz *.vcf )
     declare -A seen_samples=()
 
     for vcf in "\${input_vcfs[@]}"; do
+        # Skip non-files, tabix/CSI indices, and GATK interval VCFs
         [ -f "\$vcf" ] || continue
         [[ "\$vcf" =~ \\.(tbi|csi)\$ ]] && continue
         [[ "\$vcf" == *genotyped_intervals* ]] && continue
+        # Strip caller and stage suffixes to recover a canonical sample identifier
         base=\$(basename "\$vcf" | sed -E 's/\\.(vcf|vcf\\.gz)\$//')
         base_clean=\$(echo "\$base" | sed -E 's/\\.(raw\\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth|svaba)(\\..*)?\$//I' | sed -E 's/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*//I' | sed -E 's/(\\.(sorted|quality-normalised|normalised|quality-filtered|qs-filtered|filtered|raw|cnv|sv|annotated|genotyped_segments)|_output|_genotyped_segments)*\$//' | sed 's/\\.md\$//')
         if [[ -n "\${seen_samples[\$base_clean]:-}" ]]; then
@@ -115,6 +133,7 @@ process FILTER_CANOES_QUALITY {
         seen_samples["\$base_clean"]=1
         filtered_gz="\${base_clean}.quality-filtered.raw.canoes.cnv.vcf.gz"
 
+        # Standardise the VCF sample column name on single-sample inputs for consistent downstream joins
         echo "\${base_clean}" > new_sample.txt
         n_samps=\$(bcftools query -l "\$vcf" | wc -l)
         if [ "\${n_samps}" -eq 1 ]; then
@@ -123,7 +142,8 @@ process FILTER_CANOES_QUALITY {
             cp "\$vcf" reheadered.vcf
         fi
 
-        # Filter CANOES calls strictly on numeric Q_SOME >= ${q_some_min} and size >= ${min_size}
+        # Filter CANOES calls strictly on numeric Q_SOME >= ${q_some_min} and size >= ${min_size};
+        # ensure INFO/SVTYPE is populated, drop records lacking INFO/END, and promote passing records to PASS.
         bcftools view -i "FMT/Q_SOME >= ${q_some_min}" reheadered.vcf \\
             | awk 'BEGIN{OFS="\\t"; has_svtype_hdr=0}
             /^##INFO=<ID=SVTYPE,/ { has_svtype_hdr=1; print; next }
@@ -168,6 +188,7 @@ process FILTER_CANOES_QUALITY {
                 print;
             }' > temp_filtered.vcf
 
+        # Coordinate-sort, BGZF-compress, tabix-index, register in manifest, and tidy temporary files
         bcftools sort temp_filtered.vcf -o "\${filtered_gz}" -O z
         tabix -f -p vcf "\${filtered_gz}"
         echo "\${filtered_gz}" >> vcf_list.txt
@@ -176,6 +197,12 @@ process FILTER_CANOES_QUALITY {
     """
 }
 
+/**
+ * Filters raw CLAMMS CNV VCFs using mixture-model `FORMAT/Q_SOME` and SVTYPE-specific
+ * boundary confidence (`FORMAT/Q_EXACT` with separate deletion and duplication thresholds),
+ * safely handling multi-allelic ALT encodings and skipping uncalled reference records.
+ * Emits: `filtered_data` tuple `(run_name, vcf_list.txt, *.vcf.gz)` and optional `filtered_indices`.
+ */
 process FILTER_CLAMMS_QUALITY {
     label 'bcftools'
     tag { vcfs instanceof Collection ? "${run_name}_${vcfs.size()}vcfs" : "${run_name}:${vcfs.name.tokenize('.')[0]}" }
@@ -189,6 +216,7 @@ process FILTER_CLAMMS_QUALITY {
     path('*.vcf.gz.tbi'), emit: filtered_indices, optional: true
 
     script:
+    // Resolve CLAMMS profile thresholds and build cache-isolation signature
     def _nxf_profile = params.filter_profile
     def _p_q_some    = params.clamms_q_some_min
     def _p_q_del     = params.clamms_q_exact_del_min
@@ -201,6 +229,7 @@ process FILTER_CLAMMS_QUALITY {
     #!/bin/bash
     set -euo pipefail
     # NXF_FILTER_SIGNATURE=${filter_sig}
+    # Discover staged VCFs and deduplicate by cleaned sample ID
     shopt -s nullglob
     > vcf_list.txt
     input_vcfs=( *.raw.*.vcf.gz *.vcf.gz *.vcf )
@@ -210,6 +239,7 @@ process FILTER_CLAMMS_QUALITY {
         [ -f "\$vcf" ] || continue
         [[ "\$vcf" =~ \\.(tbi|csi)\$ ]] && continue
         [[ "\$vcf" == *genotyped_intervals* ]] && continue
+        # Recover clean sample ID by stripping caller and pipeline stage suffixes
         base=\$(basename "\$vcf" | sed -E 's/\\.(vcf|vcf\\.gz)\$//')
         base_clean=\$(echo "\$base" | sed -E 's/\\.(raw\\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth|svaba)(\\..*)?\$//I' | sed -E 's/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*//I' | sed -E 's/(\\.(sorted|quality-normalised|normalised|quality-filtered|qs-filtered|filtered|raw|cnv|sv|annotated|genotyped_segments)|_output|_genotyped_segments)*\$//' | sed 's/\\.md\$//')
         if [[ -n "\${seen_samples[\$base_clean]:-}" ]]; then
@@ -218,6 +248,7 @@ process FILTER_CLAMMS_QUALITY {
         seen_samples["\$base_clean"]=1
         filtered_gz="\${base_clean}.quality-filtered.raw.clamms.cnv.vcf.gz"
 
+        # Normalise single-sample VCF header name to the cleaned sample ID
         echo "\${base_clean}" > new_sample.txt
         n_samps=\$(bcftools query -l "\$vcf" | wc -l)
         if [ "\${n_samps}" -eq 1 ]; then
@@ -226,7 +257,8 @@ process FILTER_CLAMMS_QUALITY {
             cp "\$vcf" reheadered.vcf
         fi
 
-        # Filter CLAMMS calls strictly on numeric Q_SOME and SVTYPE-aware Q_EXACT (multi-allelic safe)
+        # Filter CLAMMS calls strictly on numeric Q_SOME and SVTYPE-aware Q_EXACT (multi-allelic safe);
+        # reject uncalled/reference genotypes and enforce valid INFO/END plus standardised INFO/SVTYPE.
         bcftools view reheadered.vcf \\
             | awk 'BEGIN{OFS="\\t"; has_svtype_hdr=0}
             /^##INFO=<ID=SVTYPE,/ { has_svtype_hdr=1; print; next }
@@ -276,6 +308,7 @@ process FILTER_CLAMMS_QUALITY {
                 print;
             }' > temp_filtered.vcf
 
+        # Coordinate-sort, BGZF-compress, tabix-index, and clean up temporary working files
         bcftools sort temp_filtered.vcf -o "\${filtered_gz}" -O z
         tabix -f -p vcf "\${filtered_gz}"
         echo "\${filtered_gz}" >> vcf_list.txt
@@ -284,6 +317,12 @@ process FILTER_CLAMMS_QUALITY {
     """
 }
 
+/**
+ * Filters raw XHMM CNV VCFs using `FORMAT/SQ`, `FORMAT/NDQ`, `FORMAT/EQ`, and minimum length
+ * (`xhmm_min_size`). Supports both VCFv4.2 single-element `SQ`/`EQ` and legacy two-element
+ * multi-allelic encodings so deletions and duplications are evaluated on the called allele.
+ * Emits: `filtered_data` tuple `(run_name, vcf_list.txt, *.vcf.gz)` and optional `filtered_indices`.
+ */
 process FILTER_XHMM_QUALITY {
     label 'bcftools'
     tag { vcfs instanceof Collection ? "${run_name}_${vcfs.size()}vcfs" : "${run_name}:${vcfs.name.tokenize('.')[0]}" }
@@ -297,6 +336,7 @@ process FILTER_XHMM_QUALITY {
     path('*.vcf.gz.tbi'), emit: filtered_indices, optional: true
 
     script:
+    // Resolve XHMM profile thresholds and build cache-isolation signature
     def _nxf_profile = params.filter_profile
     def _p_sq        = params.xhmm_sq_min
     def _p_ndq       = params.xhmm_ndq_min
@@ -311,6 +351,7 @@ process FILTER_XHMM_QUALITY {
     #!/bin/bash
     set -euo pipefail
     # NXF_FILTER_SIGNATURE=${filter_sig}
+    # Discover staged VCFs and deduplicate by cleaned sample ID
     shopt -s nullglob
     > vcf_list.txt
     input_vcfs=( *.raw.*.vcf.gz *.vcf.gz *.vcf )
@@ -320,6 +361,7 @@ process FILTER_XHMM_QUALITY {
         [ -f "\$vcf" ] || continue
         [[ "\$vcf" =~ \\.(tbi|csi)\$ ]] && continue
         [[ "\$vcf" == *genotyped_intervals* ]] && continue
+        # Recover clean sample ID by stripping caller and stage suffixes
         base=\$(basename "\$vcf" | sed -E 's/\\.(vcf|vcf\\.gz)\$//')
         base_clean=\$(echo "\$base" | sed -E 's/\\.(raw\\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth|svaba)(\\..*)?\$//I' | sed -E 's/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*//I' | sed -E 's/(\\.(sorted|quality-normalised|normalised|quality-filtered|qs-filtered|filtered|raw|cnv|sv|annotated|genotyped_segments)|_output|_genotyped_segments)*\$//' | sed 's/\\.md\$//')
         if [[ -n "\${seen_samples[\$base_clean]:-}" ]]; then
@@ -328,6 +370,7 @@ process FILTER_XHMM_QUALITY {
         seen_samples["\$base_clean"]=1
         filtered_gz="\${base_clean}.quality-filtered.raw.xhmm.cnv.vcf.gz"
 
+        # Normalise single-sample VCF header name to the cleaned sample ID
         echo "\${base_clean}" > new_sample.txt
         n_samps=\$(bcftools query -l "\$vcf" | wc -l)
         if [ "\${n_samps}" -eq 1 ]; then
@@ -428,6 +471,7 @@ process FILTER_XHMM_QUALITY {
                 print;
             }' > temp_filtered.vcf
 
+        # Coordinate-sort, BGZF-compress, tabix-index, and clean up temporary working files
         bcftools sort temp_filtered.vcf -o "\${filtered_gz}" -O z
         tabix -f -p vcf "\${filtered_gz}"
         echo "\${filtered_gz}" >> vcf_list.txt
@@ -436,6 +480,12 @@ process FILTER_XHMM_QUALITY {
     """
 }
 
+/**
+ * Filters raw CNVkit segment VCFs on `PASS`/`.` status, minimum segment span (`cnvkit_min_size`),
+ * minimum supporting probe count (`INFO/PROBES >= cnvkit_min_probes`, rejecting zero-probe artefacts),
+ * and minimum absolute log2 depth ratio (`|INFO/FOLD_CHANGE_LOG| >= cnvkit_abs_log2_min`).
+ * Emits: `filtered_data` tuple `(run_name, vcf_list.txt, *.vcf.gz)` and optional `filtered_indices`.
+ */
 process FILTER_CNVKIT_QUALITY {
     label 'bcftools'
     tag { vcfs instanceof Collection ? "${run_name}_${vcfs.size()}vcfs" : "${run_name}:${vcfs.name.tokenize('.')[0]}" }
@@ -449,6 +499,7 @@ process FILTER_CNVKIT_QUALITY {
     path('*.vcf.gz.tbi'), emit: filtered_indices, optional: true
 
     script:
+    // Resolve CNVkit profile thresholds and build cache-isolation signature
     def _nxf_profile = params.filter_profile
     def _p_size      = params.cnvkit_min_size
     def _p_probes    = params.cnvkit_min_probes
@@ -461,6 +512,7 @@ process FILTER_CNVKIT_QUALITY {
     #!/bin/bash
     set -euo pipefail
     # NXF_FILTER_SIGNATURE=${filter_sig}
+    # Discover staged VCFs and deduplicate by cleaned sample ID
     shopt -s nullglob
     > vcf_list.txt
     input_vcfs=( *.raw.*.vcf.gz *.vcf.gz *.vcf )
@@ -470,6 +522,7 @@ process FILTER_CNVKIT_QUALITY {
         [ -f "\$vcf" ] || continue
         [[ "\$vcf" =~ \\.(tbi|csi)\$ ]] && continue
         [[ "\$vcf" == *genotyped_intervals* ]] && continue
+        # Recover clean sample ID by stripping caller and stage suffixes
         base=\$(basename "\$vcf" | sed -E 's/\\.(vcf|vcf\\.gz)\$//')
         base_clean=\$(echo "\$base" | sed -E 's/\\.(raw\\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth|svaba)(\\..*)?\$//I' | sed -E 's/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*//I' | sed -E 's/(\\.(sorted|quality-normalised|normalised|quality-filtered|qs-filtered|filtered|raw|cnv|sv|annotated|genotyped_segments)|_output|_genotyped_segments)*\$//' | sed 's/\\.md\$//')
         if [[ -n "\${seen_samples[\$base_clean]:-}" ]]; then
@@ -478,6 +531,7 @@ process FILTER_CNVKIT_QUALITY {
         seen_samples["\$base_clean"]=1
         filtered_gz="\${base_clean}.quality-filtered.raw.cnvkit.cnv.vcf.gz"
 
+        # Normalise single-sample VCF header name to the cleaned sample ID
         echo "\${base_clean}" > new_sample.txt
         n_samps=\$(bcftools query -l "\$vcf" | wc -l)
         if [ "\${n_samps}" -eq 1 ]; then
@@ -486,6 +540,7 @@ process FILTER_CNVKIT_QUALITY {
             cp "\$vcf" reheadered.vcf
         fi
 
+        # Keep PASS/unfiltered CNVkit records, then gate on length, PROBES count, and |FOLD_CHANGE_LOG|
         bcftools view -i 'FILTER="PASS" || FILTER="."' reheadered.vcf \\
             | awk 'BEGIN{OFS="\\t"; has_svtype_hdr=0}
             /^##INFO=<ID=SVTYPE,/ { has_svtype_hdr=1; print; next }
@@ -542,6 +597,7 @@ process FILTER_CNVKIT_QUALITY {
                 print;
             }' > temp_filtered.vcf
 
+        # Coordinate-sort, BGZF-compress, tabix-index, and tidy temporary working files
         bcftools sort temp_filtered.vcf -o "\${filtered_gz}" -O z
         tabix -f -p vcf "\${filtered_gz}"
         echo "\${filtered_gz}" >> vcf_list.txt
@@ -550,6 +606,13 @@ process FILTER_CNVKIT_QUALITY {
     """
 }
 
+/**
+ * Filters raw GATK-gCNV segment VCFs against exome capture targets (with `--targets-overlap 1`
+ * to handle padded interval starts), asymmetric DEL/DUP `FORMAT/QS` thresholds, and a stricter
+ * single-interval (`NP < 2`) quality floor, while converting haploid GATK `GT` values into
+ * copy-number-consistent diploid genotypes (`0/1` vs `1/1`).
+ * Emits: `filtered_data` tuple `(run_name, vcf_list.txt, *.vcf.gz)` and optional `filtered_indices`.
+ */
 process FILTER_GCNV_QUALITY {
     label 'bcftools'
     tag { vcfs instanceof Collection ? "${run_name}_${vcfs.size()}vcfs" : "${run_name}:${vcfs.name.tokenize('.')[0]}" }
@@ -564,6 +627,7 @@ process FILTER_GCNV_QUALITY {
     path('*.vcf.gz.tbi'), emit: filtered_indices, optional: true
 
     script:
+    // Resolve GATK-gCNV profile thresholds and build cache-isolation signature
     def _nxf_profile = params.filter_profile
     def _p_qs_del    = params.gcnv_qs_del_min
     def _p_qs_dup    = params.gcnv_qs_dup_min
@@ -576,6 +640,7 @@ process FILTER_GCNV_QUALITY {
     #!/bin/bash
     set -euo pipefail
     # NXF_FILTER_SIGNATURE=${filter_sig}
+    # Discover staged VCFs and deduplicate by cleaned sample ID
     shopt -s nullglob
     > vcf_list.txt
     input_vcfs=( *.raw.*.vcf.gz *.vcf.gz *.vcf )
@@ -594,6 +659,7 @@ process FILTER_GCNV_QUALITY {
     }' "${probes_bed}" > probes_norm_nochr.bed
 
     for vcf in "\${input_vcfs[@]}"; do
+        # Skip non-files, index files, per-interval VCFs, and already-filtered outputs
         [ -f "\$vcf" ] || continue
         [[ "\$vcf" =~ \\.(tbi|csi)\$ ]] && continue
         [[ "\$vcf" == *genotyped_intervals* ]] && continue
@@ -606,6 +672,7 @@ process FILTER_GCNV_QUALITY {
         seen_samples["\$base_clean"]=1
         filtered_gz="\${base_clean}.quality-filtered.raw.gatk-gcnv.cnv.vcf.gz"
 
+        # Normalise single-sample VCF header name to the cleaned sample ID
         echo "\${base_clean}" > new_sample.txt
         n_samps=\$(bcftools query -l "\$vcf" | wc -l)
         if [ "\${n_samps}" -eq 1 ]; then
@@ -687,6 +754,7 @@ process FILTER_GCNV_QUALITY {
                 print;
             }' > temp_filtered.vcf
 
+        # Coordinate-sort, BGZF-compress, tabix-index, and clean up temporary working files
         bcftools sort temp_filtered.vcf -o "\${filtered_gz}" -O z
         tabix -f -p vcf "\${filtered_gz}"
         echo "\${filtered_gz}" >> vcf_list.txt
@@ -695,6 +763,13 @@ process FILTER_GCNV_QUALITY {
     """
 }
 
+/**
+ * Filters raw Illumina DRAGEN Germline CNV VCFs by `QUAL >= dragen_qual_min`, target bin count
+ * (`FORMAT/BC >= dragen_min_bc`), and span (`dragen_min_size`). Permits only soft-threshold
+ * `FILTER` tokens (`PASS`, `.`, `cnvLength`, `cnvQual`, `cnvBinCount`) so active profiles can
+ * override DRAGEN defaults without admitting true technical failure flags.
+ * Emits: `filtered_data` tuple `(run_name, vcf_list.txt, *.vcf.gz)` and optional `filtered_indices`.
+ */
 process FILTER_DRAGEN_QUALITY {
     label 'bcftools'
     tag { vcfs instanceof Collection ? "${run_name}_${vcfs.size()}vcfs" : "${run_name}:${vcfs.name.tokenize('.')[0]}" }
@@ -708,6 +783,7 @@ process FILTER_DRAGEN_QUALITY {
     path('*.vcf.gz.tbi'), emit: filtered_indices, optional: true
 
     script:
+    // Resolve DRAGEN CNV profile thresholds and build cache-isolation signature
     def _nxf_profile = params.filter_profile
     def _p_qual      = params.dragen_qual_min
     def _p_bc        = params.dragen_min_bc
@@ -720,6 +796,7 @@ process FILTER_DRAGEN_QUALITY {
     #!/bin/bash
     set -euo pipefail
     # NXF_FILTER_SIGNATURE=${filter_sig}
+    # Discover staged VCFs and deduplicate by cleaned sample ID
     shopt -s nullglob
     > vcf_list.txt
     input_vcfs=( *.raw.*.vcf.gz *.vcf.gz *.vcf )
@@ -729,6 +806,7 @@ process FILTER_DRAGEN_QUALITY {
         [ -f "\$vcf" ] || continue
         [[ "\$vcf" =~ \\.(tbi|csi)\$ ]] && continue
         [[ "\$vcf" == *genotyped_intervals* ]] && continue
+        # Recover clean sample ID by stripping caller and stage suffixes
         base=\$(basename "\$vcf" | sed -E 's/\\.(vcf|vcf\\.gz)\$//')
         base_clean=\$(echo "\$base" | sed -E 's/\\.(raw\\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth|svaba)(\\..*)?\$//I' | sed -E 's/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*//I' | sed -E 's/(\\.(sorted|quality-normalised|normalised|quality-filtered|qs-filtered|filtered|raw|cnv|sv|annotated|genotyped_segments)|_output|_genotyped_segments)*\$//' | sed 's/\\.md\$//')
         if [[ -n "\${seen_samples[\$base_clean]:-}" ]]; then
@@ -737,6 +815,7 @@ process FILTER_DRAGEN_QUALITY {
         seen_samples["\$base_clean"]=1
         filtered_gz="\${base_clean}.quality-filtered.raw.dragen.cnv.vcf.gz"
 
+        # Normalise single-sample VCF header name to the cleaned sample ID
         echo "\${base_clean}" > new_sample.txt
         n_samps=\$(bcftools query -l "\$vcf" | wc -l)
         if [ "\${n_samps}" -eq 1 ]; then
@@ -813,6 +892,7 @@ process FILTER_DRAGEN_QUALITY {
                 print;
             }' > temp_filtered.vcf
 
+        # Coordinate-sort, BGZF-compress, tabix-index, and clean up temporary working files
         bcftools sort temp_filtered.vcf -o "\${filtered_gz}" -O z
         tabix -f -p vcf "\${filtered_gz}"
         echo "\${filtered_gz}" >> vcf_list.txt
@@ -821,6 +901,12 @@ process FILTER_DRAGEN_QUALITY {
     """
 }
 
+/**
+ * Filters raw DRAGEN structural variant (Manta-based) breakend VCFs on `PASS`/`.`/`MaxDepth`
+ * status and `QUAL >= dragen_sv_qual_min` (permitting `MaxDepth` because exome capture targets
+ * routinely trigger WGS depth caps, and retaining `.` QUAL breakends for breakpoint refinement).
+ * Emits: `filtered_data` tuple `(run_name, vcf_list.txt, *.vcf.gz)` and optional `filtered_indices`.
+ */
 process FILTER_DRAGEN_SV_QUALITY {
     label 'bcftools'
     tag { vcfs instanceof Collection ? "${run_name}_${vcfs.size()}vcfs" : "${run_name}:${vcfs.name.tokenize('.')[0]}" }
@@ -834,6 +920,7 @@ process FILTER_DRAGEN_SV_QUALITY {
     path('*.vcf.gz.tbi'), emit: filtered_indices, optional: true
 
     script:
+    // Resolve DRAGEN SV quality threshold and build cache-isolation signature
     def _nxf_profile = params.filter_profile
     def _p_sv_qual   = params.dragen_sv_qual_min
     def qual_min     = (_p_sv_qual != null) ? _p_sv_qual : get_filter_threshold('dragen_sv_qual_min', 30)
@@ -842,6 +929,7 @@ process FILTER_DRAGEN_SV_QUALITY {
     #!/bin/bash
     set -euo pipefail
     # NXF_FILTER_SIGNATURE=${filter_sig}
+    # Discover staged VCFs and deduplicate by cleaned sample ID
     shopt -s nullglob
     > vcf_list.txt
     input_vcfs=( *.raw.*.vcf.gz *.vcf.gz *.vcf )
@@ -851,6 +939,7 @@ process FILTER_DRAGEN_SV_QUALITY {
         [ -f "\$vcf" ] || continue
         [[ "\$vcf" =~ \\.(tbi|csi)\$ ]] && continue
         [[ "\$vcf" == *genotyped_intervals* ]] && continue
+        # Recover clean sample ID by stripping caller and stage suffixes
         base=\$(basename "\$vcf" | sed -E 's/\\.(vcf|vcf\\.gz)\$//')
         base_clean=\$(echo "\$base" | sed -E 's/\\.(raw\\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth|svaba)(\\..*)?\$//I' | sed -E 's/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*//I' | sed -E 's/(\\.(sorted|quality-normalised|normalised|quality-filtered|qs-filtered|filtered|raw|cnv|sv|annotated|genotyped_segments)|_output|_genotyped_segments)*\$//' | sed 's/\\.md\$//')
         if [[ -n "\${seen_samples[\$base_clean]:-}" ]]; then
@@ -859,6 +948,7 @@ process FILTER_DRAGEN_SV_QUALITY {
         seen_samples["\$base_clean"]=1
         filtered_gz="\${base_clean}.quality-filtered.raw.dragen.sv.vcf.gz"
 
+        # Normalise single-sample VCF header name to the cleaned sample ID
         echo "\${base_clean}" > new_sample.txt
         n_samps=\$(bcftools query -l "\$vcf" | wc -l)
         if [ "\${n_samps}" -eq 1 ]; then
@@ -867,8 +957,10 @@ process FILTER_DRAGEN_SV_QUALITY {
             cp "\$vcf" reheadered.vcf
         fi
 
+        # Retain PASS, unfiltered, or exome MaxDepth SV records meeting the profile QUAL threshold
         bcftools view -i '((FILTER="PASS" || FILTER="." || FILTER="MaxDepth") && (QUAL>='"${qual_min}"' || QUAL="."))' reheadered.vcf \\
             | bcftools sort -O z -o "\${filtered_gz}"
+        # Index sorted output, register in manifest, and tidy temporary files
         tabix -f -p vcf "\${filtered_gz}"
         echo "\${filtered_gz}" >> vcf_list.txt
         rm -f reheadered.vcf new_sample.txt
@@ -876,6 +968,12 @@ process FILTER_DRAGEN_SV_QUALITY {
     """
 }
 
+/**
+ * Filters raw SvABA local-assembly SV breakend VCFs on `PASS`/`.` status and
+ * `QUAL >= svaba_qual_min` (retaining `.` QUAL breakends where SvABA omits a Phred score),
+ * then sorts and tabix-indexes each sample VCF for downstream breakpoint refinement.
+ * Emits: `filtered_data` tuple `(run_name, vcf_list.txt, *.vcf.gz)` and optional `filtered_indices`.
+ */
 process FILTER_SVABA_QUALITY {
     label 'bcftools'
     tag { vcfs instanceof Collection ? "${run_name}_${vcfs.size()}vcfs" : "${run_name}:${vcfs.name.tokenize('.')[0]}" }
@@ -889,6 +987,7 @@ process FILTER_SVABA_QUALITY {
     path('*.vcf.gz.tbi'), emit: filtered_indices, optional: true
 
     script:
+    // Resolve SvABA quality threshold and build cache-isolation signature
     def _nxf_profile = params.filter_profile
     def _p_svaba_q   = params.svaba_qual_min
     def qual_min     = (_p_svaba_q != null) ? _p_svaba_q : get_filter_threshold('svaba_qual_min', 30)
@@ -897,6 +996,7 @@ process FILTER_SVABA_QUALITY {
     #!/bin/bash
     set -euo pipefail
     # NXF_FILTER_SIGNATURE=${filter_sig}
+    # Discover staged VCFs and deduplicate by cleaned sample ID
     shopt -s nullglob
     > vcf_list.txt
     input_vcfs=( *.raw.*.vcf.gz *.vcf.gz *.vcf )
@@ -906,6 +1006,7 @@ process FILTER_SVABA_QUALITY {
         [ -f "\$vcf" ] || continue
         [[ "\$vcf" =~ \\.(tbi|csi)\$ ]] && continue
         [[ "\$vcf" == *genotyped_intervals* ]] && continue
+        # Recover clean sample ID by stripping caller and stage suffixes
         base=\$(basename "\$vcf" | sed -E 's/\\.(vcf|vcf\\.gz)\$//')
         base_clean=\$(echo "\$base" | sed -E 's/\\.(raw\\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth|svaba)(\\..*)?\$//I' | sed -E 's/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*//I' | sed -E 's/(\\.(sorted|quality-normalised|normalised|quality-filtered|qs-filtered|filtered|raw|cnv|sv|annotated|genotyped_segments)|_output|_genotyped_segments)*\$//' | sed 's/\\.md\$//')
         if [[ -n "\${seen_samples[\$base_clean]:-}" ]]; then
@@ -914,6 +1015,7 @@ process FILTER_SVABA_QUALITY {
         seen_samples["\$base_clean"]=1
         filtered_gz="\${base_clean}.quality-filtered.raw.svaba.sv.vcf.gz"
 
+        # Normalise single-sample VCF header name to the cleaned sample ID
         echo "\${base_clean}" > new_sample.txt
         n_samps=\$(bcftools query -l "\$vcf" | wc -l)
         if [ "\${n_samps}" -eq 1 ]; then
@@ -922,8 +1024,10 @@ process FILTER_SVABA_QUALITY {
             cp "\$vcf" reheadered.vcf
         fi
 
+        # Retain PASS or unfiltered SvABA SV calls meeting the profile QUAL threshold
         bcftools view -i '((FILTER="PASS" || FILTER=".") && (QUAL>='"${qual_min}"' || QUAL="."))' reheadered.vcf \\
             | bcftools sort -O z -o "\${filtered_gz}"
+        # Index sorted output, register in manifest, and tidy temporary files
         tabix -f -p vcf "\${filtered_gz}"
         echo "\${filtered_gz}" >> vcf_list.txt
         rm -f reheadered.vcf new_sample.txt
@@ -931,6 +1035,13 @@ process FILTER_SVABA_QUALITY {
     """
 }
 
+/**
+ * Filters raw ExomeDepth CNV VCFs strictly by numeric Bayes Factor (`BF >= exomedepth_bf_min`,
+ * resolved in priority order `FORMAT/BF` -> `INFO/BF` -> `QUAL`) and minimum span
+ * (`exomedepth_min_size`), without a pre-filter `PASS` gate so `max_sensitivity` (`BF >= 5`)
+ * rescues soft-flagged calls. Standardises `INFO/SVTYPE` and promotes passing calls to `PASS`.
+ * Emits: `filtered_data` tuple `(run_name, vcf_list.txt, *.vcf.gz)` and optional `filtered_indices`.
+ */
 process FILTER_EXOMEDEPTH_QUALITY {
     label 'bcftools'
     tag { vcfs instanceof Collection ? "${run_name}_${vcfs.size()}vcfs" : "${run_name}:${vcfs.name.tokenize('.')[0]}" }
@@ -944,6 +1055,7 @@ process FILTER_EXOMEDEPTH_QUALITY {
     path('*.vcf.gz.tbi'), emit: filtered_indices, optional: true
 
     script:
+    // Resolve ExomeDepth profile thresholds and build cache-isolation signature
     def _nxf_profile = params.filter_profile
     def _p_bf        = params.exomedepth_bf_min
     def _p_size      = params.exomedepth_min_size
@@ -954,6 +1066,7 @@ process FILTER_EXOMEDEPTH_QUALITY {
     #!/bin/bash
     set -euo pipefail
     # NXF_FILTER_SIGNATURE=${filter_sig}
+    # Discover staged VCFs and deduplicate by cleaned sample ID
     shopt -s nullglob
     > vcf_list.txt
     input_vcfs=( *.raw.*.vcf.gz *.vcf.gz *.vcf )
@@ -963,6 +1076,7 @@ process FILTER_EXOMEDEPTH_QUALITY {
         [ -f "\$vcf" ] || continue
         [[ "\$vcf" =~ \\.(tbi|csi)\$ ]] && continue
         [[ "\$vcf" == *genotyped_intervals* ]] && continue
+        # Recover clean sample ID by stripping caller and stage suffixes
         base=\$(basename "\$vcf" | sed -E 's/\\.(vcf|vcf\\.gz)\$//')
         base_clean=\$(echo "\$base" | sed -E 's/\\.(raw\\.)?(canoes|clamms|xhmm|cnvkit|gcnv|gatk-gcnv|dragen|exomedepth|svaba)(\\..*)?\$//I' | sed -E 's/_(CANOES|CLAMMS|XHMM|CNVKIT|GCNV|DRAGEN|EXOMEDEPTH|SVABA).*//I' | sed -E 's/(\\.(sorted|quality-normalised|normalised|quality-filtered|qs-filtered|filtered|raw|cnv|sv|annotated|genotyped_segments)|_output|_genotyped_segments)*\$//' | sed 's/\\.md\$//')
         if [[ -n "\${seen_samples[\$base_clean]:-}" ]]; then
@@ -971,6 +1085,7 @@ process FILTER_EXOMEDEPTH_QUALITY {
         seen_samples["\$base_clean"]=1
         filtered_gz="\${base_clean}.quality-filtered.raw.exomedepth.cnv.vcf.gz"
 
+        # Normalise single-sample VCF header name to the cleaned sample ID
         echo "\${base_clean}" > new_sample.txt
         n_samps=\$(bcftools query -l "\$vcf" | wc -l)
         if [ "\${n_samps}" -eq 1 ]; then
@@ -1044,6 +1159,7 @@ process FILTER_EXOMEDEPTH_QUALITY {
                 print;
             }' > temp_filtered.vcf
 
+        # Coordinate-sort, BGZF-compress, tabix-index, and clean up temporary working files
         bcftools sort temp_filtered.vcf -o "\${filtered_gz}" -O z
         tabix -f -p vcf "\${filtered_gz}"
         echo "\${filtered_gz}" >> vcf_list.txt

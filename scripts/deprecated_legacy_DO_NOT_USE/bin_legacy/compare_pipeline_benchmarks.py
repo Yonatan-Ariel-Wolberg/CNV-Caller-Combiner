@@ -228,8 +228,8 @@ class PipelineBenchmarkComparator:
     Zero synthetic or simulated distributions are used.
     """
 
-    def __init__(self, pipeline_dir: str = '/spaces/ywolberg/qc-gated-cnv-combiner',
-                 truth_csv: str = '/home/ywolberg/ddduk-ega-cnv-truthset.csv'):
+    def __init__(self, pipeline_dir: str = '/path/to/workspace/qc-gated-cnv-combiner',
+                 truth_csv: str = '/path/to/home/ddduk-ega-cnv-truthset.csv'):
         self.pipeline_dir = pipeline_dir
         self.truth_csv = truth_csv
         self.results_table: List[Dict] = []
@@ -791,9 +791,9 @@ def main():
         description="Empirical statistical significance comparison engine across pipeline benchmarks."
     )
     parser.add_argument('--pipeline-dir', '--input-eval-dir', dest='pipeline_dir',
-                        default='/spaces/ywolberg/qc-gated-cnv-combiner',
+                        default='/path/to/workspace/qc-gated-cnv-combiner',
                         help="Root directory containing pipeline factorial suites")
-    parser.add_argument('--truth-csv', default='/home/ywolberg/ddduk-ega-cnv-truthset.csv',
+    parser.add_argument('--truth-csv', default='/path/to/home/ddduk-ega-cnv-truthset.csv',
                         help="Path to gold standard truthset CSV")
     parser.add_argument('--output-report', default='pipeline_statistical_significance_report.md',
                         help="Path to output markdown report")

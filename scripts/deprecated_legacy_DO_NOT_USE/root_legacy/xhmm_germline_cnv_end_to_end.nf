@@ -36,10 +36,10 @@ include { NORMALISE_CNV_QUALITY_SCORES } from './modules/normalise/modules-norma
  */
 
 // 1. Reference & Input Paths
-params.fasta                 = "/dataG/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa"
+params.fasta                 = "/path/to/references/ddd/data/resources/hg38/GRCh38_full_analysis_set_plus_decoy_hla.fa"
 params.fasta_fai             = "${params.fasta}.fai"
-params.standard_bed          = "/dataG/ddd/data/resources/canoes/probes_sanger.bed"
-params.bam_dir               = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/bams"
+params.standard_bed          = "/path/to/references/ddd/data/resources/canoes/probes_sanger.bed"
+params.bam_dir               = "/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/bams"
 
 // 2. Pipeline Modes & Options
 params.run_modes             = "Control,Mosdepth" // Modes to run. Can be "Control", "Mosdepth", or "Control,Mosdepth"
@@ -47,7 +47,7 @@ params.run_calling           = true  // Execute CNV calling locally using XHMM
 params.pass_percent          = 90    // Consensus threshold: regions covered in >= X% of samples
 
 // 3. Pre-called VCF Fallback (used if params.run_calling = false)
-params.precalled_control_vcfs  = "/home/ywolberg/nf-multi-exome-cnv/results/sbatch/ddd-uk/10-samples/xhmm/out_XHMM/vcfs/*.normalised.vcf.gz"
+params.precalled_control_vcfs  = "/path/to/home/nf-multi-exome-cnv/results/sbatch/ddd-uk/10-samples/xhmm/out_XHMM/vcfs/*.normalised.vcf.gz"
 params.precalled_mosdepth_vcfs = "" // path to pre-called mosdepth XHMM VCFs if run_calling = false
 params.precalculated_consensus_bed = null
 
@@ -59,7 +59,7 @@ params.annotsv_db            = ""
 
 // 5. Evaluator Paths
 params.map_file              = "sample_id.map"
-params.truth_bed             = "/spaces/ywolberg/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/hg38-ddduk-ega-cnv-truthset.bed"
+params.truth_bed             = "/path/to/workspace/DECIPHERING_DD_DATA/DDD_UK_DATA/ddduk-truthset-cnvs/hg38-ddduk-ega-cnv-truthset.bed"
 
 // Define dynamic repository and bin directory paths depending on script location
 def repoDir = file("${baseDir}/main.nf").exists() ? "${baseDir}" : (file("${baseDir}/../main.nf").exists() ? "${baseDir}/.." : "${baseDir}")

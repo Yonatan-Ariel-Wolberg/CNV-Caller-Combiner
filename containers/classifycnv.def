@@ -1,0 +1,58 @@
+# ==============================================================================
+# Apptainer/Singularity Definition File: classifycnv.def
+# Policy Tier: Tier B (Standardised In-House Container: Python 3.12.8)
+# Description: Self-contained ClassifyCNV v1.1.1 + BEDTools 2.31.1 + pysam
+#              container for Stage 18 independent ACMG/ClinGen CNV scoring.
+# Build:
+#   apptainer build --fakeroot ywolberg-cnv-caller-combiner-classifycnv-1.1.1.img \
+#       containers/classifycnv.def
+# ==============================================================================
+
+Bootstrap: docker
+From: mambaorg/micromamba:1.5.8
+
+%labels
+    Author Yonatan Ariel Wolberg
+    Version 1.1.1
+    Policy_Tier Tier_B_Standardised_InHouse
+    Base_Runtime mambaorg/micromamba:1.5.8+python=3.12.8
+    Description Self-contained ClassifyCNV v1.1.1 + bedtools + pysam for CNV-Caller-Combiner
+
+%environment
+    export PATH="/opt/conda/bin:/opt/ClassifyCNV:${PATH}"
+    export LANG=C.UTF-8
+    export LC_ALL=C.UTF-8
+    export PYTHONUNBUFFERED=1
+    export PYTHONDONTWRITEBYTECODE=1
+    export CLASSIFYCNV_HOME="/opt/ClassifyCNV"
+
+%post
+    set -eu
+    export MAMBA_ROOT_PREFIX=/opt/conda
+    export PATH="/opt/conda/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
+    apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl git procps unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+    micromamba install -y -n base -c conda-forge -c bioconda \
+        python=3.12.8 \
+        bedtools=2.31.1 \
+        pysam=0.22.1
+    micromamba clean --all --yes
+    chmod -R a+rX /opt/conda
+
+    git clone --depth 1 --branch v1.1.1 https://github.com/Genotek/ClassifyCNV.git /opt/ClassifyCNV
+    rm -rf /opt/ClassifyCNV/.git
+    chmod -R a+rX /opt/ClassifyCNV
+    chmod 0755 /opt/ClassifyCNV/ClassifyCNV.py
+    mkdir -p /workspace
+    chmod 0755 /workspace
+
+%test
+    export PATH="/opt/conda/bin:/opt/ClassifyCNV:${PATH}"
+    bedtools --version >/dev/null
+    python3 /opt/ClassifyCNV/ClassifyCNV.py --help >/dev/null
+    python3 -c "import sys, pysam; assert sys.version_info[:2] == (3, 12); print('ClassifyCNV v1.1.1 Python 3.12 container verified!')"
+
+%runscript
+    exec /opt/conda/bin/python3 /opt/ClassifyCNV/ClassifyCNV.py "$@"

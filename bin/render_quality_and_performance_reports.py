@@ -32,9 +32,12 @@ import scipy.stats as stats
 
 
 def parse_args():
+    """Parse CLI arguments specifying results/staged directories, report templates, and metadata BEDs."""
+    # Configure report input directories, template paths, and optional metadata files.
     parser = argparse.ArgumentParser(
         description="Render dynamic quality and performance reports directly from empirical run outputs."
     )
+    # Primary evaluation suite root and optional container-staged Nextflow workdir inputs.
     parser.add_argument(
         "--results-dir",
         required=True,
@@ -45,6 +48,7 @@ def parse_args():
         default=None,
         help="Optional directory with staged *_quality_summary.txt / *_performance.txt files (e.g. Nextflow workdir '.')",
     )
+    # Optional custom Markdown templates for master quality and performance reports.
     parser.add_argument(
         "--quality-template",
         default=None,
@@ -55,6 +59,7 @@ def parse_args():
         default=None,
         help="Path to performance metric report template markdown",
     )
+    # Output directory, custom run title, and optional capture/truth BEDs for metadata counts.
     parser.add_argument(
         "--output-dir",
         default=None,
@@ -85,6 +90,7 @@ def parse_args():
 def natural_stage_sort_key(name):
     """Sort stage identifiers naturally by leading numeric stage index, then alphanumeric chunks."""
     s = str(name)
+    # Sort numbered stage prefixes (e.g. 1_raw ... 10_ACMG) numerically ahead of unnumbered keys
     m = re.match(r'^(\d+)_(.*)$', s)
     if m:
         stage_num = int(m.group(1))
@@ -95,6 +101,7 @@ def natural_stage_sort_key(name):
 
 
 def default_metric_dict():
+    """Return a zero-initialised probe-level confusion matrix and diagnostic metric record."""
     return {
         'TP': 0, 'FP': 0, 'FN': 0, 'TN': 0,
         'Sensitivity': 0.0, 'Precision': 0.0, 'Specificity': 0.0,
@@ -104,6 +111,7 @@ def default_metric_dict():
 
 
 def _has_empirical_counts(d):
+    """Return True if a metric dictionary contains at least one non-zero confusion count."""
     return (d.get('TP', 0) + d.get('FP', 0) + d.get('FN', 0) + d.get('TN', 0)) > 0
 
 
@@ -120,9 +128,11 @@ def parse_performance_file(filepath):
         'mid': default_metric_dict(),
         'large': default_metric_dict(),
     }
+    # Return zero-initialised dicts immediately if the evaluation file is absent.
     if not os.path.exists(filepath):
         return data
 
+    # Track the active bracketed section so only recognised probe-level blocks are populated.
     current_sec = 'total'
     section_map = {
         '[SMALL_CNVS]': 'small',
@@ -140,15 +150,18 @@ def parse_performance_file(filepath):
                 # Switch to recognised probe-level section, or None for [CALL_LEVEL_EVALUATION] etc.
                 current_sec = section_map.get(line, None)
                 continue
+            # Ignore lines belonging to unmapped sections (e.g. call-level or summary headers).
             if current_sec is None:
                 continue
 
+            # Parse key: value metric rows, stripping trailing parenthetical notes and commas.
             if ':' in line:
                 k, v = [p.strip() for p in line.split(':', 1)]
                 v_clean = v.split('(')[0].split()[0].replace(',', '').strip() if v else ''
                 if not v_clean:
                     continue
                 try:
+                    # Match confusion counts first (checking FPR/FNR rates before raw FP/FN keys).
                     target_dict = data[current_sec]
                     if 'True Positive' in k or k == 'TP' or '(TP)' in k:
                         target_dict['TP'] = int(float(v_clean))
@@ -162,6 +175,7 @@ def parse_performance_file(filepath):
                         target_dict['FN'] = int(float(v_clean))
                     elif 'True Negative' in k or k == 'TN' or '(TN)' in k:
                         target_dict['TN'] = int(float(v_clean))
+                    # Parse derived diagnostic metrics on [0, 1] scale (plus MCC on [-1, 1]).
                     elif 'Sensitivity' in k or 'Recall' in k:
                         target_dict['Sensitivity'] = float(v_clean)
                     elif 'Precision' in k or 'PPV' in k:
@@ -175,7 +189,7 @@ def parse_performance_file(filepath):
                 except ValueError:
                     pass
 
-    # Ensure FPR and FNR are populated on [0, 1] when confusion counts exist
+    # Back-fill FPR and FNR on [0, 1] from raw confusion counts if omitted from older reports.
     for sec in ['total', 'small', 'mid', 'large']:
         d = data[sec]
         if d['FPR'] == 0.0 and (d['TN'] + d['FP']) > 0:
@@ -192,19 +206,23 @@ def load_dynamic_dragen_data(results_dir, meta):
     preferring empirical size-stratified evaluation reports.
     Returns (metrics_dict, found_bool).
     """
+    # Select mosdepth vs control benchmark file matching the active target BED regime.
     is_mosdepth = 'mosdepth' in str(results_dir).lower() or 'consensus' in str(meta.get('target_bed_name', '')).lower()
     tag = 'mosdepth' if is_mosdepth else 'control'
+    # Search local results dir, parent dir, working data dir, and repo-relative data dir in priority order.
     candidates = [
         os.path.join(results_dir, f"dragen_{tag}_performance_stratified.txt"),
         os.path.join(os.path.dirname(results_dir), f"dragen_{tag}_performance_stratified.txt"),
         os.path.abspath(f"data/dragen_{tag}_performance_stratified.txt"),
         os.path.abspath(os.path.join(os.path.dirname(__file__), f"../data/dragen_{tag}_performance_stratified.txt")),
     ]
+    # Return the first non-empty empirical DRAGEN report found on disk.
     for c in candidates:
         if os.path.exists(c) and os.path.getsize(c) > 0:
             parsed = parse_performance_file(c)
             if _has_empirical_counts(parsed['total']):
                 return parsed, True
+    # Return zeroed placeholder and False so callers omit missing DRAGEN rows honestly.
     return {
         'total': default_metric_dict(),
         'small': default_metric_dict(),
@@ -218,6 +236,7 @@ def load_dynamic_dragen_consensus_data(results_dir, meta):
     Dynamically loads DRAGEN + Consensus Hybrid metrics directly from disk.
     Returns (metrics_dict, found_bool).
     """
+    # Mirror the active capture regime (mosdepth consensus vs standard control BED).
     is_mosdepth = 'mosdepth' in str(results_dir).lower() or 'consensus' in str(meta.get('target_bed_name', '')).lower()
     tag = 'mosdepth' if is_mosdepth else 'control'
     candidates = [
@@ -226,11 +245,13 @@ def load_dynamic_dragen_consensus_data(results_dir, meta):
         os.path.abspath(f"data/dragen_plus_consensus_{tag}_performance_stratified.txt"),
         os.path.abspath(os.path.join(os.path.dirname(__file__), f"../data/dragen_plus_consensus_{tag}_performance_stratified.txt")),
     ]
+    # Return the first empirical hybrid DRAGEN + consensus evaluation report discovered.
     for c in candidates:
         if os.path.exists(c) and os.path.getsize(c) > 0:
             parsed = parse_performance_file(c)
             if _has_empirical_counts(parsed['total']):
                 return parsed, True
+    # Return empty metrics with found=False when no hybrid evaluation exists on disk.
     return {
         'total': default_metric_dict(),
         'small': default_metric_dict(),
@@ -241,6 +262,7 @@ def load_dynamic_dragen_consensus_data(results_dir, meta):
 
 def parse_quality_summary_file(filepath):
     """Parses a single assess_callset_quality_metrics.py summary text file."""
+    # Seed all expected quality metrics with safe display defaults.
     data = {
         'Calls': '0', 'DEL': '0', 'DUP': '0', 'DEL_DUP_Ratio': 'N/A',
         'Median_Size': '0', 'Median_Size_DEL': '0', 'Median_Size_DUP': '0',
@@ -252,12 +274,14 @@ def parse_quality_summary_file(filepath):
     if not os.path.exists(filepath):
         return data
 
+    # Extract formatted summary key-value fields emitted by assess_callset_quality_metrics.py.
     with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
         for line in f:
             line = line.strip()
             if not line or ':' not in line:
                 continue
             k, v = [p.strip() for p in line.split(':', 1)]
+            # Parse total call counts, DEL/DUP breakdown, and unique sample counts.
             if k == 'Total CNV Calls':
                 data['Calls'] = v
             elif k in ('Unique Samples Evaluated', 'Samples with Calls', 'Unique Samples'):
@@ -268,6 +292,7 @@ def parse_quality_summary_file(filepath):
                 data['DUP'] = v.split('(')[0].strip()
             elif k == 'DEL / DUP Ratio':
                 data['DEL_DUP_Ratio'] = v
+            # Parse genomic size medians and total megabase footprints (stripping units).
             elif k == 'Median Length':
                 data['Median_Size'] = v.replace('bp', '').strip()
             elif k == 'Median Length (DEL)':
@@ -280,6 +305,7 @@ def parse_quality_summary_file(filepath):
                 data['DEL_Mb'] = v.replace('Mb', '').strip()
             elif k == 'Total Genomic Footprint (DUP)':
                 data['DUP_Mb'] = v.replace('Mb', '').strip()
+            # Parse target probe support and per-sample call burden summaries.
             elif k == 'Median Probes per CNV':
                 data['Median_Probes'] = v
             elif k == 'Median Probes per CNV (DEL)':
@@ -301,6 +327,7 @@ def _load_empirical_combinations_df(results_dir, meta):
     evaluate_all_suites_combinations_stratified.py (TSV or SQLite).
     Returns a DataFrame or None (never synthesises rows).
     """
+    # Check flat TSV exports first before falling back to read-only SQLite benchmark databases
     tsv_candidates = [
         os.path.join(results_dir, "all_suites_combinations_stratified_metrics.tsv"),
         os.path.join(results_dir, "benchmarks", "all_suites_combinations_stratified_metrics.tsv"),
@@ -315,6 +342,7 @@ def _load_empirical_combinations_df(results_dir, meta):
             except Exception:
                 pass
 
+    # Open candidate benchmark SQLite databases strictly read-only to avoid locking active runs
     sqlite_candidates = [
         os.path.join(results_dir, "cnv_benchmark_manifest.sqlite"),
         os.path.join(os.path.dirname(results_dir), "cnv_benchmark_manifest.sqlite"),
@@ -345,6 +373,7 @@ def compute_mcnemar_paired(b, c):
     """Exact continuity-corrected McNemar's test from paired discordant counts (b, c)."""
     if b + c == 0:
         return 0.0, 1.0, 1.0, 1.0, 1.0
+    # Edwards continuity-corrected chi-squared statistic with Haldane-Anscombe +0.5 OR smoothing
     chi2 = (max(0.0, abs(b - c) - 1.0) ** 2) / float(b + c)
     p_val = float(stats.chi2.sf(chi2, df=1))
     odds_ratio = (b + 0.5) / (c + 0.5)
@@ -360,6 +389,7 @@ def compute_cochran_q_matrix(binary_matrix):
       Q = k * (k - 1) * sum_j (T_j - T_bar)^2 / (k * sum_i L_i - sum_i L_i^2)
     where T_j = sum_i X_{ij} and L_i = sum_j X_{ij}.
     """
+    # Validate matrix rank and guard against zero-variance / unanimous item outcomes
     X = np.asarray(binary_matrix, dtype=float)
     if X.ndim != 2 or X.shape[1] < 2 or X.shape[0] < 1:
         return 0.0, 1.0
@@ -388,6 +418,8 @@ def compute_cochran_q_from_counts(*_args, **_kwargs):
 
 
 def _format_metric_row_from_df_row(idx, combo_name, m_val, k_val, mode_label, row):
+    """Format a single combinatorial evaluation DataFrame row into a Markdown table line."""
+    # Extract integer confusion counts and [0, 1] diagnostic rates with fallback aliases.
     tp = int(row.get('TP', 0))
     fp = int(row.get('FP', 0))
     fn = int(row.get('FN', 0))
@@ -395,6 +427,7 @@ def _format_metric_row_from_df_row(idx, combo_name, m_val, k_val, mode_label, ro
     sens = float(row.get('Recall', row.get('Sensitivity', 0.0)))
     prec = float(row.get('Precision', 0.0))
     spec = float(row.get('Specificity', 0.0))
+    # Derive FPR/FNR from complementarity when omitted in older benchmark tables.
     fpr = float(row.get('FPR', 1.0 - spec if (tn + fp) > 0 else 0.0))
     fnr = float(row.get('FNR', 1.0 - sens if (tp + fn) > 0 else 0.0))
     f2 = float(row.get('F2', row.get('F2_Score', 0.0)))
@@ -407,20 +440,24 @@ def _format_metric_row_from_df_row(idx, combo_name, m_val, k_val, mode_label, ro
 
 
 def _filter_combo_df_for_suite_and_size(df, meta, size_key):
+    """Subset an empirical combinatorial metrics DataFrame to the requested size stratum and suite."""
     if df is None or df.empty:
         return None
     sub = df.copy()
+    # Normalise size-stratum aliases across TSV and SQLite schemas.
     size_aliases = {
         'small': {'small', 'small (<10 kb)', '<10kb', '<10 kb'},
         'mid': {'mid', 'mid-size', 'mid-size (10-100 kb)', '10-100kb', '10-100 kb'},
         'large': {'large', 'large (>=100 kb)', '>=100kb', '>=100 kb'},
         'total': {'total', 'total combined', 'all', 'total cnvs'},
     }
+    # Apply size-stratum filter against the first recognised stratum column.
     for col in ('Size_Stratum', 'size_stratum', 'Stratum', 'stratum'):
         if col in sub.columns:
             allowed = size_aliases.get(size_key, {size_key})
             sub = sub[sub[col].astype(str).str.strip().str.lower().isin(allowed)]
             break
+    # Narrow to the current suite/run_name when matching rows exist.
     run_name = str(meta.get('run_name', '')).strip().lower()
     if run_name:
         for col in ('Suite', 'suite', 'Run_Name', 'run_name'):
@@ -448,6 +485,7 @@ def build_combinatorial_intersection_table(perf_data, meta, size_key='total'):
         "| :---: | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
     ]
 
+    # Always emit empirical single-caller (k=1) baselines from Stage 1 raw evaluations
     combo_idx = 1
     for c in callers:
         mk = sorted(k for k in perf_data.keys() if f"1_raw_{c}_raw" in k)
@@ -460,6 +498,7 @@ def build_combinatorial_intersection_table(perf_data, meta, size_key='total'):
         )
         combo_idx += 1
 
+    # Append empirical k >= 2 consensus/intersection rows only when present in TSV/SQLite outputs
     emp_df = _filter_combo_df_for_suite_and_size(
         _load_empirical_combinations_df(meta.get('results_dir', '.'), meta),
         meta,
@@ -481,6 +520,7 @@ def build_combinatorial_intersection_table(perf_data, meta, size_key='total'):
                 combo_idx += 1
                 empirical_multi_added += 1
 
+    # Disclose transparently when combinatorial k >= 2 outputs have not been generated yet
     if empirical_multi_added == 0:
         lines.append("")
         lines.append(
@@ -503,6 +543,7 @@ def build_combinatorial_union_table(perf_data, meta, size_key='total'):
     Synthetic union estimation is strictly disabled (AUD-031).
     """
     callers = ['CANOES', 'CLAMMS', 'CNVKIT', 'EXOMEDEPTH', 'GCNV', 'XHMM']
+    # Infer active SV merger name from run_name for hybrid DRAGEN ensemble row annotation
     merger_name = (
         'Truvari' if 'truvari' in meta.get('run_name', '').lower()
         else ('SURVIVOR' if 'survivor' in meta.get('run_name', '').lower() else 'Consensus Engine')
@@ -513,6 +554,7 @@ def build_combinatorial_union_table(perf_data, meta, size_key='total'):
         "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
     ]
 
+    # Emit single-caller rows first before appending empirical multi-caller unions
     combo_idx = 1
     for c in callers:
         mk = sorted(k for k in perf_data.keys() if f"1_raw_{c}_raw" in k)
@@ -525,6 +567,7 @@ def build_combinatorial_union_table(perf_data, meta, size_key='total'):
         )
         combo_idx += 1
 
+    # Append empirically evaluated k = 1 union combinations (M >= 2 callers) from TSV/SQLite
     emp_df = _filter_combo_df_for_suite_and_size(
         _load_empirical_combinations_df(meta.get('results_dir', '.'), meta),
         meta,
@@ -597,6 +640,7 @@ def _detect_pathway_stages(stages_data, perf_data):
     """Detect Pathway A (7_af_filtered -> 8_insilico_validated) vs Pathway B (7_insilico_validated -> 8_af_filtered).
     Returns tuples: (ckpt_num, pipeline_stage, stage_slug, stage_title, stage_prefix), preserving internal 1_raw..10_ prefixes.
     """
+    # Inspect discovered quality and performance keys to distinguish Pathway A from Pathway B
     all_keys = set(stages_data.keys()) | set(perf_data.keys())
     has_7_af = any(k.startswith('7_af_') for k in all_keys)
     has_8_ml = any(k.startswith('8_insilico_') for k in all_keys)
@@ -628,7 +672,9 @@ def _detect_pathway_stages(stages_data, perf_data):
 
 
 def render_stage_specific_reports(results_dir, outdir, stages_data, perf_data, meta):
+    """Write standalone Markdown quality and performance reports for each pipeline checkpoint."""
     stages_info = _detect_pathway_stages(stages_data, perf_data)
+    # Format optional cohort metadata counts safely as N/A when unavailable
     target_intervals_str = (
         f"{meta['target_intervals']:,}" if isinstance(meta.get('target_intervals'), int) and meta['target_intervals'] > 0
         else "N/A"
@@ -642,8 +688,9 @@ def render_stage_specific_reports(results_dir, outdir, stages_data, perf_data, m
         else "N/A"
     )
 
+    # Emit one quality report and one size-stratified performance report per pipeline checkpoint
     for stage_num, pipeline_stage, stage_slug, stage_title, stage_prefix in stages_info:
-        # Quality report
+        # Quality report for this stage checkpoint
         q_lines = [
             f"# Pipeline Stage {pipeline_stage} (Checkpoint {stage_num}) Quality Metrics Report: {stage_title}",
             "",
@@ -661,6 +708,7 @@ def render_stage_specific_reports(results_dir, outdir, stages_data, perf_data, m
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
         ]
 
+        # Match empirical stages belonging to this checkpoint and sort them naturally.
         relevant_stages = sorted(
             [s for s in stages_data.keys() if s.startswith(stage_prefix)],
             key=natural_stage_sort_key,
@@ -676,11 +724,12 @@ def render_stage_specific_reports(results_dir, outdir, stages_data, perf_data, m
         else:
             q_lines.append("| *No quality telemetry present for this stage* | - | - | - | - | - | - | - | - |")
 
+        # Write the checkpoint-specific quality Markdown report to disk.
         q_path = os.path.join(outdir, f"stage_{stage_num}_{stage_slug}_quality_report.md")
         with open(q_path, 'w', encoding='utf-8') as f:
             f.write("\n".join(q_lines) + "\n")
 
-        # Performance report (scale 0 to 1) — render every empirically matched callset for this stage
+        # Performance report (scale 0 to 1) — render every empirically matched callset for this stage.
         p_lines = [
             f"# Pipeline Stage {pipeline_stage} (Checkpoint {stage_num}) Performance Metrics Report: {stage_title}",
             "",
@@ -699,6 +748,7 @@ def render_stage_specific_reports(results_dir, outdir, stages_data, perf_data, m
             "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
         ]
 
+        # Collect all evaluated callsets for this checkpoint and emit all 4 size strata per callset.
         match_keys = sorted(
             [k for k in perf_data.keys() if k.startswith(stage_prefix)],
             key=natural_stage_sort_key,
@@ -721,6 +771,7 @@ def render_stage_specific_reports(results_dir, outdir, stages_data, perf_data, m
         else:
             p_lines.append("| *No performance evaluation present for this stage* | - | - | - | - | - | - | - | - | - | - | - | - |")
 
+        # Write the checkpoint-specific performance Markdown report to disk.
         p_path = os.path.join(outdir, f"stage_{stage_num}_{stage_slug}_performance_report.md")
         with open(p_path, 'w', encoding='utf-8') as f:
             f.write("\n".join(p_lines) + "\n")
@@ -731,6 +782,7 @@ def render_stage_specific_reports(results_dir, outdir, stages_data, perf_data, m
 # =====================================================================================
 
 def build_caller_table_for_stage_and_size(callers, perf_data, stage_pattern, size_key, include_dragen=False, meta=None):
+    """Build a Markdown per-caller performance table for one stage/size stratum and return the top-F2 caller tuple."""
     lines = [
         "| Caller | TP | FP | FN | TN | Recall | Precision | Specificity | FPR | FNR | $F_2$ Score | MCC |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
@@ -739,6 +791,7 @@ def build_caller_table_for_stage_and_size(callers, perf_data, stage_pattern, siz
     top_f2 = -1.0
     top_sens = top_prec = top_spec = top_fpr = top_fnr = 0.0
 
+    # Iterate through local callers, tracking the highest-F2 baseline for executive summary placeholders
     for c in callers:
         pat = stage_pattern.format(c=c)
         match_keys = sorted(k for k in perf_data.keys() if pat in k)
@@ -759,6 +812,7 @@ def build_caller_table_for_stage_and_size(callers, perf_data, stage_pattern, siz
                 f"{d['FPR']:.4f} | {d['FNR']:.4f} | {d['F2']:.4f} | {d['MCC']:.4f} |"
             )
 
+    # Optionally append standalone Illumina DRAGEN Germline Enrichment metrics when found on disk
     if include_dragen:
         dragen_strat, dragen_found = load_dynamic_dragen_data(meta.get('results_dir', '.') if meta else '.', meta or {})
         if dragen_found:
@@ -769,6 +823,7 @@ def build_caller_table_for_stage_and_size(callers, perf_data, stage_pattern, siz
                 f"{dd['FPR']:.4f} | {dd['FNR']:.4f} | {dd['F2']:.4f} | {dd['MCC']:.4f} |"
             )
 
+    # Emit an informative empty row and reset sentinel F2 to 0.0 when no callers matched.
     if len(lines) == 2:
         lines.append("| *No empirical caller evaluation files matched* | - | - | - | - | - | - | - | - | - | - | - |")
     if top_f2 < 0.0:
@@ -788,6 +843,7 @@ def build_concordance_table_for_size(perf_data, meta, size_key):
         "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
     ]
 
+    # Locate empirical support-tier TSVs if generated by downstream benchmark scripts.
     tier_candidates = [
         os.path.join(meta.get('results_dir', '.'), "benchmarks/support_tiers_performance.tsv"),
         os.path.join(meta.get('results_dir', '.'), "support_tiers_performance.tsv"),
@@ -796,12 +852,14 @@ def build_concordance_table_for_size(perf_data, meta, size_key):
     if found_tier:
         try:
             tdf = pd.read_csv(found_tier, sep='\t')
+            # Filter to the active size stratum when the TSV is stratified; otherwise restrict to 'total'.
             if 'Size_Stratum' in tdf.columns:
                 tdf = _filter_combo_df_for_suite_and_size(tdf, meta, size_key)
             elif size_key != 'total':
-                # Unstratified support_tiers_performance.tsv applies to 'total' only
+                # Unstratified support_tiers_performance.tsv applies to 'total' only.
                 tdf = None
             if tdf is not None and not tdf.empty:
+                # Format each empirical support-tier row and compute noise reduction vs k=1 baseline.
                 t_rows = []
                 for _, r in tdf.iterrows():
                     tier = str(r.get('Support_Tier', ''))
@@ -823,7 +881,7 @@ def build_concordance_table_for_size(perf_data, meta, size_key):
         except Exception:
             pass
 
-    # If empirical Stage 4 merged evaluation exists, report it accurately without fabricating k=1/3/4/5/6
+    # If empirical Stage 4 merged evaluation exists, report it accurately without fabricating k=1/3/4/5/6.
     match_s4 = sorted(k for k in perf_data.keys() if k.startswith('4_merged'))
     if match_s4:
         d = perf_data[match_s4[0]][size_key]
@@ -833,6 +891,7 @@ def build_concordance_table_for_size(perf_data, meta, size_key):
             f"{d['FPR']:.4f} | {d['FNR']:.4f} | {d['F2']:.4f} | {d['MCC']:.4f} | Empirical Stage 4 |"
         )
 
+    # Append a clear methodological disclosure when per-k sweep TSVs are absent.
     lines.append("")
     lines.append(
         "> **Note:** Empirical per-$k$ support-tier metrics (`support_tiers_performance.tsv`) for "
@@ -843,14 +902,17 @@ def build_concordance_table_for_size(perf_data, meta, size_key):
 
 
 def build_caller_table_for_size(callers, perf_data, size_key):
+    """Convenience wrapper building the Stage 1 raw caller table with DRAGEN included."""
     return build_caller_table_for_stage_and_size(callers, perf_data, "1_raw_{c}_raw", size_key, include_dragen=True)
 
 
 def build_progression_table_for_size(progression_stages, perf_data, size_key):
+    """Build a Markdown table tracking probe-level metrics sequentially across pipeline stages."""
     lines = [
         "| Pipeline Stage | Evaluated Callset | TP | FP | FN | TN | Recall | Precision | Specificity | FPR | FNR | $F_2$ Score | MCC |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
     ]
+    # Emit one row per pipeline stage matching the earliest sorted key for that stage prefix
     for label, stage_key in progression_stages:
         match_keys = sorted(
             [k for k in perf_data.keys() if k == stage_key or k.startswith(stage_key)],
@@ -874,6 +936,7 @@ def build_progression_table_for_size(progression_stages, perf_data, size_key):
 # =====================================================================================
 
 def _safe_int_str(val):
+    """Parse a comma-formatted integer string safely, returning 0 on missing or invalid input."""
     try:
         return int(str(val).replace(',', '').strip())
     except (ValueError, TypeError):
@@ -881,12 +944,14 @@ def _safe_int_str(val):
 
 
 def render_quality_report(results_dir, template_path, output_path, meta, stages_data):
+    """Populate the master quality metrics Markdown template from empirical per-stage summaries."""
     with open(template_path, 'r', encoding='utf-8') as f:
         content = f.read()
 
     meta = dict(meta) if meta else {}
     meta['results_dir'] = results_dir
 
+    # Enforce deterministic canonical stage ordering before appending any extra custom stage keys
     canonical_stage_order = [
         '1_raw_CANOES_raw', '1_raw_CLAMMS_raw', '1_raw_CNVKIT_raw',
         '1_raw_EXOMEDEPTH_raw', '1_raw_GCNV_raw', '1_raw_XHMM_raw',
@@ -906,7 +971,7 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
         if s not in ordered_stages:
             ordered_stages.append(s)
 
-    # Tables
+    # Table 1: Call counts, DEL/DUP balance, median size, genomic footprint, and per-sample burden
     t1_lines = [
         "| Stage | Total Calls | DEL | DUP | DEL/DUP Ratio | Median Size (bp) | Total Footprint (Mb) | Median Probes | Calls / Sample |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
@@ -919,6 +984,7 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
             f"{d.get('Total_Mb', '0.0')} | {d.get('Median_Probes', '0.0')} | {d.get('Calls_Per_Sample', d.get('Mean_Calls_Per_Sample', d.get('Mean_Calls_Sample', '0.0')))} |"
         )
 
+    # Table 2: Size and megabase footprint breakdown stratified by DEL vs DUP
     t2_lines = [
         "| Stage | Total Median (bp) | DEL Median (bp) | DUP Median (bp) | Total Footprint (Mb) | DEL Footprint (Mb) | DUP Footprint (Mb) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |"
@@ -931,6 +997,7 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
             f"{d.get('DEL_Mb', '0.0')} | {d.get('DUP_Mb', '0.0')} |"
         )
 
+    # Table 3: Target probe support and per-sample call burden stratified by DEL vs DUP
     t3_lines = [
         "| Stage | Total Median Probes | DEL Median Probes | DUP Median Probes | Total Calls / Sample | DEL Calls / Sample | DUP Calls / Sample |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |"
@@ -945,6 +1012,7 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
         )
 
     def _stage_stats(prefix_or_key):
+        """Return summed (total, del, dup) counts for an exact stage key or stage prefix."""
         if prefix_or_key in stages_data:
             d = stages_data[prefix_or_key]
             return (
@@ -959,23 +1027,28 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
         return tot, dels, dups
 
     def _stage_calls(prefix_or_key):
+        """Return the total variant count for an exact stage key or prefix."""
         return _stage_stats(prefix_or_key)[0]
 
+    # Compute headline raw-to-cohort attrition and ACMG tier counts
     raw_total, raw_del, raw_dup = _stage_stats('1_raw_')
     cohort_total, cohort_del, cohort_dup = _stage_stats('6_cohort_merged')
     noise_reduc = round(100.0 * (1.0 - (cohort_total / max(1, raw_total))), 1) if raw_total > 0 else 0.0
     consensus_del_dup = stages_data.get('4_merged_intrasample', {}).get('DEL_DUP_Ratio', stages_data.get('4_merged_intrasample', {}).get('DEL/DUP', 'N/A'))
 
     def _resolve_acmg_key(cls_name):
+        """Resolve canonical ACMG stage key across 10_ACMG_* and legacy ACMG_* prefixes."""
         for cand in (f'10_ACMG_{cls_name}', f'ACMG_{cls_name}'):
             if cand in stages_data:
                 return cand
         return f'10_ACMG_{cls_name}'
 
     def get_acmg_cnt(cls_name):
+        """Return the variant count recorded for a given ACMG tier (1-5, 4_5, or NA)."""
         return _stage_calls(_resolve_acmg_key(cls_name))
 
     def get_acmg_samples(cls_name):
+        """Return the unique carrier sample count for an ACMG tier, inferring from calls/sample if omitted."""
         d = stages_data.get(_resolve_acmg_key(cls_name), {})
         uniq = d.get('Unique_Samples', '-')
         if uniq not in ('-', '', None, 'N/A'):
@@ -990,6 +1063,7 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
             pass
         return '0' if cnt == 0 else '-'
 
+    # Extract per-tier ACMG counts and compute the denominator for tier share percentages.
     acmg_5 = get_acmg_cnt('5')
     acmg_4 = get_acmg_cnt('4')
     acmg_4_5 = get_acmg_cnt('4_5')
@@ -999,8 +1073,10 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
     acmg_na = get_acmg_cnt('NA')
     annotated_key = '9_variant_annotated' if '9_variant_annotated' in stages_data else '9_annotsv_annotated'
     annotated_total, annot_del, annot_dup = _stage_stats(annotated_key)
+    # Prefer Stage 9 annotated count as denominator; fall back to sum of stratified tiers if absent.
     acmg_total_denom = max(1, annotated_total if annotated_total > 0 else (acmg_1 + acmg_2 + acmg_3 + acmg_4 + acmg_5 + acmg_na))
 
+    # Build unit-aware attrition rows (resetting step retention when counting units change across merge boundaries).
     is_pathway_a = any(k.startswith('7_af_') or k.startswith('8_insilico_') for k in stages_data.keys())
     ml_key = '8_insilico_' if is_pathway_a else '7_insilico_'
     af_key = '7_af_' if is_pathway_a else '8_af_'
@@ -1012,6 +1088,7 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
     f5_tot, f5_del, f5_dup = _stage_stats('5_refined_intrasample')
     a45_tot, a45_del, a45_dup = _stage_stats(_resolve_acmg_key('4_5'))
 
+    # Assemble ordered attrition rows tagged with their counting unit (caller-sample, consensus, or cohort locus).
     attrition_stages = [
         ('Part 1, Stage 3: Raw Multi-Caller Calls', raw_total, raw_del, raw_dup, 'Caller-Sample Calls'),
         ('Part 1, Stage 4: Quality-Filtered Calls', f2_tot, f2_del, f2_dup, 'Caller-Sample Calls'),
@@ -1020,6 +1097,7 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
         ('Part 1, Stage 7: Breakpoint Refined', f5_tot, f5_del, f5_dup, 'Sample Consensus Events'),
         ('Part 1, Stage 8: Cohort Merged', cohort_total, cohort_del, cohort_dup, 'Unique Cohort Loci'),
     ]
+    # Order ML and AF rows dynamically to mirror whichever dual-pathway sequence actually ran.
     if is_pathway_a:
         attrition_stages.append(('Part 1, Stage 12a: Internal AF-Filtered (Rare)', af_tot, af_del, af_dup, 'Unique Cohort Loci'))
         attrition_stages.append(('Part 2, Stage 12b: In Silico Validated (CatBoost)', ml_tot, ml_del, ml_dup, 'Unique Cohort Loci'))
@@ -1031,6 +1109,7 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
         ('Part 2, Stage 15: ACMG Class 4/5 Actionable', a45_tot, a45_del, a45_dup, 'Unique Cohort Loci'),
     ])
 
+    # Compute step-wise and within-unit cumulative retention percentages cleanly.
     attr_lines = []
     prev_cnt = None
     prev_unit = None
@@ -1038,6 +1117,7 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
     for name, cnt, n_del, n_dup, unit in attrition_stages:
         if unit not in unit_baseline:
             unit_baseline[unit] = cnt
+        # Suppress misleading step percentages whenever the counting unit changes across merges.
         if prev_cnt is None:
             ret_prev = "100.0%"
         elif unit != prev_unit:
@@ -1053,11 +1133,14 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
         prev_cnt = cnt
         prev_unit = unit
 
+    # Substitute all template placeholders and write the rendered master quality report.
     target_intervals_fmt = (
         f"{meta['target_intervals']:,}" if isinstance(meta.get('target_intervals'), int) and meta['target_intervals'] > 0
         else "N/A"
     )
+    # Build complete token-to-value map for the quality report Markdown template.
     replacements = {
+        # Metadata header fields and executive noise-reduction highlights.
         '{{RUN_NAME}}': meta.get('run_name', 'Benchmark_Suite'),
         '{{COHORT_REGIME}}': meta.get('cohort_regime', 'Pipeline Evaluation Cohort'),
         '{{TARGET_BED}}': meta.get('target_bed_name', 'Unspecified Target BED'),
@@ -1070,10 +1153,12 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
         '{{NOISE_REDUCTION_PERCENTAGE}}': str(noise_reduc),
         '{{ACMG_CLASS_4_5_COUNT}}': str(acmg_4_5),
         '{{ACMG_ACTIONABLE_SAMPLES}}': get_acmg_samples('4_5'),
+        # Rendered Markdown summary tables (breakdown, footprint, probe burden, attrition).
         '{{TABLE_1_STAGE_BREAKDOWN}}': "\n".join(t1_lines),
         '{{TABLE_2_GENOMIC_SIZE_FOOTPRINT}}': "\n".join(t2_lines),
         '{{TABLE_3_PROBE_BURDEN}}': "\n".join(t3_lines),
         '{{ATTRITION_TABLE_ROWS}}': "\n".join(attr_lines),
+        # Per-class ACMG/ClinGen pathogenicity tier counts, shares, and carrier counts.
         '{{ACMG_5_COUNT}}': str(acmg_5),
         '{{ACMG_5_PCT}}': f"{round(100.0 * acmg_5 / acmg_total_denom, 1)}",
         '{{ACMG_5_SAMPLES}}': get_acmg_samples('5'),
@@ -1097,6 +1182,7 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
         '{{ACMG_NA_SAMPLES}}': get_acmg_samples('NA'),
     }
 
+    # Replace every template placeholder verbatim and persist the rendered Markdown report.
     for k, v in replacements.items():
         content = content.replace(k, str(v))
 
@@ -1106,18 +1192,22 @@ def render_quality_report(results_dir, template_path, output_path, meta, stages_
 
 
 def render_performance_report(results_dir, template_path, output_path, meta, perf_data):
+    """Populate the master diagnostic performance Markdown template strictly from empirical evaluations."""
+    # Load master performance template and ensure results_dir is available to sub-builders.
     with open(template_path, 'r', encoding='utf-8') as f:
         content = f.read()
 
     meta = dict(meta) if meta else {}
     meta['results_dir'] = results_dir
 
+    # Define canonical 6 local callers and detect Pathway A vs Pathway B ordering.
     callers = ['CANOES', 'CLAMMS', 'CNVKIT', 'EXOMEDEPTH', 'GCNV', 'XHMM']
     is_pathway_a = any(k.startswith('7_af_') or k.startswith('8_insilico_') for k in perf_data.keys())
 
     # Never mislabel a single caller (e.g. CANOES/EXOMEDEPTH) as an "Ensemble Union" or "Consensus"!
     # Display labels align to canonical Pipeline Stages 3-15 while preserving internal 1_raw..10_ keys.
     progression_stages = []
+    # Include raw/filtered/normalised multi-caller unions only when explicitly evaluated.
     for union_label, union_key in [
         ('Stage 3 (Ckpt 1): Raw Multi-Caller Union', '1_raw_union'),
         ('Stage 4 (Ckpt 2): Quality-Filtered Union', '2_quality_filtered_union'),
@@ -1126,11 +1216,13 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         if any(k == union_key or k.startswith(union_key) for k in perf_data.keys()):
             progression_stages.append((union_label, union_key))
 
+    # Append core consensus, breakpoint-refinement, and cohort-merge checkpoints.
     progression_stages.extend([
         ('Stage 6 (Ckpt 4): Intra-Sample Merged', '4_merged_intrasample'),
         ('Stage 7 (Ckpt 5): Breakpoint Refined', '5_refined_intrasample'),
         ('Stage 8 (Ckpt 6): Cohort Merged', '6_cohort_merged'),
     ])
+    # Append ML validation and IAF filtering in the exact sequence executed by the cohort.
     if is_pathway_a:
         progression_stages.extend([
             ('Stage 12a (Ckpt 7): Internal AF Filtered', '7_af_filtered'),
@@ -1141,53 +1233,55 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
             ('Stage 12 (Ckpt 7): CatBoost In Silico Validated', '7_insilico_validated'),
             ('Stage 13 (Ckpt 8): Internal AF Filtered', '8_af_filtered'),
         ])
+    # Append final clinical annotation and ClassifyCNV ACMG tiering checkpoints.
     progression_stages.extend([
         ('Stage 14 (Ckpt 9): AnnotSV Annotated', '9_'),
         ('Stage 15 (Ckpt 10): ClassifyCNV Scored', '10_classifycnv_scored'),
     ])
 
-    # Stage 1 (Raw Calling) + DRAGEN Baseline across 4 sizes
+    # Build Stage 1 (Raw Calling) + DRAGEN baseline tables across all 4 CNV size strata.
     t1_1, top_s1_small = build_caller_table_for_stage_and_size(callers, perf_data, "1_raw_{c}_raw", 'small', include_dragen=True, meta=meta)
     t1_2, top_s1_mid = build_caller_table_for_stage_and_size(callers, perf_data, "1_raw_{c}_raw", 'mid', include_dragen=True, meta=meta)
     t1_3, top_s1_large = build_caller_table_for_stage_and_size(callers, perf_data, "1_raw_{c}_raw", 'large', include_dragen=True, meta=meta)
     t1_4, top_s1_total = build_caller_table_for_stage_and_size(callers, perf_data, "1_raw_{c}_raw", 'total', include_dragen=True, meta=meta)
 
-    # Stage 2 (Quality Filtered) across 4 sizes
+    # Build Stage 2 (Quality Filtered) per-caller tables across all 4 CNV size strata.
     t2_1, _ = build_caller_table_for_stage_and_size(callers, perf_data, "2_quality_filtered_{c}_filtered", 'small')
     t2_2, _ = build_caller_table_for_stage_and_size(callers, perf_data, "2_quality_filtered_{c}_filtered", 'mid')
     t2_3, _ = build_caller_table_for_stage_and_size(callers, perf_data, "2_quality_filtered_{c}_filtered", 'large')
     t2_4, _ = build_caller_table_for_stage_and_size(callers, perf_data, "2_quality_filtered_{c}_filtered", 'total')
 
-    # Stage 3 (Quality Score Normalised) across 4 sizes
+    # Build Stage 3 (Quality Score Normalised) per-caller tables across all 4 CNV size strata.
     t3_1, _ = build_caller_table_for_stage_and_size(callers, perf_data, "3_normalised_{c}", 'small')
     t3_2, _ = build_caller_table_for_stage_and_size(callers, perf_data, "3_normalised_{c}", 'mid')
     t3_3, _ = build_caller_table_for_stage_and_size(callers, perf_data, "3_normalised_{c}", 'large')
     t3_4, _ = build_caller_table_for_stage_and_size(callers, perf_data, "3_normalised_{c}", 'total')
 
-    # Stage Progression across 4 sizes
+    # Build Stage Progression tables tracking probe-level accuracy through Stages 3-15.
     t4_1 = build_progression_table_for_size(progression_stages, perf_data, 'small')
     t4_2 = build_progression_table_for_size(progression_stages, perf_data, 'mid')
     t4_3 = build_progression_table_for_size(progression_stages, perf_data, 'large')
     t4_4 = build_progression_table_for_size(progression_stages, perf_data, 'total')
 
-    # Concordance Sweep (empirical only) across 4 sizes
+    # Build Concordance Sweep tables (empirical support tiers only; zero synthetic curves).
     t5_1 = build_concordance_table_for_size(perf_data, meta, 'small')
     t5_2 = build_concordance_table_for_size(perf_data, meta, 'mid')
     t5_3 = build_concordance_table_for_size(perf_data, meta, 'large')
     t5_4 = build_concordance_table_for_size(perf_data, meta, 'total')
 
-    # Combinatorial Category 1: Intersections (empirical only) across 4 sizes
+    # Build Combinatorial Category 1 (empirical k>=2 intersections/consensus) across 4 sizes.
     t6_1 = build_combinatorial_intersection_table(perf_data, meta, 'small')
     t6_2 = build_combinatorial_intersection_table(perf_data, meta, 'mid')
     t6_3 = build_combinatorial_intersection_table(perf_data, meta, 'large')
     t6_4 = build_combinatorial_intersection_table(perf_data, meta, 'total')
 
-    # Combinatorial Category 2: Unions (empirical only) across 4 sizes
+    # Build Combinatorial Category 2 (empirical k=1 unions + DRAGEN baselines) across 4 sizes.
     t7_1 = build_combinatorial_union_table(perf_data, meta, 'small')
     t7_2 = build_combinatorial_union_table(perf_data, meta, 'mid')
     t7_3 = build_combinatorial_union_table(perf_data, meta, 'large')
     t7_4 = build_combinatorial_union_table(perf_data, meta, 'total')
 
+    # Compute raw-to-Stage-4 FP probe suppression percentage for the executive highlight.
     total_raw_fp = sum(perf_data.get(k, {}).get('total', {}).get('FP', 0) for k in perf_data.keys() if k.startswith('1_raw_'))
     match_s4 = sorted(k for k in perf_data.keys() if k.startswith('4_merged_intrasample'))
     if match_s4:
@@ -1198,32 +1292,37 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         stage_4_fp_str = "N/A"
         fp_reduc = "N/A"
 
-    # Paired statistical comparisons (McNemar, Cochran's Q, Page's L) — EMPIRICAL ONLY (AUD-031)
+    # Paired statistical comparisons (McNemar, Cochran's Q, Page's L) — EMPIRICAL ONLY (AUD-031).
     mcnemar_rows = []
     cochran_q_stat = "N/A (not empirically computed)"
     cochran_q_pval = "N/A"
     page_l_stat = "N/A (not empirically computed)"
     page_l_pval = "N/A"
 
+    # Search standard benchmark subdirectories for pre-computed exact paired test results.
     stat_tsv_candidates = [
         os.path.join(results_dir, "benchmarks/pipeline_statistical_comparisons.tsv"),
         os.path.join(results_dir, "pipeline_statistical_comparisons.tsv"),
     ]
     found_stat_tsv = next((cand for cand in stat_tsv_candidates if os.path.exists(cand) and os.path.getsize(cand) > 0), None)
 
+    # Parse exact paired statistical tests when pipeline_statistical_comparisons.tsv exists.
     if found_stat_tsv:
         try:
             stat_df = pd.read_csv(found_stat_tsv, sep='\t')
             for _, r in stat_df.iterrows():
                 test = str(r.get('test_name', ''))
+                # Populate Cochran's Q omnibus heterogeneity statistic and p-value.
                 if 'Cochran' in test:
                     cochran_q_stat = f"{float(r['test_statistic']):.3f}" if pd.notna(r.get('test_statistic')) else cochran_q_stat
                     cochran_q_pval = f"{float(r['p_value']):.2e}" if pd.notna(r.get('p_value')) else cochran_q_pval
+                # Populate Page's L monotonic trend test statistic and p-value.
                 elif 'Page' in test:
                     page_l_stat = f"{float(r['test_statistic']):.3f}" if pd.notna(r.get('test_statistic')) else page_l_stat
                     if pd.notna(r.get('p_value')):
                         pv = float(r['p_value'])
                         page_l_pval = f"{pv:.4f}" if pv >= 1e-4 else f"{pv:.2e}"
+                # Populate pairwise continuity-corrected McNemar rows with discordant counts and OR CIs.
                 elif 'McNemar' in test:
                     ga, gb = str(r.get('group_a', '')), str(r.get('group_b', ''))
                     b_disp = str(int(r['discordant_b'])) if pd.notna(r.get('discordant_b')) else '-'
@@ -1238,6 +1337,7 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         except Exception as e:
             sys.stderr.write(f"Warning: could not parse {found_stat_tsv}: {e}\n")
 
+    # Emit an explicit notice rather than approximating McNemar from marginal totals.
     if not mcnemar_rows:
         mcnemar_rows.append(
             "| *Not empirically computed* | - | - | - | - | - | "
@@ -1245,13 +1345,14 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
             "marginal-TP McNemar/Cochran approximations are disabled |"
         )
 
+    # Assemble the final pairwise McNemar Markdown table.
     table_3_header = [
         "| Caller Comparison ($C_1$ vs $C_2$) | Discordant $b$ ($C_1^+ C_2^-$) | Discordant $c$ ($C_1^- C_2^+$) | McNemar $\\chi^2$ | $p$-value | Odds Ratio (95% CI) | Statistical Significance |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |"
     ]
     table_3_str = "\n".join(table_3_header + mcnemar_rows)
 
-    # CatBoost & Bootstrap (scale 0 to 1) dynamically loaded from empirical model execution ONLY
+    # CatBoost & Bootstrap (scale 0 to 1) dynamically loaded from empirical model execution ONLY.
     catboost_mcc, catboost_f2 = "N/A", "N/A"
     match_s7 = sorted(k for k in perf_data.keys() if 'insilico_validated' in k or 'catboost' in k)
     if match_s7:
@@ -1259,6 +1360,7 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         if _has_empirical_counts(d7):
             catboost_mcc, catboost_f2 = f"{d7['MCC']:.4f}", f"{d7['F2']:.4f}"
 
+    # Initialise bootstrap CI placeholders to N/A so missing files never emit fabricated intervals.
     boot_dict = {
         'Sensitivity': {'mean': 'N/A', 'lower': 'N/A', 'upper': 'N/A', 'se': 'N/A'},
         'Precision': {'mean': 'N/A', 'lower': 'N/A', 'upper': 'N/A', 'se': 'N/A'},
@@ -1267,6 +1369,7 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         'MCC': {'mean': 'N/A', 'lower': 'N/A', 'upper': 'N/A', 'se': 'N/A'},
     }
 
+    # Load empirical CatBoost bootstrap CIs when present on disk (preferring With_CatBoost rows)
     boot_file_candidates = [
         os.path.join(results_dir, "catboost_prediction/predicted_vcfs/catboost_bootstrap_metrics.tsv"),
         os.path.join(results_dir, "catboost_prediction/catboost_bootstrap_metrics.tsv"),
@@ -1300,6 +1403,7 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         except Exception:
             pass
 
+    # Format cohort metadata scalars and substitute all performance template placeholders
     target_probes_fmt = (
         f"{meta['target_probes']:,}" if isinstance(meta.get('target_probes'), int) and meta['target_probes'] > 0
         else "N/A"
@@ -1313,7 +1417,9 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         else "N/A"
     )
 
+    # Build complete placeholder map covering cohort metadata, top baselines, tables, stats, and bootstrap CIs.
     replacements = {
+        # Run metadata, capture probe totals, and benchmark truthset denominators.
         '{{RUN_NAME}}': meta.get('run_name', 'Benchmark_Suite'),
         '{{EVAL_REGIME}}': meta.get('eval_regime', 'Pipeline Evaluation Cohort'),
         '{{TARGET_BED}}': meta.get('target_bed_name', 'Unspecified Target BED'),
@@ -1322,6 +1428,7 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         '{{TRUTHSET_VARIANTS_COUNT}}': truth_variants_fmt,
         '{{TRUTHSET_PROBES_COUNT}}': truth_probes_fmt,
         '{{TIMESTAMP}}': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        # Top Stage 1 single-caller baseline metrics for Total CNVs.
         '{{TOP_CALLER_NAME}}': top_s1_total[0],
         '{{TOP_CALLER_F2}}': f"{top_s1_total[1]:.4f}",
         '{{TOP_CALLER_SENSITIVITY}}': f"{top_s1_total[2]:.4f}",
@@ -1329,6 +1436,7 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         '{{TOP_CALLER_SPECIFICITY}}': f"{top_s1_total[4]:.4f}",
         '{{TOP_CALLER_FPR}}': f"{top_s1_total[5]:.4f}",
         '{{TOP_CALLER_FNR}}': f"{top_s1_total[6]:.4f}",
+        # Top Stage 1 single-caller baseline metrics for Small (<10 kb) CNVs.
         '{{TOP_SMALL_CALLER}}': top_s1_small[0],
         '{{TOP_SMALL_F2}}': f"{top_s1_small[1]:.4f}",
         '{{TOP_SMALL_SENSITIVITY}}': f"{top_s1_small[2]:.4f}",
@@ -1336,6 +1444,7 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         '{{TOP_SMALL_SPECIFICITY}}': f"{top_s1_small[4]:.4f}",
         '{{TOP_SMALL_FPR}}': f"{top_s1_small[5]:.4f}",
         '{{TOP_SMALL_FNR}}': f"{top_s1_small[6]:.4f}",
+        # Top Stage 1 single-caller baseline metrics for Mid-Size (10-100 kb) CNVs.
         '{{TOP_MID_CALLER}}': top_s1_mid[0],
         '{{TOP_MID_F2}}': f"{top_s1_mid[1]:.4f}",
         '{{TOP_MID_SENSITIVITY}}': f"{top_s1_mid[2]:.4f}",
@@ -1343,6 +1452,7 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         '{{TOP_MID_SPECIFICITY}}': f"{top_s1_mid[4]:.4f}",
         '{{TOP_MID_FPR}}': f"{top_s1_mid[5]:.4f}",
         '{{TOP_MID_FNR}}': f"{top_s1_mid[6]:.4f}",
+        # Top Stage 1 single-caller baseline metrics for Large (>=100 kb) CNVs.
         '{{TOP_LARGE_CALLER}}': top_s1_large[0],
         '{{TOP_LARGE_F2}}': f"{top_s1_large[1]:.4f}",
         '{{TOP_LARGE_SENSITIVITY}}': f"{top_s1_large[2]:.4f}",
@@ -1350,11 +1460,13 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         '{{TOP_LARGE_SPECIFICITY}}': f"{top_s1_large[4]:.4f}",
         '{{TOP_LARGE_FPR}}': f"{top_s1_large[5]:.4f}",
         '{{TOP_LARGE_FNR}}': f"{top_s1_large[6]:.4f}",
+        # Headline FP probe suppression and CatBoost ML scores.
         '{{STAGE_1_FP_PROBES}}': f"{total_raw_fp:,}",
         '{{STAGE_4_FP_PROBES}}': stage_4_fp_str,
         '{{CONSENSUS_FP_REDUCTION}}': str(fp_reduc),
         '{{CATBOOST_MCC}}': catboost_mcc,
         '{{CATBOOST_F2}}': catboost_f2,
+        # Stage 1 (raw), Stage 2 (filtered), and Stage 3 (normalised) per-caller tables across 4 sizes.
         '{{TABLE_1_1_STAGE_1_SMALL_CALLERS}}': t1_1,
         '{{TABLE_1_2_STAGE_1_MID_CALLERS}}': t1_2,
         '{{TABLE_1_3_STAGE_1_LARGE_CALLERS}}': t1_3,
@@ -1367,6 +1479,7 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         '{{TABLE_3_2_STAGE_3_MID_CALLERS}}': t3_2,
         '{{TABLE_3_3_STAGE_3_LARGE_CALLERS}}': t3_3,
         '{{TABLE_3_4_STAGE_3_TOTAL_CALLERS}}': t3_4,
+        # Stage progression, concordance sweep, and combinatorial intersection/union tables.
         '{{TABLE_4_1_SMALL_STAGE_PROGRESSION}}': t4_1,
         '{{TABLE_4_2_MID_STAGE_PROGRESSION}}': t4_2,
         '{{TABLE_4_3_LARGE_STAGE_PROGRESSION}}': t4_3,
@@ -1383,11 +1496,13 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         '{{TABLE_7_2_UNIONS_MID}}': t7_2,
         '{{TABLE_7_3_UNIONS_LARGE}}': t7_3,
         '{{TABLE_7_4_UNIONS_TOTAL}}': t7_4,
+        # Paired hypothesis test outputs (McNemar, Cochran's Q, Page's L).
         '{{TABLE_8_MCNEMAR_PAIRWISE}}': table_3_str,
         '{{COCHRAN_Q_STAT}}': str(cochran_q_stat),
         '{{COCHRAN_Q_PVAL}}': str(cochran_q_pval),
         '{{PAGE_L_STAT}}': str(page_l_stat),
         '{{PAGE_L_PVAL}}': str(page_l_pval),
+        # Empirical bootstrap 95% confidence intervals for Sensitivity, Precision, Specificity, F2, MCC.
         '{{BOOT_SENS_MEAN}}': boot_dict['Sensitivity']['mean'],
         '{{BOOT_SENS_LOWER}}': boot_dict['Sensitivity']['lower'],
         '{{BOOT_SENS_UPPER}}': boot_dict['Sensitivity']['upper'],
@@ -1410,6 +1525,7 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
         '{{BOOT_MCC_SE}}': boot_dict['MCC']['se'],
     }
 
+    # Substitute all placeholders into the Markdown template and write the output file.
     for k, v in replacements.items():
         content = content.replace(k, str(v))
 
@@ -1419,12 +1535,14 @@ def render_performance_report(results_dir, template_path, output_path, meta, per
 
 
 def main():
+    """CLI entrypoint collecting empirical quality/performance summaries and rendering all Markdown reports."""
     args = parse_args()
     results_dir = os.path.abspath(args.results_dir)
     outdir = os.path.abspath(args.output_dir) if args.output_dir else results_dir
     staged_dir = os.path.abspath(args.staged_dir) if args.staged_dir else None
     os.makedirs(outdir, exist_ok=True)
 
+    # Resolve default report templates relative to the repository root
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     q_template = args.quality_template or os.path.join(project_root, "templates/quality_metric_report_template.md")
     p_template = args.performance_template or os.path.join(project_root, "templates/performance_metric_report_template.md")
@@ -1442,6 +1560,7 @@ def main():
             if base not in perf_file_map:
                 perf_file_map[base] = pf
 
+    # Parse discovered performance files in natural numeric stage order
     perf_data = {}
     for base in sorted(perf_file_map.keys(), key=natural_stage_sort_key):
         perf_data[base] = parse_performance_file(perf_file_map[base])
@@ -1464,6 +1583,7 @@ def main():
             except Exception:
                 pass
 
+    # Fall back to parsing individual *_quality_summary.txt files when no compiled TSV exists
     if not stages_data:
         qual_globs = []
         if staged_dir and os.path.isdir(staged_dir):
@@ -1486,6 +1606,7 @@ def main():
     elif 'mosdepth' in results_dir.lower():
         target_bed_name = 'Mosdepth Consensus BED'
 
+    # Infer evaluated cohort sample count from per-sample outputs when not explicitly provided
     sample_count = None
     cov_beds = (
         sorted(glob.glob(os.path.join(results_dir, "out_COVERAGE/*.coverage.bed")))
@@ -1514,6 +1635,7 @@ def main():
         if calc_evals > 0 and calc_evals % (2 * sample_count) == 0:
             target_probes = calc_evals // (2 * sample_count)
 
+    # Label the evaluation regime clearly according to QC-gating directory tags
     if sample_count is not None:
         cohort_regime = (
             f"Certified QC-Passed Cohort (N={sample_count})"
@@ -1523,6 +1645,7 @@ def main():
     else:
         cohort_regime = "Evaluated Pipeline Cohort"
 
+    # Extract truthset variant and probe counts strictly from supplied BED and empirical confusion totals
     truth_variants = None
     truth_probes = None
     truthset_name = os.path.basename(args.truth_bed) if args.truth_bed else 'Benchmark Truthset BED'
@@ -1535,6 +1658,7 @@ def main():
         if (tot['TP'] + tot['FN']) > 0:
             truth_probes = tot['TP'] + tot['FN']
 
+    # Assemble shared run metadata passed into all master and per-stage report renderers.
     run_name = args.run_name or os.path.basename(results_dir)
     meta = {
         'run_name': run_name,
@@ -1549,7 +1673,7 @@ def main():
         'truth_probes': truth_probes,
     }
 
-    # 1. Render Master Comprehensive Reports
+    # 1. Render Master Comprehensive Quality & Performance Reports when templates exist.
     q_out = os.path.join(outdir, "quality_metrics_comprehensive_report.md")
     p_out = os.path.join(outdir, "performance_metrics_comprehensive_report.md")
 
@@ -1558,12 +1682,13 @@ def main():
     if os.path.exists(p_template):
         render_performance_report(results_dir, p_template, p_out, meta, perf_data)
 
-    # 2. Render Incremental Per-Stage Reports
+    # 2. Render Incremental Per-Stage Reports under stage_specific_reports/.
     stage_reports_dir = os.path.join(outdir, "stage_specific_reports")
     os.makedirs(stage_reports_dir, exist_ok=True)
     render_stage_specific_reports(results_dir, stage_reports_dir, stages_data, perf_data, meta)
     print(f"Successfully generated incremental stage-specific reports in: {stage_reports_dir}")
 
 
+# Invoke CLI entrypoint when executed directly.
 if __name__ == '__main__':
     main()

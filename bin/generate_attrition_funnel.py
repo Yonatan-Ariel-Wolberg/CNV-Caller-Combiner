@@ -22,6 +22,7 @@ import gzip
 import os
 import re
 import sys
+# Use non-interactive Agg backend so PNG generation works cleanly on headless HPC nodes
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -30,11 +31,14 @@ import numpy as np
 
 def count_vcf_records(filepath):
     """Count non-header variant records in a VCF or VCF.GZ file."""
+    # Bail out cleanly with zero when the target path is unset or missing on disk.
     if not filepath or not os.path.exists(filepath):
         return 0
     count = 0
+    # Transparently handle both gzipped and uncompressed VCF inputs.
     opener = gzip.open if filepath.endswith(".gz") else open
     try:
+        # Count every non-empty data record below the '#' VCF header lines.
         with opener(filepath, "rt", encoding="utf-8", errors="replace") as f:
             for line in f:
                 if not line.startswith("#") and line.strip():
@@ -47,15 +51,18 @@ def count_vcf_records(filepath):
 
 def count_tsv_records(filepath, header_prefix="#"):
     """Count non-header rows in a TSV/BED/CSV file."""
+    # Return zero cleanly when the candidate file is absent.
     if not filepath or not os.path.exists(filepath):
         return 0
     count = 0
     opener = gzip.open if filepath.endswith(".gz") else open
     try:
+        # Tally non-blank lines excluding any commented header prefix.
         with opener(filepath, "rt", encoding="utf-8", errors="replace") as f:
             for line in f:
                 if line.strip() and (not header_prefix or not line.startswith(header_prefix)):
                     count += 1
+        # Subtract one column header line when the file uses an unprefixed header row.
         if count > 0 and not header_prefix:
             count -= 1
     except Exception as e:
@@ -66,12 +73,14 @@ def count_tsv_records(filepath, header_prefix="#"):
 
 def count_csv_data_rows(filepath):
     """Count non-header data rows in a CSV file cleanly closing the handle."""
+    # Return zero when no CSV report exists at filepath.
     if not filepath or not os.path.exists(filepath):
         return 0
     opener = gzip.open if filepath.endswith(".gz") else open
     try:
         with opener(filepath, "rt", encoding="utf-8", errors="replace") as fh:
             total = sum(1 for line in fh if line.strip())
+        # Exclude the single CSV header row while clamping at zero.
         return max(0, total - 1)
     except Exception as e:
         sys.stderr.write(f"Warning: Failed reading CSV {filepath}: {e}\n")
@@ -86,12 +95,14 @@ def parse_staged_quality_summaries(eval_dir):
     counts = {}
     if not eval_dir or not os.path.isdir(eval_dir):
         return counts
+    # Read the canonical "Total CNV Calls:" line from each staged stage-summary report.
     for path in sorted(glob.glob(os.path.join(eval_dir, "*_quality_summary.txt"))):
         stage_name = os.path.basename(path).replace("_quality_summary.txt", "")
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     s = line.strip()
+                    # Match either modern 'Total CNV Calls:' or legacy 'Total CNVs:' lines.
                     if s.startswith("Total CNV Calls:") or s.startswith("Total CNVs:"):
                         val_str = s.split(":", 1)[1].replace(",", "").strip()
                         if val_str.isdigit():
@@ -103,6 +114,8 @@ def parse_staged_quality_summaries(eval_dir):
 
 
 def _sum_prefix(staged_counts, prefix):
+    """Sum all staged stage-summary counts matching prefix, or return None if none match."""
+    # Distinguish missing prefixes (None) from genuinely empty zero-call stages (0).
     matches = [v for k, v in staged_counts.items() if k.startswith(prefix)]
     return sum(matches) if matches else None
 
@@ -113,14 +126,17 @@ def _detect_pathway(rdir, staged_counts, requested_pathway="auto"):
     Defaults to Pathway B (the current Nextflow workflow default) unless Pathway A
     stage labels (7_af_* or 8_insilico_*) are detected.
     """
+    # Respect an explicit CLI override before inspecting staged filenames on disk.
     if requested_pathway in ("A", "B"):
         return requested_pathway
+    # Gather stage key names from both staged quality summaries and published directories.
     keys = set(staged_counts.keys())
     if rdir and os.path.isdir(rdir):
         for p in sorted(glob.glob(os.path.join(rdir, "evaluate-results/comparative/*_callset.bed"))):
             keys.add(os.path.basename(p))
         for p in sorted(glob.glob(os.path.join(rdir, "callset_quality_assessments/*"))):
             keys.add(os.path.basename(p))
+    # Stage prefixes 7_af_* / 8_insilico_* uniquely identify legacy Pathway A ordering.
     if any(k.startswith("7_af_") or k.startswith("8_insilico_") for k in keys):
         return "A"
     return "B"
@@ -132,11 +148,12 @@ def derive_empirical_stage_counts(rdir, args):
     (--eval-dir) and/or the results directory (--results-dir).
     Never reuses stale self-output attrition_funnel_table.md files (AUD-086).
     """
+    # Load staged quality summaries first so containerised runs need no host filesystem paths
     staged_counts = parse_staged_quality_summaries(args.eval_dir)
     has_rdir = bool(rdir and os.path.isdir(rdir))
     pathway = _detect_pathway(rdir, staged_counts, args.pathway)
 
-    # Stage 1: Raw Multi-Caller Discovery
+    # Stage 1: Raw Multi-Caller Discovery (CLI override -> staged summary -> comparative BED -> raw VCFs)
     if args.raw_count is not None:
         raw_c = args.raw_count
     else:
@@ -148,6 +165,7 @@ def derive_empirical_stage_counts(rdir, args):
             if comp_beds:
                 raw_c = sum(count_tsv_records(b, header_prefix="#") for b in comp_beds)
             else:
+                # Fall back to scanning raw per-caller VCF outputs when comparative BEDs are absent.
                 raw_vcfs = sorted(set(glob.glob(os.path.join(rdir, "out_*/*.vcf*"))))
                 raw_c = sum(
                     count_vcf_records(f) for f in raw_vcfs
@@ -156,7 +174,7 @@ def derive_empirical_stage_counts(rdir, args):
         else:
             raw_c = 0
 
-    # Stage 2: Quality Score Filtering & Normalisation Gate
+    # Stage 2: Quality Score Filtering & Normalisation Gate.
     if args.filtered_count is not None:
         filt_c = args.filtered_count
     else:
@@ -168,6 +186,7 @@ def derive_empirical_stage_counts(rdir, args):
             if comp_beds:
                 filt_c = sum(count_tsv_records(b, header_prefix="#") for b in comp_beds)
             else:
+                # Aggregate filtered per-caller VCFs or BEDs while excluding tabix/text sidecars.
                 filt_files = sorted(set(
                     glob.glob(os.path.join(rdir, "*_full/filtered_vcfs/*.vcf*"))
                     + glob.glob(os.path.join(rdir, "callset_quality_assessments/2_quality_filtered_*/*.bed"))
@@ -180,7 +199,7 @@ def derive_empirical_stage_counts(rdir, args):
         else:
             filt_c = 0
 
-    # Stage 3: Intra-Sample Multi-Caller Merging
+    # Stage 3: Intra-Sample Multi-Caller Merging (Truvari or SURVIVOR consensus).
     if args.intramerged_count is not None:
         intra_c = args.intramerged_count
     else:
@@ -192,6 +211,7 @@ def derive_empirical_stage_counts(rdir, args):
             if comp_beds:
                 intra_c = sum(count_tsv_records(b, header_prefix="#") for b in comp_beds)
             else:
+                # Search both modern and legacy intra-sample merged VCF naming conventions.
                 intra_files = (
                     sorted(glob.glob(os.path.join(rdir, "out_TRUVARI/*/*.intra-sample-merged*.vcf.gz")))
                     or sorted(glob.glob(os.path.join(rdir, "out_SURVIVOR/*/*.intra-sample-merged*.vcf.gz")))
@@ -200,12 +220,13 @@ def derive_empirical_stage_counts(rdir, args):
                     or sorted(glob.glob(os.path.join(rdir, "out_TRUVARI/*/*.vcf*")))
                     or sorted(glob.glob(os.path.join(rdir, "out_SURVIVOR/*/*.vcf*")))
                 )
+                # Exclude cohort-level VCFs and index sidecars from per-sample counts.
                 intra_files = [f for f in sorted(set(intra_files)) if not f.endswith((".tbi", ".csi")) and "cohort" not in f]
                 intra_c = sum(count_vcf_records(f) for f in intra_files)
         else:
             intra_c = 0
 
-    # Stage 4: Breakpoint Refinement
+    # Stage 4: Breakpoint Refinement (invariant count pass-through when refinement is skipped).
     ref_executed = False
     if args.refined_count is not None:
         ref_c = args.refined_count
@@ -221,6 +242,7 @@ def derive_empirical_stage_counts(rdir, args):
                 ref_c = sum(count_tsv_records(b, header_prefix="#") for b in comp_beds)
                 ref_executed = True
             else:
+                # Locate breakpoint-refined VCF outputs; otherwise carry intra_c forward cleanly.
                 ref_files = (
                     sorted(glob.glob(os.path.join(rdir, "consensus_refined/*.breakpoint-refined*.vcf.gz")))
                     or sorted(glob.glob(os.path.join(rdir, "consensus_refined/*.refined.vcf.gz")))
@@ -235,7 +257,7 @@ def derive_empirical_stage_counts(rdir, args):
         else:
             ref_c = intra_c
 
-    # Stage 5: Inter-Sample Cohort Union
+    # Stage 5: Inter-Sample Cohort Union across all samples in the batch.
     if args.cohort_count is not None:
         coh_c = args.cohort_count
     else:
@@ -247,6 +269,7 @@ def derive_empirical_stage_counts(rdir, args):
             if comp_beds:
                 coh_c = count_tsv_records(comp_beds[0], header_prefix="#")
             else:
+                # Check canonical lineage-named cohort VCF before legacy cohort filenames.
                 coh_candidates = [
                     os.path.join(rdir, "consensus_cohort", "cohort.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"),
                     os.path.join(rdir, "consensus_cohort", "cohort.cnv.vcf.gz"),
@@ -257,10 +280,11 @@ def derive_empirical_stage_counts(rdir, args):
         else:
             coh_c = 0
 
-    # Internal Cohort AF Filtering (<1%)
+    # Stage 6/7 (pathway-dependent): Internal Cohort AF Filtering (<1%)
     if args.af_count is not None:
         af_c = args.af_count
     else:
+        # Probe the pathway-appropriate stage prefix first, then fall back to the alternate numbering
         af_staged = _sum_prefix(staged_counts, "7_af_") if pathway == "A" else _sum_prefix(staged_counts, "8_af_")
         if af_staged is None:
             af_staged = _sum_prefix(staged_counts, "8_af_") if pathway == "A" else _sum_prefix(staged_counts, "7_af_")
@@ -271,6 +295,7 @@ def derive_empirical_stage_counts(rdir, args):
             if comp_beds:
                 af_c = count_tsv_records(comp_beds[0], header_prefix="#")
             else:
+                # Prefer rare-CNV CSV reports when present; otherwise count records in rare-filtered VCFs
                 af_csv_candidates = [
                     os.path.join(rdir, "consensus_cohort", "Cohort_Rare_CNVs.csv"),
                     os.path.join(rdir, "consensus_cohort", "DDD_Cohort_Rare_CNVs.csv"),
@@ -308,6 +333,7 @@ def derive_empirical_stage_counts(rdir, args):
                 ml_c = count_tsv_records(comp_beds[0], header_prefix="#")
                 ml_executed = True
             else:
+                # Try parsing CatBoost prediction summary text before scanning predicted VCF files
                 pred_summary_candidates = [
                     os.path.join(rdir, "catboost_prediction", "predicted_vcfs", "catboost_prediction_summary.txt"),
                     os.path.join(rdir, "catboost_prediction", "catboost_prediction_summary.txt"),
@@ -354,6 +380,7 @@ def derive_empirical_stage_counts(rdir, args):
             if not f.endswith((".tbi", ".csi"))
         ]
 
+    # Resolve ACMG 4/5 count in strict priority order, falling back to full annotated count if unstratified
     if args.acmg_count is not None:
         acmg_c = args.acmg_count
     else:
@@ -400,6 +427,7 @@ def derive_empirical_stage_counts(rdir, args):
         else:
             acmg_c = 0
 
+    # Prepare honest labels distinguishing executed stages from skipped pass-through stages
     ref_desc = (
         "Base-pair junctions via SvABA (100% calls retained)"
         if ref_executed
@@ -421,6 +449,7 @@ def derive_empirical_stage_counts(rdir, args):
         else "Skipped (pass-through; skip_ml_training=true, 100% retained)"
     )
 
+    # Assemble ordered 8-stage funnel descriptors matching the detected Pathway A or B order
     stage_counts = [
         ("1. Raw Multi-Caller Discovery", int(raw_c), "Multi-caller parallel baseline", "#64748b"),
         ("2. Quality Score Normalization Gate", int(filt_c), "Universal scale [0–1000] & quality filters", "#3b82f6"),
@@ -439,6 +468,7 @@ def derive_empirical_stage_counts(rdir, args):
     else:
         stage_counts.append(("8. Clinical Annotation (All Classes)", int(acmg_c), "AnnotSV / ClassifyCNV annotated rare CNVs (ACMG VCF stratification skipped)", "#10b981"))
 
+    # Sanity-check every derived stage count is non-negative
     for name, cnt, _, _ in stage_counts:
         assert cnt >= 0, f"QA Validation Error: Count for stage {name} must be >= 0, got {cnt}"
 
@@ -446,6 +476,8 @@ def derive_empirical_stage_counts(rdir, args):
 
 
 def main():
+    """CLI entrypoint that computes 8-stage attrition counts and renders Markdown + PNG outputs."""
+    # Parse CLI arguments including optional manual stage-count overrides for testing
     parser = argparse.ArgumentParser(description="Generate Variant Attrition Funnel across CNV-Caller-Combiner stages.")
     parser.add_argument("--results-dir", default=".", help="Nextflow pipeline output directory.")
     parser.add_argument("--eval-dir", default=None, help="Optional directory containing staged *_quality_summary.txt reports.")
@@ -461,6 +493,7 @@ def main():
     parser.add_argument("--acmg-count", type=int, default=None, help="Explicit ACMG Class 4/5 count override.")
     args = parser.parse_args()
 
+    # Ensure at least one valid empirical input directory exists before querying counts
     rdir = os.path.abspath(args.results_dir) if args.results_dir else None
     has_rdir = bool(rdir and os.path.exists(rdir))
     has_eval = bool(args.eval_dir and os.path.exists(args.eval_dir))
@@ -468,10 +501,11 @@ def main():
         sys.stderr.write(f"Error: Neither results directory ({rdir}) nor eval directory ({args.eval_dir}) exists.\n")
         sys.exit(1)
 
+    # Compute empirical counts across all 8 stages and anchor cumulative retention to Stage 1.
     stages = derive_empirical_stage_counts(rdir, args)
     raw_c = stages[0][1]
 
-    # Build Markdown Table
+    # Build Markdown attrition summary table with step-wise attrition and cumulative retention.
     md_lines = [
         "# Variant Attrition Funnel: Discovery to Clinical Diagnostic Yield",
         "",
@@ -479,6 +513,7 @@ def main():
         "| :--- | :---: | :---: | :---: | :--- |",
     ]
 
+    # Walk each stage sequentially to compute step reduction and cumulative percentage vs raw.
     prev_c = raw_c
     for name, cnt, desc, _ in stages:
         step_attr = ((prev_c - cnt) / float(prev_c) * 100.0) if prev_c > 0 and cnt < prev_c else 0.0
@@ -487,6 +522,7 @@ def main():
         md_lines.append(f"| **{name}** | **{cnt:,}** | `{attr_str}` | `{ret_raw:.2f}%` | {desc} |")
         prev_c = cnt
 
+    # Persist Markdown table to disk and print to stdout for process log visibility.
     md_text = "\n".join(md_lines)
     out_table_path = f"{args.output_prefix}_table.md"
     os.makedirs(os.path.dirname(os.path.abspath(out_table_path)), exist_ok=True)
@@ -495,20 +531,23 @@ def main():
 
     print(md_text)
 
-    # Matplotlib Visualization
+    # Render log-scaled horizontal bar funnel figure at 300 DPI (reversed so Stage 1 sits at top).
     fig, ax = plt.subplots(figsize=(10, 6), dpi=300)
     names = [s[0] for s in stages][::-1]
     counts = [s[1] for s in stages][::-1]
     colors = [s[3] for s in stages][::-1]
     y_pos = np.arange(len(names))
 
+    # Clamp zero counts to 0.5 for log-axis plotting while preserving exact 0 text labels.
     plot_counts = [max(0.5, c) for c in counts]
     bars = ax.barh(y_pos, plot_counts, color=colors, height=0.62, edgecolor='#1e293b', linewidth=0.8, log=True)
+    # Apply readable axis labels and publication title typography.
     ax.set_yticks(y_pos)
     ax.set_yticklabels(names, fontsize=8.8, fontweight='bold', color='#1e293b')
     ax.set_xlabel("Variant Candidate Count (Log Scale)", fontsize=9.5, fontweight='bold', color='#1e293b', labelpad=8)
     ax.set_title("Variant Attrition Funnel: From Discovery to Clinical Translation", fontsize=11.5, fontweight='bold', color='#0f766e', pad=12)
 
+    # Annotate each horizontal bar with its exact variant count and retention percentage vs raw.
     for idx, bar in enumerate(bars):
         w = bar.get_width()
         cnt = counts[idx]
@@ -525,6 +564,7 @@ def main():
             color='#334155',
         )
 
+    # Style axes cleanly and save the finished PNG figure, releasing Matplotlib memory afterwards.
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
     ax.grid(axis='x', linestyle=':', alpha=0.5)
@@ -536,5 +576,6 @@ def main():
     print(f"Saved Attrition Funnel Markdown at: {out_table_path}")
 
 
+# Execute CLI entrypoint when run directly.
 if __name__ == "__main__":
     main()

@@ -21,6 +21,7 @@ import sys
 import tempfile
 import pandas as pd
 
+# Allow only filename-safe sample identifiers starting with an alphanumeric character.
 _SAFE_SAMPLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -29,6 +30,7 @@ def _validate_sample_id(sample_id):
     if sample_id is None:
         raise ValueError("Invalid --sample-id: cannot be None.")
     sid = str(sample_id).strip()
+    # Reject directory traversal tokens, separators, NUL bytes, and leading dashes.
     if (
         not sid
         or sid in (".", "..")
@@ -59,10 +61,12 @@ CURATED_NEURO_GENES = {
     "HP:0000729": ["CREBBP", "EP300", "EHMT1", "KMT2A", "KAT6A", "SETD5", "KANSL1"],
 }
 
+# Standardised column ordering shared by Phen2Gene CLI and offline fallback outputs.
 OUTPUT_COLS = ["Gene_name", "Phen2Gene_Score", "Rank", "Matched_HPO_Terms", "Scoring_Source"]
 
 
 def parse_args():
+    """Parse CLI arguments for single-sample or manifest-driven Phen2Gene execution."""
     parser = argparse.ArgumentParser(description="Generate patient-specific Phen2Gene priority weights.")
     parser.add_argument("--manifest", help="Two-column manifest file (sample_id, hpo_terms).")
     parser.add_argument("--sample-id", help="Single sample ID.")
@@ -78,9 +82,11 @@ def normalize_hpo_terms(hpo_str):
     """Split, uppercase, validate HP: prefix, and deduplicate HPO IDs preserving order."""
     if hpo_str is None:
         return []
+    # Tokenise across all common clinical manifest delimiters (semicolon, comma, pipe, whitespace).
     raw_terms = [str(hpo_str)]
     for d in (";", ",", "|", " ", "\t"):
         raw_terms = [item for sub in (x.split(d) for x in raw_terms) for item in sub]
+    # Keep only valid HP:-prefixed identifiers in first-seen order without duplicates.
     seen = set()
     clean = []
     for t in raw_terms:
@@ -98,6 +104,7 @@ def prioritize_genes_offline(hpo_list):
     gene_scores = {}
     gene_matched_hpos = {}
 
+    # Count how many supplied neurodevelopmental HPO terms map to each curated gene.
     for term in hpo_list:
         clean_term = term.strip().upper()
         if not clean_term:
@@ -107,6 +114,7 @@ def prioritize_genes_offline(hpo_list):
             gene_scores[gene] = gene_scores.get(gene, 0.0) + 1.0
             gene_matched_hpos.setdefault(gene, []).append(clean_term)
 
+    # Rescale overlap counts linearly into [0.40, 0.99] so downstream score thresholds remain calibrated.
     records = []
     if gene_scores:
         max_s = max(gene_scores.values())
@@ -119,10 +127,12 @@ def prioritize_genes_offline(hpo_list):
                 "Scoring_Source": "Offline_Curated_Fallback_10_HPO",
             })
 
+    # Return an empty schema-preserving DataFrame when no curated HPO terms matched.
     df = pd.DataFrame(records)
     if df.empty:
         df = pd.DataFrame(columns=OUTPUT_COLS)
     else:
+        # Sort deterministically by score descending, then gene symbol ascending, and assign 1-based ranks.
         df = df.sort_values(by=["Phen2Gene_Score", "Gene_name"], ascending=[False, True]).reset_index(drop=True)
         df["Rank"] = df.index + 1
         df = df[OUTPUT_COLS]
@@ -131,6 +141,8 @@ def prioritize_genes_offline(hpo_list):
 
 
 def run_sample_p2g(sample_id, hpo_str, outdir, p2g_kb=None, strict_cli=False):
+    """Generate Phen2Gene gene weights for one sample using the CLI or guarded offline fallback."""
+    # Sanitise sample_id and verify resolved output paths stay strictly within outdir.
     sample_id = _validate_sample_id(sample_id)
     os.makedirs(outdir, exist_ok=True)
     real_outdir = os.path.realpath(outdir)
@@ -139,31 +151,44 @@ def run_sample_p2g(sample_id, hpo_str, outdir, p2g_kb=None, strict_cli=False):
         raise ValueError(f"Invalid --sample-id {sample_id!r}: resolved path escapes output directory.")
     hpo_list = normalize_hpo_terms(hpo_str)
 
+    # Emit an empty header-only TSV when a sample has no valid HPO terms so downstream merges succeed.
     if not hpo_list:
         print(f"[WARNING] No valid HPO terms for sample {sample_id}. Creating empty gene weights.")
         pd.DataFrame(columns=OUTPUT_COLS).to_csv(out_tsv, sep="\t", index=False)
         return out_tsv
 
+    # Prefer phen2gene on PATH, falling back to container-installed phen2gene.py locations.
     p2g_bin = shutil.which("phen2gene")
-    if p2g_bin:
+    p2g_py = None
+    if not p2g_bin:
+        for cand in (
+            "/opt/Phen2Gene/phen2gene.py",
+            os.path.join(os.environ.get("PHEN2GENE_HOME", ""), "phen2gene.py") if os.environ.get("PHEN2GENE_HOME") else None,
+        ):
+            if cand and os.path.isfile(cand):
+                p2g_py = cand
+                break
+    if p2g_bin or p2g_py:
+        # Isolate per-sample Phen2Gene scratch files in a dedicated subdirectory within outdir.
         p2g_out_dir = os.path.join(outdir, f"{sample_id}_p2g")
         if os.path.commonpath([real_outdir, os.path.realpath(p2g_out_dir)]) != real_outdir:
             raise ValueError(f"Invalid --sample-id {sample_id!r}: resolved working dir escapes output directory.")
         os.makedirs(p2g_out_dir, exist_ok=True)
-        # Phen2Gene `-f` expects a FILE containing one HPO ID per line, and `-out` specifies output dir
+        # Phen2Gene `-f` expects a FILE containing one HPO ID per line, and `-out` specifies output dir.
         fd, hpo_file = tempfile.mkstemp(prefix=f"{sample_id}_hpo_", suffix=".txt", dir=p2g_out_dir)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write("\n".join(hpo_list) + "\n")
 
-            cmd = [p2g_bin, "-f", hpo_file, "-out", p2g_out_dir]
+            cmd = ([p2g_bin] if p2g_bin else [sys.executable, p2g_py]) + ["-f", hpo_file, "-out", p2g_out_dir]
             run_env = os.environ.copy()
             if p2g_kb:
-                # Phen2Gene `-w` selects weighting model ('sk'|'w'|'u'), NOT the KB path (D3-12).
-                # Supply custom KB path via environment / supported flag without passing it to `-w`.
+                # Phen2Gene `-d` / `--database` sets the custom H2GKB path (NEVER `-w`, which selects weighting model).
+                cmd.extend(["-d", p2g_kb])
                 run_env["PHEN2GENE_KB"] = p2g_kb
                 run_env["PHEN2GENE_LIB"] = p2g_kb
 
+            # Execute Phen2Gene with a bounded timeout so hung runs never stall HPC batch slots.
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180, env=run_env)
             if res.returncode != 0:
                 msg = (
@@ -173,6 +198,7 @@ def run_sample_p2g(sample_id, hpo_str, outdir, p2g_kb=None, strict_cli=False):
                 print(msg, file=sys.stderr)
                 raise RuntimeError(msg)
 
+            # Verify Phen2Gene wrote its expected output file and harmonise its columns to OUTPUT_COLS.
             p2g_output_file = os.path.join(p2g_out_dir, "output_file.associated_gene_list")
             if not os.path.exists(p2g_output_file):
                 raise FileNotFoundError(f"Phen2Gene CLI succeeded but did not create {p2g_output_file}")
@@ -187,12 +213,15 @@ def run_sample_p2g(sample_id, hpo_str, outdir, p2g_kb=None, strict_cli=False):
             print(f"[SUCCESS] Ran Phen2Gene CLI for {sample_id} ({len(p2g_df)} genes ranked).")
             return out_tsv
         finally:
+            # Always clean up the temporary HPO term list even if Phen2Gene fails.
             if os.path.exists(hpo_file):
                 os.remove(hpo_file)
 
+    # Refuse to silently degrade when --strict-cli enforces genuine Phen2Gene execution.
     if strict_cli:
         sys.exit("ERROR: phen2gene executable not found in PATH and --strict-cli is set.")
 
+    # Fall back transparently to the 10-HPO curated dictionary when running offline without CLI.
     print(
         f"[WARNING] phen2gene CLI not found in PATH; falling back to 10-HPO curated dictionary for {sample_id}.",
         file=sys.stderr,
@@ -204,9 +233,11 @@ def run_sample_p2g(sample_id, hpo_str, outdir, p2g_kb=None, strict_cli=False):
 
 
 def detect_manifest_columns(columns):
+    """Identify the sample-ID and HPO-term columns in a manifest table by header name or position."""
     cols = list(columns)
     if len(cols) < 2:
         raise ValueError(f"Manifest must have at least 2 columns (sample_id, hpo_terms), got: {cols}")
+    # Detect the HPO column first so sample-column matching never selects the same column twice.
     hpo_col = next((c for c in cols if any(k in c.lower() for k in ("hpo", "pheno", "term"))), cols[1])
     remaining = [c for c in cols if c != hpo_col]
     sample_col = next((c for c in remaining if any(k in c.lower() for k in ("sample", "patient", "iid", "id"))), remaining[0])
@@ -214,12 +245,15 @@ def detect_manifest_columns(columns):
 
 
 def main():
+    """Run Phen2Gene prioritisation for either a single CLI sample or a multi-sample manifest."""
     args = parse_args()
 
+    # Single-sample mode takes precedence when both --sample-id and --hpo-terms are provided.
     if args.sample_id is not None and args.hpo_terms is not None:
         run_sample_p2g(args.sample_id, args.hpo_terms, args.output_dir, args.p2g_kb, strict_cli=args.strict_cli)
         return
 
+    # Otherwise validate and stream the two-column sample-to-HPO manifest file.
     if not args.manifest or not os.path.exists(args.manifest):
         sys.exit("Error: Must specify either --manifest or both --sample-id and --hpo-terms.")
 
@@ -229,6 +263,7 @@ def main():
         print(f"[WARNING] Manifest {args.manifest} has 0 rows.")
         return
 
+    # Resolve manifest column headers and run Phen2Gene independently for each patient row.
     sample_col, hpo_col = detect_manifest_columns(df_manifest.columns)
     print(f"[INFO] Ingesting manifest {args.manifest} ({len(df_manifest)} samples). Columns: {sample_col}, {hpo_col}")
     for _, row in df_manifest.iterrows():

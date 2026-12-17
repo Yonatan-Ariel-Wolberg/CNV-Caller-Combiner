@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+"""Unit tests for `bin/annotate_intra_merged_vcf.py`.
+
+Verifies that intra-sample merged VCFs (for example from SURVIVOR) are decorated
+with a single normalised sample column and complete caller-provenance FORMAT fields
+(TOOLS, CONCORDANCE, QUAL_NORM, MEAN_QUAL_NORM, BEST_TOOL, and per-caller QS/OQ/OAS).
+"""
+
 import os
 import sys
 import subprocess

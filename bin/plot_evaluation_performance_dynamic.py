@@ -15,12 +15,14 @@
 # Operational notes:
 #   Gracefully handles missing directories or reports by producing a warning placeholder image.
 # =============================================================================
+"""Dynamic ACMG evaluation report parser and 3-panel comparative bar-chart generator."""
 
 import os
 import argparse
 import re
 import pandas as pd
 import matplotlib
+# Select the non-interactive Agg backend so plotting succeeds on headless HPC compute nodes.
 matplotlib.use('Agg') # Headless run
 import matplotlib.pyplot as plt
 
@@ -31,6 +33,7 @@ def parse_args():
     Returns:
         argparse.Namespace: Object containing the parsed arguments.
     """
+    # Define required input directory and output image arguments for CLI invocation.
     parser = argparse.ArgumentParser(description="Parse performance reports dynamically and plot comparison.")
     parser.add_argument('--input-dir', required=True, help="Directory containing subdirectories (e.g. Control/ and Mosdepth/) with report files.")
     parser.add_argument('--output-png', required=True, help="Path to write the comparison plot.")
@@ -47,6 +50,7 @@ def parse_report(report_path):
     Returns:
         dict: Extracted metrics keys paired with float values on scale 0 to 1.
     """
+    # Accumulate parsed numeric metrics keyed by display label for downstream plotting.
     metrics = {}
     with open(report_path, 'r') as f:
         content = f.read()
@@ -59,6 +63,7 @@ def parse_report(report_path):
         fpr_match = re.search(r'False\s*Positive\s*Rate\s*:\s*([0-9\.]+)', content)
         fnr_match = re.search(r'False\s*Negative\s*Rate\s*:\s*([0-9\.]+)', content)
         
+        # Populate only the metrics present in the report so partial files remain plot-safe.
         if sens_match:
             metrics['Sensitivity (Recall)'] = float(sens_match.group(1))
         if prec_match:
@@ -75,6 +80,8 @@ def parse_report(report_path):
     return metrics
 
 def main():
+    """Scan workflow report folders, collate ACMG metrics, and render the 3-panel comparison plot."""
+    # Parse CLI arguments and initialise the tidy record list across workflows and ACMG tiers.
     args = parse_args()
     data = []
     
@@ -85,6 +92,7 @@ def main():
         
     # Walk workflow subfolders deterministically (e.g. Control, Mosdepth)
     for sub in sorted(os.listdir(args.input_dir)):
+        # Skip non-directory entries at the top level of the report root.
         sub_path = os.path.join(args.input_dir, sub)
         if not os.path.isdir(sub_path):
             continue
@@ -93,6 +101,7 @@ def main():
         # Find ACMG performance reports in folder
         for fname in sorted(os.listdir(sub_path)):
             if fname.endswith('_performance_report.txt'):
+                # Extract the ACMG stratum token from standard pipeline report filenames.
                 match = re.search(r'ACMG_?([a-zA-Z0-9_]+)_performance_report\.txt', fname)
                 if not match:
                     continue
@@ -103,6 +112,7 @@ def main():
                 else:
                     acmg_display = f"ACMG {raw_cls.replace('_', ' ').strip()}"
 
+                # Parse all decimal metrics from the report and expand into long-form rows.
                 report_path = os.path.join(sub_path, fname)
                 metrics = parse_report(report_path)
 
@@ -121,11 +131,13 @@ def main():
         ax.text(0.5, 0.5, "No variants called or evaluated\nin the current run context.",
                 ha='center', va='center', fontsize=14, weight='bold', color='gray')
         ax.set_axis_off()
+        # Ensure the parent directory exists before saving the fallback figure.
         os.makedirs(os.path.dirname(os.path.abspath(args.output_png)), exist_ok=True)
         plt.savefig(args.output_png, dpi=300)
         plt.close(fig)
         return
 
+    # Assemble a tidy DataFrame and harmonise whitespace inside ACMG tier labels.
     df = pd.DataFrame(data)
     df['ACMG'] = df['ACMG'].str.replace(r'\s+', ' ', regex=True).str.replace('4 5', '4_5', regex=False)
 
@@ -147,6 +159,7 @@ def main():
         'figure.titlesize': 18
     })
     
+    # Create the three side-by-side subplots covering Recall, Precision, and MCC.
     fig, axes = plt.subplots(1, 3, figsize=(18, 6), sharex=False)
     metrics_list = ["Sensitivity (Recall)", "Precision (PPV)", "MCC"]
     titles = [
@@ -160,6 +173,7 @@ def main():
     workflows_present = df['Workflow'].unique()
     colors_default = ["#4682B4", "#D56C5B", "#2CA02C", "#9467BD", "#8C564B"]
     colors = {}
+    # Assign deterministic brand colours to standard Control/Mosdepth runs and cycle for extras.
     for idx, wf in enumerate(workflows_present):
         if wf == "Control":
             colors[wf] = "#4682B4"
@@ -173,11 +187,13 @@ def main():
         ax = axes[i]
         sub_df = df[df["Metric"] == metric]
         
+        # Render an explicit 'No Data' panel notice if a metric was absent across all runs.
         if sub_df.empty:
             ax.text(0.5, 0.5, 'No Data', ha='center', va='center')
             ax.set_title(titles[i])
             continue
             
+        # Pivot into ACMG rows by workflow columns and enforce clinical priority x-axis ordering.
         pivot_df = sub_df.pivot_table(
             index='ACMG', columns='Workflow', values='Value', aggfunc='mean'
         ).reindex(present_order)
@@ -190,6 +206,7 @@ def main():
             rot=0
         )
         
+        # Apply publication axis labels, bounded [0, 1.05] limits for proportions, and gridlines.
         ax.set_title(titles[i], fontweight="bold", pad=15)
         ax.set_xlabel("ACMG Clinical Prioritization Class", fontweight="bold", labelpad=10)
         ax.set_ylabel(ylabels[i], fontweight="bold", labelpad=10)
@@ -202,11 +219,13 @@ def main():
         for container in ax.containers:
             ax.bar_label(container, fmt="%.4f", label_type='edge', padding=4, fontsize=9, weight="semibold")
             
+    # Finalise layout, create output directories if needed, and save a 300 DPI PNG artefact.
     plt.tight_layout()
     os.makedirs(os.path.dirname(os.path.abspath(args.output_png)), exist_ok=True)
     plt.savefig(args.output_png, dpi=300)
     plt.close(fig)
     print(f"Successfully generated and saved comparison plot to: {args.output_png}")
 
+# Execute CLI plotting routine when invoked directly.
 if __name__ == '__main__':
     main()

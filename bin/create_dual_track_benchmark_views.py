@@ -21,6 +21,7 @@ STRICT INTEGRITY GUARANTEES:
 import sqlite3
 import os
 
+# Resolve the two canonical benchmark SQLite databases (DDD-UK and 1KGP) relative to the repo root.
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATHS = [
     os.path.join(REPO_ROOT, "data", "cnv_benchmark_manifest.sqlite"),
@@ -29,6 +30,8 @@ DB_PATHS = [
 
 
 def setup_dual_tracks(db_path):
+    """Create harmonised Track 1 (probe), Track 2 (variant), and combined dual-track views in SQLite."""
+    # Skip databases that have not yet been generated on this host.
     if not os.path.exists(db_path):
         print(f"Skipping non-existent DB: {db_path}")
         return
@@ -37,9 +40,11 @@ def setup_dual_tracks(db_path):
     conn = sqlite3.connect(db_path)
     c = conn.cursor()
 
+    # Inspect evaluation_grid columns to adapt metadata selection between 1KGP and DDD-UK schemas.
     c.execute("PRAGMA table_info(evaluation_grid)")
     cols = {r[1] for r in c.fetchall()}
 
+    # 1KGP databases include a Population column; DDD-UK databases use Cohort_QC_Mode and Suite_ID.
     is_1kgp = "Population" in cols
     if is_1kgp:
         meta_cols = [
@@ -53,9 +58,11 @@ def setup_dual_tracks(db_path):
             "Target_BED", "Filtering_Profile", "Merger", "Combo_ID", "Caller_Type",
             "Callers", "Subset_Size", "Min_K", "CNV_Type", "Size_Stratum", "Stratum_Code",
         ]
+    # Join selected metadata columns into a reusable SELECT projection clause.
     meta_str = ", ".join(meta_cols)
 
     # Resolve genuine Track 2 variant columns (falling back to NULL if table not yet populated with Track 2)
+    # Never alias probe-level counts into variant columns when Track 2 has not been computed.
     tp_v_expr = "TP_Variants" if "TP_Variants" in cols else "NULL"
     fp_v_expr = "FP_Variants" if "FP_Variants" in cols else "NULL"
     fn_v_expr = "FN_Variants" if "FN_Variants" in cols else "NULL"
@@ -66,7 +73,8 @@ def setup_dual_tracks(db_path):
     f1_v_expr = "F1_Variants" if "F1_Variants" in cols else "NULL"
     f2_v_expr = "F2_Variants" if "F2_Variants" in cols else "NULL"
 
-    # 1. Track 1: Probe-Level View
+    # 1. Track 1: Probe-Level View exposing integer probe counts and *_probes classification rates.
+    # Casting probe counts to INTEGER protects downstream queries against legacy TEXT-typed columns.
     c.execute("DROP VIEW IF EXISTS evaluation_grid_track1_probes")
     c.execute(f"""
         CREATE VIEW evaluation_grid_track1_probes AS
@@ -87,7 +95,8 @@ def setup_dual_tracks(db_path):
         FROM evaluation_grid;
     """)
 
-    # 2. Track 2: Genuine Discrete Variant-Level View (strictly distinct from Probe-Level)
+    # 2. Track 2: Genuine Discrete Variant-Level View (strictly distinct from Probe-Level).
+    # Total_Called_Variants is derived as TP_Variants + FP_Variants only when both counts are non-NULL.
     c.execute("DROP VIEW IF EXISTS evaluation_grid_track2_variants")
     c.execute(f"""
         CREATE VIEW evaluation_grid_track2_variants AS
@@ -110,7 +119,8 @@ def setup_dual_tracks(db_path):
         FROM evaluation_grid;
     """)
 
-    # 3. Unified Side-by-Side Dual-Track View (harmonized column names across DDD-UK and 1KGP)
+    # 3. Unified Side-by-Side Dual-Track View (harmonized column names across DDD-UK and 1KGP).
+    # Exposes both Track 1 (*_probes) and Track 2 (*_variants) metrics on each evaluation row.
     c.execute("DROP VIEW IF EXISTS evaluation_grid_dual_track")
     c.execute(f"""
         CREATE VIEW evaluation_grid_dual_track AS
@@ -140,11 +150,13 @@ def setup_dual_tracks(db_path):
         FROM evaluation_grid;
     """)
 
+    # Commit view DDL changes and release the SQLite connection cleanly.
     conn.commit()
     conn.close()
     print(f"  -> Configured harmonized dual-track views in {os.path.basename(db_path)}")
 
 
+# Configure dual-track SQL views across every present benchmark database when run directly.
 if __name__ == "__main__":
     for p in DB_PATHS:
         setup_dual_tracks(p)

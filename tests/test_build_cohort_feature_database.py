@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+"""Unit tests for `bin/build_cohort_feature_database.py`.
+
+Verifies that cohort consensus VCFs and per-sample extracted feature tables are
+compiled accurately into the SQLite relational database (`cohort_variants`,
+`carrier_calls`, and `cohort_carrier_matrix`) and compressed TSV exports for both
+multi-caller and single-caller cohorts.
+"""
+
 import os
 import sys
 import sqlite3

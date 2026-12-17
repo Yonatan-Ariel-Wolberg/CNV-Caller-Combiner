@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "pipeline": "CNV-Caller-Combiner",
   "pipeline_version": "1.0.0",
   "description": "Canonical container image inventory for reproducible and air-gapped OCI/Apptainer execution. Run bin/lock_containers.sh to populate or refresh immutable SHA-256 digests.",
@@ -7,152 +7,259 @@
     "xhmm": {
       "uri": "docker://phelelani/nf-exomecnv:xhmm",
       "sif_filename": "phelelani-nf-exomecnv-xhmm.img",
-      "digest": null,
-      "tier": "Tier 3 - Caller (XHMM SVD-HMM)"
+      "digest": "sha256:cb2a81091d32bf6e2bacb04d6ad276a96ada0ee1777631b45b5e94158f39311b",
+      "tier": "Tier 3 - Caller (XHMM SVD-HMM)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "upstream-phelelani-xhmm",
+      "local_sif_sha256": "sha256:ef036a0a4b2cb885c4fc46eeb1883ccec2f7faf8b607afc5e6383c64458fa81a"
     },
     "canoes": {
       "uri": "docker://phelelani/nf-exomecnv:canoes",
       "sif_filename": "phelelani-nf-exomecnv-canoes.img",
-      "digest": null,
-      "tier": "Tier 3 - Caller (CANOES NegBin HMM)"
+      "digest": "sha256:b1c023ae85b4d4c8b51e5422cc31748def8238495eed36777fdaf4befec6a314",
+      "tier": "Tier 3 - Caller (CANOES NegBin HMM)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "upstream-phelelani-canoes-R",
+      "local_sif_sha256": "sha256:d17d422f8d27b2b5e4b45f4189cd5bfe713e4a923ba0e0dc74b9638c2f78d46a"
     },
     "clamms": {
       "uri": "docker://phelelani/nf-exomecnv:clamms",
       "sif_filename": "phelelani-nf-exomecnv-clamms.img",
-      "digest": null,
-      "tier": "Tier 3 - Caller (CLAMMS Finite Mixture)"
+      "digest": "sha256:915f8364688ef1b377276514b99ea8b40ba8d46368c1bf6aac53da87483c319c",
+      "tier": "Tier 3 - Caller (CLAMMS Finite Mixture)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "upstream-phelelani-clamms",
+      "local_sif_sha256": "sha256:d187e206d588cbb75af387ced83f3f3d5143b7ffaec8582a59a8a6098fcfe18f"
     },
     "gatk": {
       "uri": "docker://broadinstitute/gatk:4.6.2.0",
       "sif_filename": "broadinstitute-gatk-4.6.2.0.img",
-      "digest": null,
-      "tier": "Tier 3 - Caller (GATK-gCNV 4.6.2.0 ADVI)"
+      "digest": "sha256:71b17ee42d149e8ec112603f5305c873ab60d93949ef8bb62a4fff85427f56fb",
+      "tier": "Tier 3 - Caller (GATK-gCNV 4.6.2.0 ADVI)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "broadinstitute/gatk:4.6.2.0",
+      "local_sif_sha256": "sha256:d9cb5cdc238cc0f5dfb7ae69e0f01edc17fafb2ee1905622f825920c493c858e"
     },
     "picard": {
       "uri": "docker://quay.io/biocontainers/picard:3.4.0--hdfd78af_0",
       "sif_filename": "quay.io-biocontainers-picard-3.4.0--hdfd78af_0.img",
-      "digest": null,
-      "tier": "Tier 3 - CLAMMS QC Metrics (Picard 3.4.0)"
+      "digest": "sha256:96b49340dea0ef5bc402d865a2b02032949f13ee57151909328d4eb1b3bcecbc",
+      "tier": "Tier 3 - CLAMMS QC Metrics (Picard 3.4.0)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/picard:3.4.0",
+      "local_sif_sha256": "sha256:f0ed7c040629158ea2eba84a88b74ac79749268c815a2218ffacb0639b99e86a"
     },
     "exomedepth": {
       "uri": "docker://quay.io/biocontainers/r-exomedepth:1.1.16--r43hfb3cda0_3",
       "sif_filename": "quay.io-biocontainers-r-exomedepth-1.1.16--r43hfb3cda0_3.img",
-      "digest": null,
-      "tier": "Tier 3 - Caller (ExomeDepth 1.1.16)"
+      "digest": "sha256:33a39c1cde9a14626a42738db867e5081b891c85571fc4b9d8e301dff828867f",
+      "tier": "Tier 3 - Caller (ExomeDepth 1.1.16)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/r-exomedepth:1.1.16 (R 4.3)",
+      "local_sif_sha256": "sha256:567f7ca225ad50ffb5a7c16dcc525b82f17c81288eef6752ce4ff6af97e11c89"
     },
     "cnvkit": {
       "uri": "docker://quay.io/biocontainers/cnvkit:0.9.12--pyhdfd78af_1",
       "sif_filename": "quay.io-biocontainers-cnvkit-0.9.12--pyhdfd78af_1.img",
-      "digest": null,
-      "tier": "Tier 3 - Caller & Python Utilities (CNVkit 0.9.12)"
+      "digest": "sha256:1f16584595219c4803c4df4d3a2bbd8471dd67bfb80fd47af04269a47b3aa9cf",
+      "tier": "Tier 3 - Caller & Python Utilities (CNVkit 0.9.12)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/cnvkit:0.9.12",
+      "local_sif_sha256": "sha256:10b977117821d32b73fd843c73c370c562d34c301bfbb850fe232c00d18d4316"
     },
     "svaba": {
       "uri": "docker://quay.io/biocontainers/svaba:1.2.0--h69ac913_1",
       "sif_filename": "quay.io-biocontainers-svaba-1.2.0--h69ac913_1.img",
-      "digest": null,
-      "tier": "Tier 3 - Split-Read Assembly (SvABA 1.2.0)"
+      "digest": "sha256:c12b1fff188fb141edfa3dc1a9c677c8c3cc947f7b5b359e8c9af4ca73304013",
+      "tier": "Tier 3 - Split-Read Assembly (SvABA 1.2.0)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/svaba:1.2.0",
+      "local_sif_sha256": "sha256:e52880cb8abb3c6e6cd4ea429fbdf4d1d328e813a256c2799431c5a86b694376"
     },
     "bedtools": {
       "uri": "docker://quay.io/biocontainers/bedtools:2.31.1--h13024bc_3",
       "sif_filename": "quay.io-biocontainers-bedtools-2.31.1--h13024bc_3.img",
-      "digest": null,
-      "tier": "Tier 2/3 - Interval Arithmetic (BEDTools 2.31.1)"
+      "digest": "sha256:ffcd7aa5cd028e8156b8412cc4c88e4f7c4bfa44c4da24ac2737f82116940559",
+      "tier": "Tier 2/3 - Interval Arithmetic (BEDTools 2.31.1)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/bedtools:2.31.1",
+      "local_sif_sha256": "sha256:e64951c4c03e1b108d7518b301227d57110dc1aefef8299cd58fd144eb128787"
     },
     "bcftools": {
       "uri": "docker://quay.io/biocontainers/bcftools:1.23.1--hb2cee57_0",
       "sif_filename": "quay.io-biocontainers-bcftools-1.23.1--hb2cee57_0.img",
-      "digest": null,
-      "tier": "Tier 4 - VCF Standardisation (BCFtools 1.23.1)"
+      "digest": "sha256:8cf74dd0738e0a86fa3f8dc598596e8160e7e4e71380ab6db943a3b53f993869",
+      "tier": "Tier 4 - VCF Standardisation (BCFtools 1.23.1)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/bcftools:1.23.1",
+      "local_sif_sha256": "sha256:8ae3bedd5e3b5914fe2c2ee58828af7cd4d088a9a30ed414fa19cf8c10aac6ab"
     },
     "pysam": {
       "uri": "docker://quay.io/biocontainers/pysam:0.23.3--py313hd07c5dd_2",
       "sif_filename": "quay.io-biocontainers-pysam-0.23.3--py313hd07c5dd_2.img",
-      "digest": null,
-      "tier": "Tier 4/6 - VCF Normalisation, Filtering & ClassifyCNV Stamping (pysam 0.23.3)"
+      "digest": "sha256:2ef812335a77f0390627fd3eb7665976b1b68439e513ef9138474f2fbc767701",
+      "tier": "Tier 4/6 - VCF Normalisation, Filtering & ClassifyCNV Stamping (pysam 0.23.3)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/pysam:0.23.3",
+      "local_sif_sha256": "sha256:773d9335468b205bed81022194822621a9216333576d977d86fdb5c0c4cad975"
     },
     "samtools": {
       "uri": "docker://quay.io/biocontainers/samtools:1.21--h96c455f_1",
       "sif_filename": "quay.io-biocontainers-samtools-1.21--h96c455f_1.img",
-      "digest": null,
-      "tier": "Tier 1 - Alignment Forensics & Slicing (Samtools 1.21)"
+      "digest": "sha256:d1585753f42f3b89a3c64bcb4bf8f5553befd15c1b388d954a8b995e21ecf9a1",
+      "tier": "Tier 1 - Alignment Forensics & Slicing (Samtools 1.21)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/samtools:1.21",
+      "local_sif_sha256": "sha256:d66f0506124b0b5d8374ceccd99a8c988767780693d07b5e0bbe493cd372bd72"
     },
     "bwa_samtools": {
       "uri": "docker://quay.io/biocontainers/mulled-v2-fe8faa35dbf6dc65a0f7f5d4ea12e31a79f73e40:219b6c272b25e7e642ae3ff0bf0c5c81a5135ab4-0",
       "sif_filename": "quay.io-biocontainers-mulled-v2-fe8faa35dbf6dc65a0f7f5d4ea12e31a79f73e40-219b6c272b25e7e642ae3ff0bf0c5c81a5135ab4-0.img",
-      "digest": null,
-      "tier": "Tier 1 - FASTQ Alignment (BWA-MEM + Samtools)"
+      "digest": "sha256:9548dc56bdc0b734cd3767f9eea0f9d0ea1c44b35ef5fb35b0f746807cacbeea",
+      "tier": "Tier 1 - FASTQ Alignment (BWA-MEM + Samtools)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/mulled-bwa-samtools",
+      "local_sif_sha256": "sha256:164a05c65b41f5ff012a462dd04b52402f941bfa57b4cda106785dac56d8987d"
     },
     "mosdepth": {
       "uri": "docker://quay.io/biocontainers/mosdepth:0.3.14--h05c3d44_0",
       "sif_filename": "quay.io-biocontainers-mosdepth-0.3.14--h05c3d44_0.img",
-      "digest": null,
-      "tier": "Tier 2 - Consensus Target BED (Mosdepth 0.3.14)"
+      "digest": "sha256:50a99dc99f7ede1475976a3f562ffd682d839d69f68ce439f441dd553b3172bc",
+      "tier": "Tier 2 - Consensus Target BED (Mosdepth 0.3.14)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/mosdepth:0.3.14",
+      "local_sif_sha256": "sha256:2d8819d8980d3d97ced32a3e1997f952e1190e42a9aa560e711eb4afcca293e1"
     },
     "qualimap": {
       "uri": "docker://quay.io/biocontainers/qualimap:2.3--hdfd78af_0",
       "sif_filename": "quay.io-biocontainers-qualimap-2.3--hdfd78af_0.img",
-      "digest": null,
-      "tier": "Tier 2 - Cohort QC (Qualimap 2.3)"
+      "digest": "sha256:49d81e27bf995d0ef72ae46c79c22c8c779e21573cd76f7b60cf3f73af61b087",
+      "tier": "Tier 2 - Cohort QC (Qualimap 2.3)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/qualimap:2.3",
+      "local_sif_sha256": "sha256:eed62d873ad4d10774edc730154b544edbb7a3236b0d31b275a72bca893b825e"
     },
     "multiqc": {
       "uri": "docker://quay.io/biocontainers/multiqc:1.14--pyhdfd78af_0",
       "sif_filename": "quay.io-biocontainers-multiqc-1.14--pyhdfd78af_0.img",
-      "digest": null,
-      "tier": "Tier 2 - QC Aggregation (MultiQC 1.14)"
+      "digest": "sha256:f7dc0a3e92c38249b4f7713196e9b778941e3d57b510031fd6bb59a3f89873eb",
+      "tier": "Tier 2 - QC Aggregation (MultiQC 1.14)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/multiqc:1.14",
+      "local_sif_sha256": "sha256:a2d261ba4d121d33972a1de194b0c3df5f398f15796331ac13b02337f6360db0"
     },
     "truvari": {
       "uri": "docker://quay.io/biocontainers/truvari:5.4.0--pyhdfd78af_0",
       "sif_filename": "quay.io-biocontainers-truvari-5.4.0--pyhdfd78af_0.img",
-      "digest": null,
-      "tier": "Tier 4 - Consensus SV Merging (Truvari 5.4.0)"
+      "digest": "sha256:99e8fbad20526f6dd3477113cdda6083982fece9e2ea2b9f58016b02ae038ea0",
+      "tier": "Tier 4 - Consensus SV Merging (Truvari 5.4.0)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/truvari:5.4.0",
+      "local_sif_sha256": "sha256:bac6dd4747b596ed67ddc03e32c04abe3a731290165d8820de81022f456e8f82"
     },
     "survivor": {
       "uri": "docker://quay.io/biocontainers/survivor:1.0.6--h6bb024c_0",
       "sif_filename": "quay.io-biocontainers-survivor-1.0.6--h6bb024c_0.img",
-      "digest": null,
-      "tier": "Tier 4 - Comparator SV Merging (SURVIVOR 1.0.6)"
+      "digest": "sha256:551e4e8cf5f500dbc14cc1fd00c3d1dad7e1645b930b5f6383f4179b95a6adfe",
+      "tier": "Tier 4 - Comparator SV Merging (SURVIVOR 1.0.6)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/survivor:1.0.6",
+      "local_sif_sha256": "sha256:b71cfe03215a11b5b73bc7838133929c13a40592b02a23bff22b8c8221057a6a"
     },
     "annotsv": {
       "uri": "docker://quay.io/biocontainers/annotsv:3.5.10--hdfd78af_0",
       "sif_filename": "quay.io-biocontainers-annotsv-3.5.10--hdfd78af_0.img",
-      "digest": null,
-      "tier": "Tier 6 - Clinical ACMG Annotation (AnnotSV 3.5.10)"
+      "digest": "sha256:679c81024a724e42acb22a4b61840f82e79ce5ccb0f02c2a155a1b9a57cd9fb8",
+      "tier": "Tier 6 - Clinical ACMG Annotation (AnnotSV 3.5.10)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/annotsv:3.5.10",
+      "local_sif_sha256": "sha256:67eb404c59fc72c78ecc4697d8e99876b7f18d8c40828bd15ae7ee7b3d42ce91"
     },
     "igv_reports": {
       "uri": "docker://quay.io/biocontainers/igv-reports:1.16.0--pyh7e72e81_0",
       "sif_filename": "quay.io-biocontainers-igv-reports-1.16.0--pyh7e72e81_0.img",
-      "digest": null,
-      "tier": "Tier 6 - Offline Visualisation (igv-reports 1.16.0)"
+      "digest": "sha256:bb2bf392dbc8a5a5ba4a3a4dc5a3de8682ea875bc696e421d3e5153cc5e38892",
+      "tier": "Tier 6 - Offline Visualisation (igv-reports 1.16.0)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/igv-reports:1.16.0",
+      "local_sif_sha256": "sha256:b7f25f1181513fb860c7e1c6024a07a132c5dd5047bc269b9519cf437a58d121"
     },
     "catboost_train": {
       "uri": "docker://ywolberg/cnv-caller-combiner:catboost-train-1.0.0",
       "sif_filename": "ywolberg-cnv-caller-combiner-catboost-train-1.0.0.img",
-      "digest": null,
-      "tier": "Tier 7 - Machine Learning (CatBoost 1.2.10 + Optuna 5.0.0 + SHAP)"
+      "digest": "sha256:841a700babf8f32cf19c6b8e76046bf7e09f429b8187a0ca40141f47ede7bf21",
+      "tier": "Tier 7 - Machine Learning (CatBoost 1.2.10 + Optuna 5.0.0 + SHAP)",
+      "policy_tier": "Tier B - Standardised In-House",
+      "base_runtime": "python:3.12.8-slim-bookworm (UID 10001)",
+      "local_sif_sha256": "sha256:faa17cefcfe3b4f580fea456a1a4ce4e7454f73bb0b4698a27d2df51c85c70d3"
     },
     "icav2_cli": {
       "uri": "docker://ywolberg/cnv-caller-combiner:icav2-cli-2.43.0",
       "sif_filename": "ywolberg-cnv-caller-combiner-icav2-cli-2.43.0.img",
-      "digest": null,
-      "tier": "Tier 3 - Cloud DRAGEN Orchestration (ICAv2 CLI 2.43.0)"
+      "digest": "sha256:b6101593f8070150d9f2d6e2293338b2da14a4c694fd42827dcff92022efefcf",
+      "tier": "Tier 3 - Cloud DRAGEN Orchestration (ICAv2 CLI 2.43.0)",
+      "policy_tier": "Tier B - Standardised In-House (Sole Cloud Exception)",
+      "base_runtime": "ubuntu:24.04 + icav2-cli 2.43.0 (UID 10001)",
+      "local_sif_sha256": null
     },
     "seenv": {
       "uri": "docker://ywolberg/cnv-caller-combiner:seenv-visualizer-1.0.0",
       "sif_filename": "ywolberg-cnv-caller-combiner-seenv-visualizer-1.0.0.img",
-      "digest": null,
-      "tier": "Tier 6 - Exome CNV Visualisation (SeeNV 1.0.0)"
+      "digest": "sha256:bd6a3371ed9eb78d36cbffd3fb2d1688c0b9037662c37cd3643bee814f5af108",
+      "tier": "Tier 6 - Exome CNV Visualisation (SeeNV 1.0.0)",
+      "policy_tier": "Tier B - Standardised In-House",
+      "base_runtime": "quay.io/condaforge/miniforge3:24.9.2-0 + python=3.10.14 (Snakemake 7.32.4, UID 10001)",
+      "local_sif_sha256": "sha256:edde6b0c65489c5f7c6660ae722f6088ea9c274fcd96ac15bf81ec8923409682"
     },
     "denet": {
       "uri": "docker://ywolberg/cnv-caller-combiner:denet-1.0.0",
       "sif_filename": "ywolberg-cnv-caller-combiner-denet-1.0.0.img",
-      "digest": null,
-      "tier": "Telemetry - Process Resource Profiling (denet 1.0.0)"
+      "digest": "sha256:58d4f774d87dc9b00a2cb0dc9835b8e50243f222c470e39d5ac05e8ab4e07f32",
+      "tier": "Telemetry - Process Resource Profiling (denet 1.0.0)",
+      "policy_tier": "Tier B - Standardised In-House",
+      "base_runtime": "rust:1.100.1-slim-bookworm -> python:3.12.8-slim-bookworm (UID 10001)",
+      "local_sif_sha256": "sha256:f3d234db7055cb9d187bb51325b15d6c55dbbd203371788b25c72f4d89cf5331"
     },
     "vg": {
       "uri": "docker://quay.io/biocontainers/vg:1.73.0--h9ee0642_1",
       "sif_filename": "quay.io-biocontainers-vg-1.73.0--h9ee0642_1.img",
+      "digest": "sha256:2b9daf3a905236bed9b7d847c3a50541a1c86efb4ff6e721b1e7b5a46969b2b0",
+      "tier": "Tier 1 - Pangenome Graph Realignment & Linear Surjection (vg 1.73.0)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "biocontainers/vg:1.73.0",
+      "local_sif_sha256": "sha256:53d992bf445557de5130253c236dc4f19335f66dc804a0c156750e998680320e"
+    },
+    "classifycnv": {
+      "uri": "docker://ywolberg/cnv-caller-combiner:classifycnv-1.1.1",
+      "sif_filename": "ywolberg-cnv-caller-combiner-classifycnv-1.1.1.img",
       "digest": null,
-      "tier": "Tier 1 - Pangenome Graph Realignment & Linear Surjection (vg 1.73.0)"
+      "tier": "Tier 6 - Independent ACMG/ClinGen Scoring (ClassifyCNV 1.1.1)",
+      "policy_tier": "Tier B - Standardised In-House",
+      "base_runtime": "mambaorg/micromamba:1.5.8 + python=3.12.8 + bedtools=2.31.1 (UID 10001)",
+      "local_sif_sha256": "sha256:891a8dc00c32786190825d09be5f182e37784fb5b2d92ed69f49494de0b4958e"
+    },
+    "strvctvre": {
+      "uri": "docker://ywolberg/cnv-caller-combiner:strvctvre-1.10",
+      "sif_filename": "ywolberg-cnv-caller-combiner-strvctvre-1.10.img",
+      "digest": null,
+      "tier": "Tier 6 - Population-Frequency-Agnostic Exonic SV Scoring (StrVCTVRE 1.10)",
+      "policy_tier": "Tier A - Upstream/Model-Locked",
+      "base_runtime": "mambaorg/micromamba:1.5.8 + python=3.8 + scikit-learn=1.0.2 + joblib=1.1.1 (model-locked ABI)",
+      "local_sif_sha256": "sha256:b54347008c06f211f4cf5355ec0e70b117279957fb2cdc7df675dd6233ac5161"
+    },
+    "phen2gene": {
+      "uri": "docker://ywolberg/cnv-caller-combiner:phen2gene-1.2.3",
+      "sif_filename": "ywolberg-cnv-caller-combiner-phen2gene-1.2.3.img",
+      "digest": null,
+      "tier": "Tier 6 - HPO Phenotype-Driven Clinical Prioritisation (Phen2Gene 1.2.3 + Offline H2GKB)",
+      "policy_tier": "Tier B - Standardised In-House",
+      "base_runtime": "python:3.12.8-slim-bookworm + bundled H2GKBs v1.1.0 (UID 10001)",
+      "local_sif_sha256": "sha256:4e45ef5b4f3fb29f4835f4a295f5c571f00a7dd2ff7d50c21bf33298a3cbd902"
     }
+  },
+  "container_policy": {
+    "tier_a": "Upstream BioContainers / Broad Institute / Model-Locked ABI images kept on exact validated native runtimes and locked by immutable OCI SHA-256 digest + local SIF SHA-256.",
+    "tier_b": "Custom in-house containers standardised on modern pinned Debian Bookworm + Python 3.12.8 (or pinned Miniforge3/Ubuntu 24.04 where upstream toolchains require), CIS non-root UID/GID 10001, and zero :latest tags.",
+    "local_execution_invariant": "All 26 local analytical, ML, annotation, prioritisation, and visualisation containers run strictly locally on HPC without external web APIs; Illumina DRAGEN Germline Enrichment (icav2_cli) is the sole documented cloud exception."
   }
 }

@@ -34,6 +34,7 @@ local({
 })
 # --------------------------------------------------------------------------
 
+# Load ExomeDepth quietly and fail immediately if the package is missing from the container.
 suppressPackageStartupMessages({
     if (!requireNamespace("ExomeDepth", quietly = TRUE)) {
         stop("ExomeDepth package is not installed in the R environment.")
@@ -41,12 +42,14 @@ suppressPackageStartupMessages({
     library(ExomeDepth)
 })
 
+# Parse positional CLI arguments and validate the three mandatory parameters.
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args) < 3) {
     cat("Usage: run_exomedepth.R <count_matrix.txt> <sample_id> <output_csv> [min_correlation] [transition_prob] [ref_samples_file] [sexinfo_file]\n")
     quit(status = 1)
 }
 
+# Resolve required paths, numerical thresholds, and optional sentinel/environment overrides.
 count_matrix_file <- args[1]
 sample_id         <- args[2]
 output_csv        <- args[3]
@@ -55,15 +58,17 @@ trans_prob        <- if (length(args) >= 5 && nchar(args[5]) > 0) as.numeric(arg
 ref_samples_file  <- if (length(args) >= 6 && nchar(args[6]) > 0 && args[6] != "NO_REF_SAMPLES_FILE") args[6] else Sys.getenv("EXOMEDEPTH_REFERENCE_SAMPLES", unset = "")
 sexinfo_file      <- if (length(args) >= 7 && nchar(args[7]) > 0 && args[7] != "NO_SEXINFO_FILE") args[7] else Sys.getenv("EXOMEDEPTH_SEXINFO", unset = "")
 
+# Guard against non-finite or non-positive threshold strings by restoring calibrated defaults.
 if (!is.finite(min_corr)) min_corr <- 0.97
 if (!is.finite(trans_prob) || trans_prob <= 0) trans_prob <- 1e-4
 
-## Helper: Parse sex metadata file into named vector mapping SampleID -> "M" | "F" | "U"
+# Parse a whitespace-delimited sexinfo file into a named vector mapping SampleID -> "M" | "F" | "U".
 load_sexinfo <- function(path) {
     sex_map <- character(0)
     if (nchar(path) == 0 || !file.exists(path)) {
         return(sex_map)
     }
+    # Strip any UTF-8 BOM from line 1 and normalise CRLF endings before tokenising rows.
     lines <- readLines(path, warn = FALSE, encoding = "UTF-8")
     if (length(lines) > 0) {
         lines[1] <- sub("^\ufeff", "", lines[1])
@@ -74,7 +79,9 @@ load_sexinfo <- function(path) {
         parts <- strsplit(ln, "[ \t]+")[[1]]
         if (length(parts) < 2) next
         sid <- parts[1]
+        # Skip common header column names so both headered and headerless TSVs work seamlessly.
         if (tolower(sid) %in% c("sample", "sample_id", "sampleid", "id", "iid")) next
+        # Normalise common biological sex encodings (M/MALE/1/XY vs F/FEMALE/2/XX).
         raw_sex <- toupper(trimws(parts[2]))
         norm_sex <- if (raw_sex %in% c("M", "MALE", "1", "XY")) {
             "M"
@@ -88,8 +95,9 @@ load_sexinfo <- function(path) {
     return(sex_map)
 }
 
-## Helper: Run ExomeDepth on one chromosome partition (autosomes, chrX, or chrY)
+# Execute ExomeDepth reference selection, correlation gating, and HMM calling on one partition.
 run_ed_partition <- function(part_counts, part_refs, label_str, sample_id, min_corr, trans_prob) {
+    # Require at least 2 target exons and 2 eligible reference samples to fit the Beta-Binomial HMM.
     if (nrow(part_counts) < 2) {
         cat(paste0("[ExomeDepth INFO] (", label_str, ") Fewer than 2 target intervals; skipping partition.\n"))
         return(NULL)
@@ -99,21 +107,24 @@ run_ed_partition <- function(part_counts, part_refs, label_str, sample_id, min_c
         return(NULL)
     }
 
+    # Extract numeric test-sample vector and cohort reference count matrix for this partition.
     test_counts <- as.numeric(part_counts[[sample_id]])
     ref_matrix  <- as.matrix(part_counts[, part_refs, drop = FALSE])
     storage.mode(ref_matrix) <- "numeric"
 
+    # Skip calling if the sample has zero coverage across every exon in this partition.
     if (sum(test_counts, na.rm = TRUE) <= 0) {
         cat(paste0("[ExomeDepth WARNING] (", label_str, ") Test sample has zero total reads; skipping partition.\n"))
         return(NULL)
     }
 
-    # 0-based half-open BED target length in kb (no +1 bias)
+    # Compute 0-based half-open BED interval lengths in kilobases (floored at 1 bp to avoid zero division).
     bin_lengths <- pmax(1.0, as.numeric(part_counts$end) - as.numeric(part_counts$start)) / 1000.0
 
     cat(paste0("[ExomeDepth] (", label_str, ") Selecting optimal reference panel for '", sample_id,
                "' from ", length(part_refs), " candidates (", nrow(part_counts), " targets)...\n"))
 
+    # Use ExomeDepth's greedy Beta-Binomial reference selector (subsampled to <=10k bins for speed).
     ref_choice <- NULL
     tryCatch({
         selected_ref <- select.reference.set(
@@ -127,7 +138,7 @@ run_ed_partition <- function(part_counts, part_refs, label_str, sample_id, min_c
         cat(paste0("[ExomeDepth WARNING] (", label_str, ") select.reference.set failed: ", e$message, "\n"))
     })
 
-    # Safe fallback: filter out NA/NaN correlations (constant/zero ref columns) before slicing
+    # Fallback: rank reference samples by finite Pearson r and keep the top 5 when greedy selection fails.
     if (is.null(ref_choice) || length(ref_choice) == 0) {
         cat(paste0("[ExomeDepth WARNING] (", label_str, ") Fallback triggered: Selecting top correlated reference samples.\n"))
         corrs <- suppressWarnings(apply(ref_matrix, 2, function(x) cor(test_counts, x)))
@@ -141,6 +152,7 @@ run_ed_partition <- function(part_counts, part_refs, label_str, sample_id, min_c
         ref_choice <- names(sort(valid_corrs, decreasing = TRUE))[seq_len(top_n)]
     }
 
+    # Verify selected sample names match existing matrix columns before aggregating counts.
     ref_choice <- intersect(ref_choice, colnames(ref_matrix))
     if (length(ref_choice) == 0) {
         cat(paste0("[ExomeDepth WARNING] (", label_str, ") Reference selection returned empty valid set; skipping partition.\n"))
@@ -150,9 +162,10 @@ run_ed_partition <- function(part_counts, part_refs, label_str, sample_id, min_c
     cat(paste0("[ExomeDepth] (", label_str, ") Selected ", length(ref_choice),
                " reference sample(s): ", paste(ref_choice, collapse = ", "), "\n"))
 
+    # Pool selected reference columns row-wise into a single aggregate reference count vector.
     ref_aggregated <- rowSums(ref_matrix[, ref_choice, drop = FALSE], na.rm = TRUE)
 
-    # Enforce min_corr threshold against the aggregate reference profile
+    # Gate calling on aggregate test-vs-reference Pearson correlation to suppress noisy outlier libraries.
     agg_corr <- suppressWarnings(cor(test_counts, ref_aggregated))
     cat(paste0("[ExomeDepth] (", label_str, ") Aggregate test-vs-reference Pearson r = ",
                ifelse(is.finite(agg_corr), sprintf("%.4f", agg_corr), "NA"),
@@ -163,6 +176,7 @@ run_ed_partition <- function(part_counts, part_refs, label_str, sample_id, min_c
         return(NULL)
     }
 
+    # Fit the Beta-Binomial overdispersion model comparing test counts against the pooled reference.
     ed_obj <- new(
         'ExomeDepth',
         test = test_counts,
@@ -170,6 +184,7 @@ run_ed_partition <- function(part_counts, part_refs, label_str, sample_id, min_c
         formula = 'cbind(test, reference) ~ 1'
     )
 
+    # Decode deletions and duplications via ExomeDepth's Viterbi HMM at the configured transition rate.
     cnvs <- CallCNVs(
         x = ed_obj,
         transition.probability = trans_prob,
@@ -179,6 +194,7 @@ run_ed_partition <- function(part_counts, part_refs, label_str, sample_id, min_c
         name = part_counts$name
     )
 
+    # Append the sample identifier column when one or more CNV calls are emitted.
     if (!is.null(cnvs@CNV.calls) && nrow(cnvs@CNV.calls) > 0) {
         res <- cnvs@CNV.calls
         res$sample <- sample_id
@@ -190,6 +206,7 @@ run_ed_partition <- function(part_counts, part_refs, label_str, sample_id, min_c
 }
 
 ## STEP 1: LOAD COHORT READ-COUNT MATRIX
+# Preserve raw sample column names (check.names = FALSE) and handle UTF-8 BOMs transparently.
 cat(paste0("[ExomeDepth] Loading cohort read-count matrix from: ", count_matrix_file, "\n"))
 counts <- read.table(
     count_matrix_file,
@@ -201,6 +218,7 @@ counts <- read.table(
     fileEncoding = "UTF-8-BOM"
 )
 
+# Confirm the four mandatory genomic interval columns and the requested target sample exist.
 meta_cols <- c("chromosome", "start", "end", "name")
 missing_meta <- setdiff(meta_cols, colnames(counts))
 if (length(missing_meta) > 0) {
@@ -211,9 +229,11 @@ if (!(sample_id %in% colnames(counts))) {
     stop(paste("[ExomeDepth ERROR] Target sample '", sample_id, "' was not found in count matrix columns!"))
 }
 
+# Exclude the target sample itself from the candidate reference pool to prevent self-matching bias.
 sample_cols <- setdiff(colnames(counts), meta_cols)
 ref_sample_cols <- setdiff(sample_cols, sample_id)
 
+# Two-tier QC integration: restrict candidate references to QC-certified samples when >= 2 match.
 if (nchar(ref_samples_file) > 0 && file.exists(ref_samples_file)) {
     certified_refs <- readLines(ref_samples_file, warn = FALSE, encoding = "UTF-8")
     if (length(certified_refs) > 0) {
@@ -231,11 +251,13 @@ if (nchar(ref_samples_file) > 0 && file.exists(ref_samples_file)) {
     }
 }
 
+# Abort early if the remaining reference pool cannot satisfy ExomeDepth's minimum of 2 controls.
 if (length(ref_sample_cols) < 2) {
     stop(paste0("[ExomeDepth ERROR] ExomeDepth requires at least 2 reference samples in cohort. Found: ", length(ref_sample_cols)))
 }
 
 ## STEP 2: PARTITION AUTOSOMES VS SEX CHROMOSOMES (Plagnol et al. sex-stratified calling)
+# Load sex metadata and classify contigs independently of 'chr' naming prefixes.
 sex_map <- load_sexinfo(sexinfo_file)
 sample_sex <- if (sample_id %in% names(sex_map)) unname(sex_map[sample_id]) else "U"
 
@@ -247,7 +269,7 @@ is_autosome <- !(is_chrX | is_chrY | is_mito)
 
 all_calls <- list()
 
-# 2A: Autosomal partition (all eligible references)
+# 2A: Autosomal partition — diploid in all sexes so every certified reference sample is eligible.
 if (any(is_autosome)) {
     auto_res <- run_ed_partition(
         counts[is_autosome, , drop = FALSE],
@@ -260,7 +282,7 @@ if (any(is_autosome)) {
     if (!is.null(auto_res)) all_calls[[length(all_calls) + 1]] <- auto_res
 }
 
-# 2B: chrX partition (strictly same-sex reference pool required)
+# 2B: chrX partition — strictly match XX-to-XX or XY-to-XY references to avoid 2x ploidy artefacts.
 if (any(is_chrX)) {
     if (sample_sex %in% c("M", "F")) {
         same_sex_refs <- ref_sample_cols[ref_sample_cols %in% names(sex_map) & unname(sex_map[ref_sample_cols]) == sample_sex]
@@ -285,7 +307,7 @@ if (any(is_chrX)) {
     }
 }
 
-# 2C: chrY partition (males only, strictly male reference pool)
+# 2C: chrY partition — run exclusively for male samples using male-only references.
 if (any(is_chrY)) {
     if (sample_sex == "M") {
         male_refs <- ref_sample_cols[ref_sample_cols %in% names(sex_map) & unname(sex_map[ref_sample_cols]) == "M"]
@@ -309,11 +331,13 @@ if (any(is_chrY)) {
 }
 
 ## STEP 3: WRITE COMBINED CSV OUTPUT
+# Concatenate autosomal and allosomal calls, or emit a valid header-only schema when 0 CNVs pass.
 if (length(all_calls) > 0) {
     res <- do.call(rbind, all_calls)
     write.csv(res, file = output_csv, row.names = FALSE, quote = FALSE)
     cat(paste0("[INFO] Successfully wrote ", nrow(res), " total ExomeDepth CNVs for sample: ", sample_id, "\n"))
 } else {
+    # Emit the exact 13-column ExomeDepth schema so downstream VCF conversion parses zero-call samples cleanly.
     empty_df <- data.frame(
         start.p = integer(),
         end.p = integer(),

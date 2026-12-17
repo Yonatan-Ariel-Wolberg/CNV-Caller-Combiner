@@ -41,12 +41,14 @@ process RUN_MERGE_CONSENSUS_COHORT {
     def min_sv_size = params.get('cohort_min_sv_size', 1)
     """
     set -euo pipefail
+    # Build an explicit manifest of VCF paths, skipping any staged tabix/CSI index siblings
     > vcf_list.txt
     for vcf in ${vcfs}; do
         [[ "\$vcf" == *.tbi || "\$vcf" == *.csi ]] && continue
         echo "\$vcf" >> vcf_list.txt
     done
 
+    # Cluster same-SVTYPE calls across samples via reciprocal overlap while preserving INFO/FORMAT fields
     python3 ${projectDir}/bin/merge_consensus_cohort.py \\
         --vcf-list vcf_list.txt \\
         --output-vcf cohort_merged.raw.vcf \\
@@ -75,6 +77,7 @@ process BGZIP_INDEX_COHORT {
     def final_name = "cohort.inter-sample-merged.breakpoint-refined.intra-sample-merged.quality-normalised.quality-filtered.raw.cnv.vcf.gz"
     """
     set -euo pipefail
+    # Coordinate-sort and BGZF-compress the canonical cohort VCF, then mirror legacy filename aliases
     bcftools sort -O z -o "${final_name}" "${raw_vcf}"
     tabix -f -p vcf "${final_name}"
     cp "${final_name}" cohort.cnv.vcf.gz
@@ -116,9 +119,11 @@ process SPLIT_COHORT_VCF {
     script:
     """
     set -euo pipefail
+    # Inspect cohort sample headers to retain only carrier records for the requested sample
     bcftools query -l "${cohort_vcf}" > vcf_samples.txt
     bcftools view -h "${cohort_vcf}" > vcf_header.txt
     if grep -Fxq "${sample_id}" vcf_samples.txt; then
+        # Support both legacy SURVIVOR FORMAT/TY presence and standard diploid GT="alt" carriers
         if grep -q '^##FORMAT=<ID=TY,' vcf_header.txt; then
             bcftools view -s "${sample_id}" -i 'GT="alt" || (FMT/TY!="NaN" && FMT/TY!="." && FMT/TY!="" && FMT/TY!="0/0")' "${cohort_vcf}" -O v -o "${sample_id}_rare.vcf"
         else
@@ -222,7 +227,7 @@ process BCFTOOLS_FLATTEN_COHORT {
     """
 }
 
-// Backward-compatibility wrappers for legacy pipelines
+// Backward-compatibility wrapper invoking SANITIZE_COHORT_VCF for legacy subworkflow callers
 workflow sanitizeCohortVcf {
     take: vcf_ch
     main:
@@ -231,6 +236,7 @@ workflow sanitizeCohortVcf {
         sanitized_vcf = SANITIZE_COHORT_VCF.out.sanitized_vcf
 }
 
+// Backward-compatibility wrapper invoking BCFTOOLS_FLATTEN_COHORT for legacy subworkflow callers
 workflow bcftoolsFlattenCohort {
     take: vcf_ch
     main:
@@ -239,4 +245,5 @@ workflow bcftoolsFlattenCohort {
         cohort_tsv = BCFTOOLS_FLATTEN_COHORT.out.cohort_tsv
 }
 
+// Re-export Stage 11 cohort feature database builder for callers importing consensus-postprocess.nf
 include { BUILD_COHORT_FEATURE_DATABASE } from '../ml/modules-cohort-database.nf'

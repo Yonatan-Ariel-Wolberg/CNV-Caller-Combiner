@@ -52,6 +52,7 @@ nextflow.enable.dsl=2
  * =================================================================================================
  */
 
+// Reuse verified alignment-to-FASTQ extraction and BAM-to-CRAM export processes
 include {
     CONVERT_BAM_TO_FASTQ_VERIFIED;
     CONVERT_CRAM_TO_FASTQ_VERIFIED;
@@ -60,6 +61,8 @@ include {
 
 // -----------------------------------------------------------------------------
 // Stage P0: Download & cache pangenome graph indexes from params-defined URLs
+// Fetches HPRC GBZ graph, distance (.dist), minimizer (.min), and optional
+// HPRC v2.1 zipcodes (.zipcodes) files with retry/non-empty validation.
 // -----------------------------------------------------------------------------
 process DOWNLOAD_HPRC_PANGENOME_INDEX {
     tag "${params.get('pangenome_release') ?: 'pangenome'}"
@@ -79,9 +82,11 @@ process DOWNLOAD_HPRC_PANGENOME_INDEX {
     path("pangenome.zipcodes"), optional: true, emit: zipcodes
 
     script:
+    // Optional HPRC v2.1 zipcodes index fetch (paired with .withzip.min minimizer index)
     def fetch_zip = zip_url ? """fetch_file "${zip_url}" "pangenome.zipcodes" """ : ''
     """
     set -euo pipefail
+    # Download helper supporting curl or wget with 5x transient network retries and non-empty check
     fetch_file() {
         local url="\$1"
         local out="\$2"
@@ -93,8 +98,10 @@ process DOWNLOAD_HPRC_PANGENOME_INDEX {
             echo "ERROR: Neither curl nor wget available to download pangenome index." >&2
             exit 1
         fi
+        # Abort immediately if remote mirror returned a zero-byte artifact
         [ -s "\${out}" ] || { echo "ERROR: Downloaded empty file: \${out}" >&2; exit 2; }
     }
+    # Retrieve mandatory GBZ, distance, and minimizer indexes plus optional zipcodes index
     fetch_file "${gbz_url}"  "pangenome.gbz"
     fetch_file "${dist_url}" "pangenome.dist"
     fetch_file "${min_url}"  "pangenome.min"
@@ -111,6 +118,8 @@ process DOWNLOAD_HPRC_PANGENOME_INDEX {
 
 // -----------------------------------------------------------------------------
 // Stage P1: Extract linear GRCh38 reference path names from GBZ graph
+// Matches GBZ reference paths against the local FASTA .fai contig dictionary
+// in exact FAI order so vg giraffe surjects strictly onto linear GRCh38 contigs.
 // -----------------------------------------------------------------------------
 process EXTRACT_PANGENOME_REF_PATHS {
     tag "ref_paths"
@@ -136,6 +145,7 @@ process EXTRACT_PANGENOME_REF_PATHS {
     # Select GRCh38 linear reference paths matching contigs present in fasta_fai
     # Handles PanSN-prefixed paths (GRCh38#0#chr1), bare UCSC paths (chr1..chrM),
     # and Ensembl/Sanger bare-contig FAIs (1..22, X, Y, MT).
+    # Paths are emitted in exact reference FAI order so @SQ prefix checks succeed downstream.
     awk '
         NR == FNR {
             sub(/\\r\$/, "")
@@ -194,6 +204,7 @@ process EXTRACT_PANGENOME_REF_PATHS {
         exit 2
     }
 
+    # Report total matched GRCh38 linear surjection paths for audit logs
     echo "[pangenome] Extracted \$(wc -l < pangenome_grch38_ref_paths.txt) GRCh38 reference paths from ${gbz}" >&2
     """
 
@@ -205,6 +216,8 @@ process EXTRACT_PANGENOME_REF_PATHS {
 
 // -----------------------------------------------------------------------------
 // Stage P2: Align paired FASTQs to pangenome graph & surject directly to GRCh38 BAM
+// Streams directly to linear BAM via --output-format bam --ref-paths to avoid
+// massive intermediate .gam files, while annotating graph alignment tags when enabled.
 // -----------------------------------------------------------------------------
 process VG_GIRAFFE_SURJECT_TO_BAM {
     tag "$sample_id"
@@ -222,16 +235,20 @@ process VG_GIRAFFE_SURJECT_TO_BAM {
     tuple val(sample_id), path("${sample_id}.pangenome.unsorted.bam"), emit: unsorted_bam
 
     script:
+    // Guard against vg 1.73.0 SIGABRT flags incompatible with direct BAM surjection
     def extra_args = (params.get('vg_giraffe_extra_args', '') ?: '').toString().trim()
     def extra_lower = extra_args.toLowerCase()
     if (extra_lower.contains('--supplementary') || extra_lower.contains('--set-refpos')) {
         error "ERROR: vg_giraffe_extra_args must not contain --supplementary or --set-refpos (known SIGABRT / exit 134 in vg 1.73.0 --output-format bam mode)."
     }
+    // Enable --add-graph-aln by default so downstream feature extraction can inspect graph tags
     def add_graph_aln = (params.get('pangenome_add_graph_aln', true) != false) && !extra_lower.contains('--add-graph-aln')
     def graph_aln_flag = add_graph_aln ? '--add-graph-aln' : ''
+    // Pass optional HPRC v2.1 zipcodes file (-z) when present alongside .withzip.min
     def zip_flag   = zipcodes ? "-z \"${zipcodes}\"" : ''
     """
     set -euo pipefail
+    # Map paired reads to the HPRC pangenome graph and surject directly to linear GRCh38 BAM
     vg giraffe \\
         -Z "${gbz}" \\
         -d "${dist}" \\
@@ -248,6 +265,7 @@ process VG_GIRAFFE_SURJECT_TO_BAM {
         ${extra_args} \\
         > "${sample_id}.pangenome.unsorted.bam"
 
+    # Fail fast if vg giraffe exited cleanly but emitted a zero-byte BAM stream
     [ -s "${sample_id}.pangenome.unsorted.bam" ] || {
         echo "ERROR: vg giraffe produced empty BAM for ${sample_id}" >&2
         exit 10
@@ -280,12 +298,14 @@ process FINALISE_PANGENOME_BAM {
     path("${sample_id}.pangenome.flagstat.txt"), emit: flagstat
 
     script:
+    // Derive total SLURM/Nextflow task memory in MiB to cap samtools sort per-thread buffer safely
     def task_mem_mb = (task.memory ? task.memory.toMega() : 8192) as long
     """
     set -euo pipefail
     THREADS=${task.cpus}
     TASK_MEM_MB=${task_mem_mb}
 
+    # Create a trap-cleaned temporary scratch directory for header sanitisation and sort spills
     mkdir -p "\${TMPDIR:-.}"
     TMP_WORK_DIR=\$(mktemp -d "\${TMPDIR:-.}/pangenome_finalise_${sample_id}.XXXXXX")
     trap 'rm -rf "\${TMP_WORK_DIR}"' EXIT
@@ -303,6 +323,7 @@ process FINALISE_PANGENOME_BAM {
         T_COLLATE=\$(( THREADS - 4 - T_SORT - T_MARKDUP ))
         [ "\${T_COLLATE}" -lt 0 ] && T_COLLATE=0
     fi
+    # Cap per-thread samtools sort RAM to 45% of task memory clamped within [256 MiB, 1024 MiB]
     SORT_THREADS=\$(( 1 + T_SORT ))
     SORT_MEM_MB=\$(( (TASK_MEM_MB * 45 / 100) / SORT_THREADS ))
     [ "\${SORT_MEM_MB}" -lt 256 ] && SORT_MEM_MB=256
@@ -440,12 +461,14 @@ process FINALISE_PANGENOME_BAM {
     # 2. Stream header-synced BAM (zero intermediate reheaded.bam disk copy on PREFIX fast path) ->
     #    collate (strict mate pairing) -> fixmate -m -> coordinate sort -> markdup -S (PCR/supplementary dups)
     if [ "\${SQ_MODE}" = "PREFIX" ]; then
+        # Fast path: BAM @SQ indices are an exact prefix of reference FAI, so binary reheader is lossless
         samtools reheader -P "\${TMP_WORK_DIR}/clean_header.sam" "${unsorted_bam}" | \\
             samtools collate -@ "\${T_COLLATE}" -u -O - "\${TMP_WORK_DIR}/tmp_collate" | \\
             samtools fixmate -@ "\${T_FIXMATE}" -m -u - - | \\
             samtools sort -@ "\${T_SORT}" -m "\${SORT_MEM_MB}M" -u -T "\${TMP_WORK_DIR}/tmp_sort" - | \\
             samtools markdup -@ "\${T_MARKDUP}" -S -T "\${TMP_WORK_DIR}/tmp_markdup" - "${sample_id}.pangenome.bam"
     else
+        # Fallback REMAP path: contig ordering differs from FAI, so rewrite RNAME/RNEXT via SAM stream
         {
             cat "\${TMP_WORK_DIR}/clean_header.sam"
             samtools view "${unsorted_bam}" | awk '
@@ -490,28 +513,33 @@ process FINALISE_PANGENOME_BAM {
     samtools flagstat -@ "\${THREADS}" "${sample_id}.pangenome.bam" > "${sample_id}.pangenome.flagstat.txt"
 
     # Confirm non-zero mapped reads, @RG presence, .bai freshness, and clean @SQ dictionary parity with reference FAI
+    # Gate 1: Verify non-zero mapped read count from samtools flagstat
     MAPPED=\$(awk '/ mapped \\(/ {print \$1; exit}' "${sample_id}.pangenome.flagstat.txt")
     if [ -z "\${MAPPED}" ] || [ "\${MAPPED}" -le 0 ]; then
         echo "ERROR: Surjected pangenome BAM for ${sample_id} has 0 mapped reads." >&2
         cat "${sample_id}.pangenome.flagstat.txt" >&2
         exit 20
     fi
+    # Gate 2: Inspect final BAM header to verify mandatory @RG read-group metadata
     samtools view --no-PG -H "${sample_id}.pangenome.bam" > "\${TMP_WORK_DIR}/final_header.sam"
     grep -q '^@RG' "\${TMP_WORK_DIR}/final_header.sam" || {
         echo "ERROR: Missing @RG header in ${sample_id}.pangenome.bam" >&2
         exit 21
     }
+    # Gate 3: Verify exact @SQ contig count parity against reference FASTA .fai
     FAI_SQ_CNT=\$(awk 'NF > 0 { c++ } END { print c+0 }' "${fasta_fai}")
     BAM_SQ_CNT=\$(grep -c '^@SQ' "\${TMP_WORK_DIR}/final_header.sam" || true)
     if [ "\${BAM_SQ_CNT}" -ne "\${FAI_SQ_CNT}" ]; then
         echo "ERROR: @SQ dictionary parity gate failed for ${sample_id}: BAM has \${BAM_SQ_CNT} @SQ contigs vs reference FAI \${FAI_SQ_CNT}." >&2
         exit 22
     fi
+    # Gate 4: Confirm zero graph-derived M5 tags remain on @SQ lines (prevents Picard/GATK crashes)
     SQ_M5_CNT=\$(awk -F'\\t' '\$1 == "@SQ" { for (i = 2; i <= NF; i++) if (\$i ~ /^M5:/) { c++; break } } END { print c+0 }' "\${TMP_WORK_DIR}/final_header.sam")
     if [ "\${SQ_M5_CNT}" -ne 0 ]; then
         echo "ERROR: @SQ M5 sanitisation gate failed for ${sample_id}: found \${SQ_M5_CNT} @SQ lines with graph-derived M5 tags." >&2
         exit 25
     fi
+    # Gate 5: Confirm .bai exists, is non-empty, and has mtime >= .bam
     if [ ! -s "${sample_id}.pangenome.bam.bai" ] || [ "${sample_id}.pangenome.bam" -nt "${sample_id}.pangenome.bam.bai" ]; then
         echo "ERROR: BAM index freshness gate failed for ${sample_id}: .bai missing or older than .bam." >&2
         exit 26
@@ -533,6 +561,7 @@ workflow RESOLVE_PANGENOME_INDEX {
     fasta_fai
 
     main:
+    // Read explicit local index paths and optional directory/version disambiguation parameters
     def gbz_path  = params.get('pangenome_gbz', null)
     def dist_path = params.get('pangenome_dist', null)
     def min_path  = params.get('pangenome_min', null)
@@ -547,6 +576,7 @@ workflow RESOLVE_PANGENOME_INDEX {
         if (!idx_dir.exists() || !idx_dir.isDirectory()) {
             error "ERROR: pangenome_index_dir does not exist or is not a directory: ${idx_dir_p}"
         }
+        // Sort directory entries deterministically and apply optional pangenome_hprc_version tie-breaker
         def dir_files = idx_dir.listFiles()?.findAll { it.isFile() }?.sort { it.name } ?: []
         def pick_index = { Closure pred ->
             def matches = dir_files.findAll(pred)
@@ -559,6 +589,7 @@ workflow RESOLVE_PANGENOME_INDEX {
         if (!gbz_path)  gbz_path  = pick_index { it.name.endsWith('.gbz') }?.absolutePath
         if (!dist_path) dist_path = pick_index { it.name.endsWith('.dist') }?.absolutePath
         if (!zip_path)  zip_path  = pick_index { it.name.endsWith('.zipcodes') }?.absolutePath
+        // Prefer .withzip.min when zipcodes are available, otherwise select legacy standalone .min
         if (!min_path) {
             min_path = zip_path
                 ? (pick_index { it.name.endsWith('.withzip.min') } ?: pick_index { it.name.endsWith('.min') })?.absolutePath
@@ -569,12 +600,14 @@ workflow RESOLVE_PANGENOME_INDEX {
         }
     }
 
+    // Fallback remote download URLs used only when local index files are absent
     def gbz_url   = params.get('pangenome_gbz_url', null)
     def dist_url  = params.get('pangenome_dist_url', null)
     def min_url   = params.get('pangenome_min_url', null)
     def zip_url   = params.get('pangenome_zipcodes_url', null)
 
     if (gbz_path && dist_path && min_path) {
+        // Enforce HPRC v2.1 pairing invariant: .withzip.min cannot run without matching .zipcodes
         if (min_path.toString().endsWith('.withzip.min') && !zip_path) {
             error "ERROR: pangenome_min (${min_path}) is a .withzip.min index, which requires pangenome_zipcodes to be configured alongside it."
         }
@@ -583,6 +616,7 @@ workflow RESOLVE_PANGENOME_INDEX {
         ch_min  = Channel.value(file(min_path, checkIfExists: true))
         ch_zip  = zip_path ? Channel.value(file(zip_path, checkIfExists: true)) : Channel.value([])
     } else if (gbz_url && dist_url && min_url) {
+        // Download remote pangenome indexes once per run and broadcast via value channels
         if (min_url.toString().endsWith('.withzip.min') && !zip_url) {
             error "ERROR: pangenome_min_url (${min_url}) is a .withzip.min index, which requires pangenome_zipcodes_url to be configured alongside it."
         }
@@ -605,6 +639,7 @@ workflow RESOLVE_PANGENOME_INDEX {
         """.stripIndent()
     }
 
+    // Use cached GRCh38 reference paths file if provided, else extract dynamically from GBZ
     if (refp_path) {
         ch_ref_paths = Channel.value(file(refp_path, checkIfExists: true))
     } else {
@@ -630,8 +665,10 @@ workflow RUN_PANGENOME_FASTQ_ALIGNMENT {
     fasta_fai
 
     main:
+    // Stage P0-P1: Resolve HPRC graph indexes and GRCh38 linear reference path manifest
     RESOLVE_PANGENOME_INDEX(fasta_fai)
 
+    // Stage P2: Align paired FASTQs through vg giraffe and surject directly to unsorted GRCh38 BAM
     VG_GIRAFFE_SURJECT_TO_BAM(
         fastq_pairs_ch,
         RESOLVE_PANGENOME_INDEX.out.gbz,
@@ -641,12 +678,14 @@ workflow RUN_PANGENOME_FASTQ_ALIGNMENT {
         RESOLVE_PANGENOME_INDEX.out.ref_paths
     )
 
+    // Stage P3: Strip PanSN prefixes, sync FAI @SQ dictionary, fixmate, sort, markdup, index & verify
     FINALISE_PANGENOME_BAM(
         VG_GIRAFFE_SURJECT_TO_BAM.out.unsorted_bam,
         fasta,
         fasta_fai
     )
 
+    // Emit canonical Stage 1 -> Stage 2 samplesheet TSVs matching requested BAM/CRAM output format
     def out_fmt = params.get('pangenome_output_format', 'bam').toString().toLowerCase().trim()
     def ch_ss_bams = Channel.empty()
     def ch_ss_crams = Channel.empty()
@@ -662,6 +701,7 @@ workflow RUN_PANGENOME_FASTQ_ALIGNMENT {
             )
     }
     if (out_fmt in ['cram', 'both']) {
+        // Optionally encode verified GRCh38 CRAM+CRAI outputs and emit samplesheet_pangenome_crams.tsv
         CONVERT_BAM_TO_CRAM_VERIFIED(FINALISE_PANGENOME_BAM.out.bam_and_index, fasta, fasta_fai)
         ch_crams = CONVERT_BAM_TO_CRAM_VERIFIED.out.cram_and_index
         ch_ss_crams = ch_crams
@@ -694,6 +734,7 @@ workflow RUN_PANGENOME_BAM_REALIGNMENT {
     fasta_fai
 
     main:
+    // Extract read-count verified R1/R2 FASTQs from BAM before graph realignment
     CONVERT_BAM_TO_FASTQ_VERIFIED(bam_pairs_ch)
     RUN_PANGENOME_FASTQ_ALIGNMENT(CONVERT_BAM_TO_FASTQ_VERIFIED.out.fastq_pair, fasta, fasta_fai)
 
@@ -715,6 +756,7 @@ workflow RUN_PANGENOME_CRAM_REALIGNMENT {
     fasta_fai
 
     main:
+    // Decode CRAM with GRCh38 FASTA into verified R1/R2 FASTQs before graph realignment
     CONVERT_CRAM_TO_FASTQ_VERIFIED(cram_pairs_ch, fasta, fasta_fai)
     RUN_PANGENOME_FASTQ_ALIGNMENT(CONVERT_CRAM_TO_FASTQ_VERIFIED.out.fastq_pair, fasta, fasta_fai)
 
@@ -744,6 +786,7 @@ workflow RUN_PANGENOME_REALIGNMENT {
 
     main:
     if (has_cram && has_bam) {
+        // Mixed BAM+CRAM cohort: extract both formats to FASTQ and merge into one alignment call
         def ch_crams = aln_pairs_ch.filter { it[1].name.toLowerCase().endsWith('.cram') }
         def ch_bams  = aln_pairs_ch.filter { !it[1].name.toLowerCase().endsWith('.cram') }
         CONVERT_CRAM_TO_FASTQ_VERIFIED(ch_crams, fasta, fasta_fai)
@@ -756,6 +799,7 @@ workflow RUN_PANGENOME_REALIGNMENT {
         ch_out_ss_bams  = RUN_PANGENOME_FASTQ_ALIGNMENT.out.samplesheet_bams
         ch_out_ss_crams = RUN_PANGENOME_FASTQ_ALIGNMENT.out.samplesheet_crams
     } else if (has_cram) {
+        // Pure CRAM cohort: route directly to CRAM -> FASTQ -> pangenome subworkflow
         RUN_PANGENOME_CRAM_REALIGNMENT(aln_pairs_ch, fasta, fasta_fai)
         ch_out_bams     = RUN_PANGENOME_CRAM_REALIGNMENT.out.bams
         ch_out_crams    = RUN_PANGENOME_CRAM_REALIGNMENT.out.crams
@@ -763,6 +807,7 @@ workflow RUN_PANGENOME_REALIGNMENT {
         ch_out_ss_bams  = RUN_PANGENOME_CRAM_REALIGNMENT.out.samplesheet_bams
         ch_out_ss_crams = RUN_PANGENOME_CRAM_REALIGNMENT.out.samplesheet_crams
     } else {
+        // Pure BAM cohort: route directly to BAM -> FASTQ -> pangenome subworkflow
         RUN_PANGENOME_BAM_REALIGNMENT(aln_pairs_ch, fasta, fasta_fai)
         ch_out_bams     = RUN_PANGENOME_BAM_REALIGNMENT.out.bams
         ch_out_crams    = RUN_PANGENOME_BAM_REALIGNMENT.out.crams

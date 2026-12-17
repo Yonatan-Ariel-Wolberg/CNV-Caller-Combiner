@@ -15,11 +15,13 @@
 #   CKPT_GRACE_SEC=240  Seconds to wait for child flush after forwarding SIGTERM.
 # ==============================================================================
 
+# Prevent double-sourcing when batch wrappers source nested library modules
 if [[ -n "${_CNV_SLURM_CKPT_LOADED:-}" ]]; then
     return 0
 fi
 _CNV_SLURM_CKPT_LOADED=1
 
+# Module-level checkpoint paths, restart ceilings, and active child process state
 CKPT_DIR=""
 CKPT_STAGE=""
 CKPT_DONE_FILE=""
@@ -33,14 +35,18 @@ CKPT_CHILD_PID=""
 CKPT_SIGNALLED=0
 CKPT_SKIPPED_COMPLETE=0
 
+# Return an ISO-8601 local timestamp for checkpoint logs and provenance history entries.
 _ckpt_ts() {
     date -Iseconds 2>/dev/null || date "+%Y-%m-%dT%H:%M:%S%z"
 }
 
+# Emit a structured checkpoint status line prefixed with timestamp and stage identifier.
 _ckpt_log() {
     printf '[ckpt %s] [%s] %s\n' "$(_ckpt_ts)" "${CKPT_STAGE:-init}" "$*"
 }
 
+# Write content to a temporary sibling file and move it atomically into place so concurrent
+# readers or abrupt node preemptions never observe half-written sentinel files.
 _ckpt_atomic_write() {
     local target="$1"
     local content="$2"
@@ -52,6 +58,8 @@ _ckpt_atomic_write() {
     mv -f "${tmp}" "${target}"
 }
 
+# Append a tab-delimited lifecycle audit row (START, MARK, SIGNAL, REQUEUED, SUCCESS, FAILED)
+# to the stage history TSV file, creating its header on first write.
 _ckpt_append_history() {
     local event="$1"
     local detail="${2:-}"
@@ -66,6 +74,7 @@ _ckpt_append_history() {
         "${event}" "${detail}" >> "${CKPT_HISTORY_FILE}"
 }
 
+# Read the persisted numeric restart counter for the current stage, defaulting to 0 if absent.
 _ckpt_read_restarts() {
     if [[ -f "${CKPT_RESTART_FILE}" ]]; then
         local val
@@ -76,7 +85,8 @@ _ckpt_read_restarts() {
     fi
 }
 
-# Initialise checkpoint directory, exclusive single-writer lock, and signal traps.
+# Initialise checkpoint directory, acquire an exclusive single-writer flock lock, and install
+# TERM/USR1/EXIT traps for bounded walltime requeueing.
 # Usage: ckpt_init <ckpt_dir> <stage_key> [max_restarts] [grace_sec]
 ckpt_init() {
     CKPT_DIR="$1"
@@ -93,6 +103,7 @@ ckpt_init() {
 
     mkdir -p "${CKPT_DIR}"
 
+    # Acquire a non-blocking exclusive lock on FD 9 so duplicate SLURM submissions exit 75 (TEMPFAIL)
     if command -v flock >/dev/null 2>&1; then
         exec 9>"${CKPT_LOCK_FILE}"
         if ! flock -n 9; then
@@ -103,6 +114,7 @@ ckpt_init() {
             "${SLURM_JOB_ID:-local}" "$$" "$(hostname -s 2>/dev/null || hostname)" "$(_ckpt_ts)" >&9
     fi
 
+    # Install graceful preemption, early-warning walltime, and exit-accounting handlers
     trap '_ckpt_handle_signal TERM' TERM
     trap '_ckpt_handle_signal USR1' USR1
     trap '_ckpt_handle_exit $?' EXIT
@@ -110,7 +122,7 @@ ckpt_init() {
     _ckpt_append_history "START" "restarts=$(_ckpt_read_restarts)/${CKPT_MAX_RESTARTS} force_rerun=${FORCE_RERUN:-0}"
 }
 
-# Atomically write a checkpoint sentinel.
+# Atomically write a checkpoint sentinel with job metadata and record it in the history log.
 # Usage: ckpt_mark <sentinel_path> [note]
 ckpt_mark() {
     local sentinel="$1"
@@ -120,7 +132,7 @@ ckpt_mark() {
     _ckpt_append_history "MARK" "$(basename "${sentinel}") (${note})"
 }
 
-# Return 0 iff FORCE_RERUN != 1, sentinel file exists, and every required path is non-empty.
+# Return 0 iff FORCE_RERUN != 1, sentinel file exists, and every required output path is non-empty.
 # Usage: ckpt_is_valid <sentinel_path> [required_nonempty_path ...]
 ckpt_is_valid() {
     local sentinel="$1"
@@ -129,6 +141,7 @@ ckpt_is_valid() {
         return 1
     fi
     [[ -f "${sentinel}" ]] || return 1
+    # Verify every declared output artefact still exists and is non-empty before trusting the sentinel
     local req
     for req in "$@"; do
         [[ -n "${req}" ]] || continue
@@ -140,7 +153,7 @@ ckpt_is_valid() {
     return 0
 }
 
-# Short-circuit exit 0 when the entire stage is already certified complete.
+# Short-circuit with exit 0 when the stage sentinel and all required artefacts are already valid.
 # Usage: ckpt_guard_done [sentinel_path] [required_nonempty_path ...]
 ckpt_guard_done() {
     local sentinel="${1:-${CKPT_DONE_FILE}}"
@@ -157,17 +170,19 @@ ckpt_guard_done() {
     fi
 }
 
-# Step-level convenience wrappers stored inside ${CKPT_DIR}/<step_key>.done.
+# Return the canonical per-step sentinel file path inside ${CKPT_DIR}.
 ckpt_step_sentinel() {
     printf '%s/%s.step.done' "${CKPT_DIR}" "$1"
 }
 
+# Test whether a named sub-step sentinel and its optional required output paths are valid.
 ckpt_step_is_done() {
     local step_key="$1"
     shift || true
     ckpt_is_valid "$(ckpt_step_sentinel "${step_key}")" "$@"
 }
 
+# Atomically mark a named sub-step complete inside the stage checkpoint directory.
 ckpt_step_mark() {
     local step_key="$1"
     local note="${2:-ok}"
@@ -175,6 +190,7 @@ ckpt_step_mark() {
 }
 
 # Probe Nextflow LevelDB LOCK files safely using non-blocking flock (never deletes an active lock).
+# Exits 75 if another JVM still holds a cache lock so -resume runs cannot corrupt the cache DB.
 # Usage: ckpt_check_nxf_lock <launch_dir>
 ckpt_check_nxf_lock() {
     local launch_dir="$1"
@@ -192,7 +208,8 @@ ckpt_check_nxf_lock() {
     done < <(find "${cache_root}" -maxdepth 3 -path '*/db/LOCK' -print0 2>/dev/null)
 }
 
-# Run a command interruptibly so bash dispatches SIGTERM/USR1 immediately while waiting.
+# Run a child command in the background and wait on it interruptibly so Bash can dispatch
+# SIGTERM/USR1 traps immediately rather than blocking until child exit.
 # Usage: ckpt_exec <command> [args...]
 ckpt_exec() {
     local rc=0
@@ -217,14 +234,19 @@ ckpt_exec() {
     return "${rc}"
 }
 
+# Handle incoming SLURM walltime warning (SIGTERM/USR1): forward SIGTERM to the active child,
+# wait up to CKPT_GRACE_SEC before escalating to SIGKILL, increment the restart counter, and
+# invoke bounded scontrol requeue when within CKPT_MAX_RESTARTS.
 _ckpt_handle_signal() {
     local sig="$1"
+    # Ensure re-entrant signals do not trigger duplicate requeue increments
     if [[ "${CKPT_SIGNALLED}" -eq 1 ]]; then
         return 0
     fi
     CKPT_SIGNALLED=1
     _ckpt_log "Caught SIG${sig} (approaching walltime or preemption). Initiating graceful checkpoint flush..."
 
+    # Give the active child (e.g. Nextflow head JVM) a grace window to flush state cleanly
     if [[ -n "${CKPT_CHILD_PID}" ]] && kill -0 "${CKPT_CHILD_PID}" 2>/dev/null; then
         _ckpt_log "Forwarding SIGTERM to child PID ${CKPT_CHILD_PID} (grace window=${CKPT_GRACE_SEC}s)..."
         kill -TERM "${CKPT_CHILD_PID}" 2>/dev/null || true
@@ -241,12 +263,14 @@ _ckpt_handle_signal() {
         fi
     fi
 
+    # Persist incremented restart attempt count before requesting SLURM requeue
     local prev next
     prev="$(_ckpt_read_restarts)"
     next=$((prev + 1))
     _ckpt_atomic_write "${CKPT_RESTART_FILE}" "${next}"
     _ckpt_append_history "SIGNAL_${sig}" "restart_attempt=${next}/${CKPT_MAX_RESTARTS}"
 
+    # Requeue only under SLURM and strictly within CKPT_MAX_RESTARTS to prevent infinite loops
     if [[ -n "${SLURM_JOB_ID:-}" ]] && command -v scontrol >/dev/null 2>&1; then
         if [[ "${next}" -le "${CKPT_MAX_RESTARTS}" ]]; then
             _ckpt_log "Requesting SLURM requeue for JobID ${SLURM_JOB_ID} (attempt ${next}/${CKPT_MAX_RESTARTS})..."
@@ -265,8 +289,11 @@ _ckpt_handle_signal() {
     exit 143
 }
 
+# Finalise checkpoint history on normal script exit: reset the restart counter on success
+# (optionally writing the stage .done sentinel) or record a FAILED lifecycle event otherwise.
 _ckpt_handle_exit() {
     local rc="$1"
+    # Skip exit accounting when termination was already handled by _ckpt_handle_signal
     if [[ "${CKPT_SIGNALLED}" -eq 1 ]]; then
         return 0
     fi
