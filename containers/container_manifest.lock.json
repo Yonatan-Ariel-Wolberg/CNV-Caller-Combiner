@@ -187,7 +187,7 @@
     "catboost_train": {
       "uri": "docker://ywolberg/cnv-caller-combiner:catboost-train-1.0.0",
       "sif_filename": "ywolberg-cnv-caller-combiner-catboost-train-1.0.0.img",
-      "digest": "sha256:841a700babf8f32cf19c6b8e76046bf7e09f429b8187a0ca40141f47ede7bf21",
+      "digest": "sha256:916f5bd88bd188bdfed6044817d1a715f118eb920737b4764ec113864dbfd609",
       "tier": "Tier 7 - Machine Learning (CatBoost 1.2.10 + Optuna 5.0.0 + SHAP)",
       "policy_tier": "Tier B - Standardised In-House",
       "base_runtime": "python:3.12.8-slim-bookworm (UID 10001)",
@@ -196,7 +196,7 @@
     "icav2_cli": {
       "uri": "docker://ywolberg/cnv-caller-combiner:icav2-cli-2.43.0",
       "sif_filename": "ywolberg-cnv-caller-combiner-icav2-cli-2.43.0.img",
-      "digest": "sha256:b6101593f8070150d9f2d6e2293338b2da14a4c694fd42827dcff92022efefcf",
+      "digest": "sha256:1aeb0ab1dde2aed792eb538bfe2a57f9e072ac2b3e8497687df8f51d341ecc99",
       "tier": "Tier 3 - Cloud DRAGEN Orchestration (ICAv2 CLI 2.43.0)",
       "policy_tier": "Tier B - Standardised In-House (Sole Cloud Exception)",
       "base_runtime": "ubuntu:24.04 + icav2-cli 2.43.0 (UID 10001)",
@@ -205,7 +205,7 @@
     "seenv": {
       "uri": "docker://ywolberg/cnv-caller-combiner:seenv-visualizer-1.0.0",
       "sif_filename": "ywolberg-cnv-caller-combiner-seenv-visualizer-1.0.0.img",
-      "digest": "sha256:bd6a3371ed9eb78d36cbffd3fb2d1688c0b9037662c37cd3643bee814f5af108",
+      "digest": "sha256:ca8abbdb4c58aac10688596fe3cf0c8fc1a34cdfcecf55d3e4a9d1e724388035",
       "tier": "Tier 6 - Exome CNV Visualisation (SeeNV 1.0.0)",
       "policy_tier": "Tier B - Standardised In-House",
       "base_runtime": "quay.io/condaforge/miniforge3:24.9.2-0 + python=3.10.14 (Snakemake 7.32.4, UID 10001)",
@@ -214,7 +214,7 @@
     "denet": {
       "uri": "docker://ywolberg/cnv-caller-combiner:denet-1.0.0",
       "sif_filename": "ywolberg-cnv-caller-combiner-denet-1.0.0.img",
-      "digest": "sha256:58d4f774d87dc9b00a2cb0dc9835b8e50243f222c470e39d5ac05e8ab4e07f32",
+      "digest": "sha256:b79951bcec0dfb42096057abb0522aaf0678dab719fc4e09817024438eaac76f",
       "tier": "Telemetry - Process Resource Profiling (denet 1.0.0)",
       "policy_tier": "Tier B - Standardised In-House",
       "base_runtime": "rust:1.100.1-slim-bookworm -> python:3.12.8-slim-bookworm (UID 10001)",
@@ -232,7 +232,7 @@
     "classifycnv": {
       "uri": "docker://ywolberg/cnv-caller-combiner:classifycnv-1.1.1",
       "sif_filename": "ywolberg-cnv-caller-combiner-classifycnv-1.1.1.img",
-      "digest": null,
+      "digest": "sha256:c53ffc1056fd03b31ea4e44dd40c74f6af0ee25411bc2fb980879c223ac9f0fb",
       "tier": "Tier 6 - Independent ACMG/ClinGen Scoring (ClassifyCNV 1.1.1)",
       "policy_tier": "Tier B - Standardised In-House",
       "base_runtime": "mambaorg/micromamba:1.5.8 + python=3.12.8 + bedtools=2.31.1 (UID 10001)",
@@ -241,7 +241,7 @@
     "strvctvre": {
       "uri": "docker://ywolberg/cnv-caller-combiner:strvctvre-1.10",
       "sif_filename": "ywolberg-cnv-caller-combiner-strvctvre-1.10.img",
-      "digest": null,
+      "digest": "sha256:ef97bdffbe9c18215f5668739233e7837149a76700d67b850477ff3290446ee8",
       "tier": "Tier 6 - Population-Frequency-Agnostic Exonic SV Scoring (StrVCTVRE 1.10)",
       "policy_tier": "Tier A - Upstream/Model-Locked",
       "base_runtime": "mambaorg/micromamba:1.5.8 + python=3.8 + scikit-learn=1.0.2 + joblib=1.1.1 (model-locked ABI)",
@@ -250,7 +250,7 @@
     "phen2gene": {
       "uri": "docker://ywolberg/cnv-caller-combiner:phen2gene-1.2.3",
       "sif_filename": "ywolberg-cnv-caller-combiner-phen2gene-1.2.3.img",
-      "digest": null,
+      "digest": "sha256:ec349f1ae48446df1338d8136ff0af4a05716a4a22347e006680223c302b82b8",
       "tier": "Tier 6 - HPO Phenotype-Driven Clinical Prioritisation (Phen2Gene 1.2.3 + Offline H2GKB)",
       "policy_tier": "Tier B - Standardised In-House",
       "base_runtime": "python:3.12.8-slim-bookworm + bundled H2GKBs v1.1.0 (UID 10001)",
