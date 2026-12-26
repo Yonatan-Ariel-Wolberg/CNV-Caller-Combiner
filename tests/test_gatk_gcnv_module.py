@@ -313,7 +313,8 @@ class TestBgzipSortIndexVcf:
     """BGZIP_SORT_INDEX_TUPLE_VCF must accept a tuple and produce _GCNV-tagged output."""
 
     @pytest.fixture(scope='class')
-    def bgzip_text(self):
+    @classmethod
+    def bgzip_text(cls):
         bgzip_nf = os.path.join(os.path.dirname(__file__), "..", "modules", "common", "bgzip-sort-index.nf")
         with open(bgzip_nf) as fh:
             return fh.read()
@@ -456,7 +457,8 @@ class TestGcnvParamValidation:
     the gcnv workflow: bin_length >= 0, padding >= 0, scatter_count > 0."""
 
     @pytest.fixture(scope="class")
-    def main_text(self):
+    @classmethod
+    def main_text(cls):
         import os
         main_nf = os.path.join(os.path.dirname(__file__), "..", "main.nf")
         with open(main_nf) as fh:
@@ -530,7 +532,8 @@ class TestGatkGcnvCaseModeArguments:
     ]
 
     @pytest.fixture(scope="class")
-    def case_proc_body(self):
+    @classmethod
+    def case_proc_body(cls):
         import os
         import re
         mod_path = os.path.join(os.path.dirname(__file__), "..", "modules", "callers", "modules-gatk-gcnv.nf")

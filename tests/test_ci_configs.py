@@ -27,6 +27,8 @@ def test_ci_workflow_is_pinned_and_least_privilege():
     assert "@master" not in text, "ci.yml must not reference mutable @master actions"
     assert "nextflow_schema.json" in text
     assert "container_manifest.lock.json" in text
+    assert "docker-smoke-test:" in text
+    assert "-profile standard,test,docker" in text
 
 
 def test_tests_workflow_runs_repo_test_command():

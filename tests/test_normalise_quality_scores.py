@@ -246,11 +246,13 @@ class TestNormaliseProcessExists:
     modules-normalise.nf, and imported into main.nf for each caller."""
 
     @pytest.fixture(scope='class')
-    def common_text(self):
+    @classmethod
+    def common_text(cls):
         return _read_file('modules/common/modules-common.nf')
 
     @pytest.fixture(scope='class')
-    def main_text(self):
+    @classmethod
+    def main_text(cls):
         return _read_file('main.nf') + '\n' + _read_file('subworkflows/phase2_calling.nf')
 
     def test_common_defines_normalise_process(self, common_text):
@@ -268,7 +270,8 @@ class TestNormaliseProcessCaller:
     """main.nf must pass the correct --caller value to NORM_<CALLER>_FULL after filtering."""
 
     @pytest.fixture(scope='class')
-    def main_text(self):
+    @classmethod
+    def main_text(cls):
         return _read_file('main.nf') + '\n' + _read_file('subworkflows/phase2_calling.nf')
 
     def _check_caller(self, main_text, norm_name, expected_caller):
@@ -303,7 +306,8 @@ class TestNormaliseProcessOutputs:
     """NORMALISE_CNV_QUALITY_SCORES must emit normalised_vcf and normalised_vcf_index."""
 
     @pytest.fixture(scope='class')
-    def common_text(self):
+    @classmethod
+    def common_text(cls):
         return _read_file('modules/common/modules-common.nf')
 
     def test_common_process_emits_normalised_vcf(self, common_text):

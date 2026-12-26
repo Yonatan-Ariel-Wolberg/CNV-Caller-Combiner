@@ -62,7 +62,8 @@ class TestDragenToolAnnotationInfoField:
     """DRAGEN INFO/TOOL tagging (via shared BGZIP_SORT_INDEX_VCF) must use TOOL (singular)."""
 
     @pytest.fixture(scope='class')
-    def bgzip_text(self):
+    @classmethod
+    def bgzip_text(cls):
         return _load(os.path.join(REPO_ROOT, 'modules', 'common', 'bgzip-sort-index.nf'))
 
     def test_info_id_is_tool_singular(self, dragen_text, bgzip_text):
@@ -102,7 +103,8 @@ class TestDragenBgzipSortIndexVcf:
     """DRAGEN module must utilize BGZIP_SORT_INDEX_VCF process from bgzip-sort-index.nf."""
 
     @pytest.fixture(scope='class')
-    def bgzip_text(self):
+    @classmethod
+    def bgzip_text(cls):
         return _load(os.path.join(REPO_ROOT, 'modules', 'common', 'bgzip-sort-index.nf'))
 
     def test_process_exists(self, dragen_text, bgzip_text):
@@ -195,7 +197,8 @@ class TestDragenNormaliseInputSuffix:
     """NORMALISE_CNV_QUALITY_SCORES in normalise-quality.nf must strip VCF suffixes properly."""
 
     @pytest.fixture(scope='class')
-    def normalise_text(self):
+    @classmethod
+    def normalise_text(cls):
         return _load(os.path.join(REPO_ROOT, 'modules', 'normalise', 'normalise-quality.nf'))
 
     def test_strips_sorted_suffix(self, normalise_text):
@@ -250,7 +253,8 @@ class TestDragenAnnotationCnvVcfGzNaming:
     """DRAGEN workflow + BGZIP_SORT_INDEX_VCF must handle ${sample_id}.cnv.vcf.gz inputs."""
 
     @pytest.fixture(scope='class')
-    def bgzip_text(self):
+    @classmethod
+    def bgzip_text(cls):
         return _load(os.path.join(REPO_ROOT, 'modules', 'common', 'bgzip-sort-index.nf'))
 
     def test_strips_cnv_vcf_gz_in_sample_name(self, bgzip_text):
@@ -271,11 +275,13 @@ class TestDragenNormalisedNamingConvention:
     """DRAGEN sort/normalise chain strips legacy suffixes cleanly and supports provenance naming."""
 
     @pytest.fixture(scope='class')
-    def bgzip_text(self):
+    @classmethod
+    def bgzip_text(cls):
         return _load(os.path.join(REPO_ROOT, 'modules', 'common', 'bgzip-sort-index.nf'))
 
     @pytest.fixture(scope='class')
-    def helpers_text(self):
+    @classmethod
+    def helpers_text(cls):
         return _load(os.path.join(REPO_ROOT, 'modules', 'common', 'vcf_helpers.nf'))
 
     def test_bgzip_strips_annotated_suffix_to_derive_sample_name(self, bgzip_text):

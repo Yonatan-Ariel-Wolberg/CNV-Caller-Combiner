@@ -450,8 +450,9 @@ class TestReadmeTrainTruthLabelsDocumentation:
     README_PATH = os.path.join(REPO_ROOT, 'README.md')
 
     @pytest.fixture(scope='class')
-    def readme_text(self):
-        with open(self.README_PATH) as fh:
+    @classmethod
+    def readme_text(cls):
+        with open(cls.README_PATH) as fh:
             return fh.read()
 
     def test_readme_mentions_truth_label_tsv_requirements(self, readme_text):

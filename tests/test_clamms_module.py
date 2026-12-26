@@ -603,8 +603,9 @@ class TestReadmeClammsSexinfoDocumentation:
     README_PATH = os.path.join(REPO_ROOT, 'README.md')
 
     @pytest.fixture(scope='class')
-    def readme_text(self):
-        with open(self.README_PATH) as fh:
+    @classmethod
+    def readme_text(cls):
+        with open(cls.README_PATH) as fh:
             return fh.read()
 
     def test_readme_mentions_sexinfo_requirements(self, readme_text):
@@ -649,8 +650,9 @@ class TestClammsDocSexinfoDocumentation:
     CLAMMS_DOC_PATH = os.path.join(REPO_ROOT, 'docs', 'modules', 'clamms.md')
 
     @pytest.fixture(scope='class')
-    def doc_text(self):
-        with open(self.CLAMMS_DOC_PATH) as fh:
+    @classmethod
+    def doc_text(cls):
+        with open(cls.CLAMMS_DOC_PATH) as fh:
             return fh.read()
 
     def test_clamms_doc_mentions_sexinfo_requirements(self, doc_text):

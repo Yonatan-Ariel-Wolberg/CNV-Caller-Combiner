@@ -73,3 +73,48 @@ jobs:
           ignore-unfixed: true
           vuln-type: 'os,library'
           severity: 'CRITICAL,HIGH'
+
+  docker-smoke-test:
+    name: Docker Container Smoke Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Nextflow
+        run: |
+          curl -fsSL https://github.com/nextflow-io/nextflow/releases/download/v25.10.2/nextflow -o nextflow
+          chmod +x nextflow
+          sudo mv nextflow /usr/local/bin/nextflow
+          NXF_VER=25.10.2 nextflow -version
+
+      - name: Run real-container smoke test (initial run)
+        run: |
+          nextflow run main.nf \
+            -profile standard,test,docker \
+            --outdir ./ci_docker_out \
+            -ansi-log false
+
+      - name: Verify real-container VCF & tabix outputs
+        run: |
+          set -euo pipefail
+          vcf_gz="$(find ./ci_docker_out -name '*.quality-normalised*.vcf.gz' | head -n 1)"
+          tbi="$(find ./ci_docker_out -name '*.quality-normalised*.vcf.gz.tbi' | head -n 1)"
+          test -s "${vcf_gz}"
+          test -s "${tbi}"
+          echo "Verified real-container outputs: ${vcf_gz} & ${tbi}"
+
+      - name: Run real-container smoke test (resume run)
+        run: |
+          nextflow run main.nf \
+            -profile standard,test,docker \
+            --outdir ./ci_docker_out \
+            -resume \
+            -ansi-log false
