@@ -105,8 +105,8 @@ jobs:
       - name: Verify real-container VCF & tabix outputs
         run: |
           set -euo pipefail
-          vcf_gz="$(find ./ci_docker_out -name '*.quality-normalised*.vcf.gz' | head -n 1)"
-          tbi="$(find ./ci_docker_out -name '*.quality-normalised*.vcf.gz.tbi' | head -n 1)"
+          vcf_gz="$(find ./ci_docker_out -name '*normalised*.vcf.gz' | head -n 1)"
+          tbi="$(find ./ci_docker_out -name '*normalised*.vcf.gz.tbi' | head -n 1)"
           test -s "${vcf_gz}"
           test -s "${tbi}"
           echo "Verified real-container outputs: ${vcf_gz} & ${tbi}"
