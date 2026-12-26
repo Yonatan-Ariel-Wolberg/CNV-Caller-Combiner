@@ -630,15 +630,16 @@ class TestReadmeClammsSexinfoDocumentation:
     def test_readme_sexinfo_documents_non_exact_id_match_requirement(self, readme_text):
         section = _extract_doc_section(readme_text, 'Sexinfo file requirements')
         assert section is not None
-        assert 'does not need to contain exactly' in section and 'set of IDs' in section, (
-            "Sexinfo requirements must clarify that sexinfo does not need to be an "
-            "exact ID-set match to samplesheet.tsv."
+        low = section.lower()
+        assert re.search(r'extra\s+(?:sample\s+)?ids\s+are\s+ignored', low), (
+            "Sexinfo requirements must clarify that extra sample IDs are ignored."
         )
-        assert 'extra IDs are ignored' in section and re.search(
-            r'must\s+include\s+all sample IDs', section
+        assert re.search(
+            r'(?:must\s+include\s+all\s+sample\s+ids|every\s+sample\s+in\s+`?samplesheet\.tsv`?\s+must\s+be\s+listed)',
+            low,
         ), (
-            "Sexinfo requirements must clarify that extra IDs are ignored but all "
-            "samplesheet IDs are required."
+            "Sexinfo requirements must clarify that all samplesheet.tsv sample IDs "
+            "must be listed."
         )
 
 

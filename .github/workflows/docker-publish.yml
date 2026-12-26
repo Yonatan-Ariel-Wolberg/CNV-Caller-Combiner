@@ -4,11 +4,47 @@ on:
   push:
     branches:
       - main
+    paths:
+      - 'containers/Dockerfile.*'
+      - '.github/workflows/docker-publish.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
+    name: Build & Push (${{ matrix.name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: icav2
+            dockerfile: containers/Dockerfile.icav2
+            image: ywolberg/cnv-caller-combiner:icav2-cli-2.43.0
+          - name: train
+            dockerfile: containers/Dockerfile.train
+            image: ywolberg/cnv-caller-combiner:catboost-train-1.0.0
+          - name: seenv
+            dockerfile: containers/Dockerfile.seenv
+            image: ywolberg/cnv-caller-combiner:seenv-visualizer-1.0.0
+          - name: denet
+            dockerfile: containers/Dockerfile.denet
+            image: ywolberg/cnv-caller-combiner:denet-1.0.0
+          - name: classifycnv
+            dockerfile: containers/Dockerfile.classifycnv
+            image: ywolberg/cnv-caller-combiner:classifycnv-1.1.1
+          - name: strvctvre
+            dockerfile: containers/Dockerfile.strvctvre
+            image: ywolberg/cnv-caller-combiner:strvctvre-1.10
+          - name: phen2gene
+            dockerfile: containers/Dockerfile.phen2gene
+            image: ywolberg/cnv-caller-combiner:phen2gene-1.2.3
 
     steps:
       - name: Check out the repo
@@ -23,86 +59,20 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      # ---------------------------------------------------
-      # 1. Build and push the ICAv2 CLI Image
-      # ---------------------------------------------------
-      - name: Build and push icav2 image
+      - name: Build and push ${{ matrix.name }} image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: containers/Dockerfile.icav2
+          file: ${{ matrix.dockerfile }}
           push: true
-          # FORMAT: username/repository_name:specific_tag
-          tags: |
-            ywolberg/cnv-caller-combiner:icav2-cli-2.43.0
+          tags: ${{ matrix.image }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
-      - name: Scan icav2 image with Docker Scout
+      - name: Scan ${{ matrix.name }} image with Docker Scout
         uses: docker/scout-action@v1
         with:
           command: quickview,cves
-          image: ywolberg/cnv-caller-combiner:icav2-cli-2.43.0
-          only-severities: critical,high
-        continue-on-error: true
-
-      # ---------------------------------------------------
-      # 2. Build and push the CatBoost / ML Train Image
-      # ---------------------------------------------------
-      - name: Build and push train image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: containers/Dockerfile.train
-          push: true
-          # FORMAT: username/repository_name:specific_tag
-          tags: |
-            ywolberg/cnv-caller-combiner:catboost-train-1.0.0
-
-      - name: Scan train image with Docker Scout
-        uses: docker/scout-action@v1
-        with:
-          command: quickview,cves
-          image: ywolberg/cnv-caller-combiner:catboost-train-1.0.0
-          only-severities: critical,high
-        continue-on-error: true
-
-      # ---------------------------------------------------
-      # 3. Build and push the SeeNV Visualizer Image
-      # ---------------------------------------------------
-      - name: Build and push seenv image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: containers/Dockerfile.seenv
-          push: true
-          # FORMAT: username/repository_name:specific_tag
-          tags: |
-            ywolberg/cnv-caller-combiner:seenv-visualizer-1.0.0
-
-      - name: Scan seenv image with Docker Scout
-        uses: docker/scout-action@v1
-        with:
-          command: quickview,cves
-          image: ywolberg/cnv-caller-combiner:seenv-visualizer-1.0.0
-          only-severities: critical,high
-        continue-on-error: true
-
-      # ---------------------------------------------------
-      # 4. Build and push the denet Process Telemetry Image
-      # ---------------------------------------------------
-      - name: Build and push denet image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: containers/Dockerfile.denet
-          push: true
-          # FORMAT: username/repository_name:specific_tag
-          tags: |
-            ywolberg/cnv-caller-combiner:denet-1.0.0
-
-      - name: Scan denet image with Docker Scout
-        uses: docker/scout-action@v1
-        with:
-          command: quickview,cves
-          image: ywolberg/cnv-caller-combiner:denet-1.0.0
+          image: ${{ matrix.image }}
           only-severities: critical,high
         continue-on-error: true

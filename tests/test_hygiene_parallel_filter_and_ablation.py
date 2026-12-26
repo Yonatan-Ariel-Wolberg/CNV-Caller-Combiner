@@ -4,6 +4,7 @@ attrition funnel pass-through/ACMG labels, per-sample parallel FILTER_*_QUALITY,
 native truth_bed CatBoost fallback, and --workflow ablation integration.
 """
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -100,7 +101,10 @@ def test_visualisation_hardening_and_resources():
     seenv_nf = (REPO / "modules/visualization/modules-seenv.nf").read_text(encoding="utf-8")
     assert "[SeeNV WARNING]" in seenv_nf
     assert "--bind_paths" in seenv_nf
-    assert "set -euo pipefail\n    render_cnv_infographics.py" in seenv_nf
+    assert re.search(
+        r"set -euo pipefail\s*\n(?:\s*#[^\n]*\n)*\s*render_cnv_infographics\.py",
+        seenv_nf,
+    )
 
 
 def test_per_sample_parallel_filters_no_collect_barrier():

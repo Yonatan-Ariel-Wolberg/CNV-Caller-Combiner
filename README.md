@@ -9,6 +9,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner/actions/workflows/ci.yml"><img src="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner/actions/workflows/ci.yml/badge.svg" alt="Continuous Integration"></a>
+  <a href="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner/actions/workflows/tests.yml"><img src="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner/actions/workflows/tests.yml/badge.svg" alt="Run Tests"></a>
+  <a href="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner/actions/workflows/codeql.yml"><img src="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner/actions/workflows/codeql.yml/badge.svg" alt="CodeQL"></a>
+  <a href="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner/actions/workflows/docker-publish.yml"><img src="https://github.com/Yonatan-Ariel-Wolberg/CNV-Caller-Combiner/actions/workflows/docker-publish.yml/badge.svg" alt="Docker Publish"></a>
+</p>
+
+<p align="center">
   <a href="https://www.nextflow.io/"><img src="https://img.shields.io/badge/Nextflow-DSL2-23aa49.svg" alt="Nextflow"></a>
   <a href="https://apptainer.org/"><img src="https://img.shields.io/badge/Containers-28%20Pinned%20(27%20Local)-blue.svg" alt="Containers"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License"></a>

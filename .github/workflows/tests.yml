@@ -9,8 +9,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  python-tests:
+    name: Python Unit Tests
     runs-on: ubuntu-latest
 
     steps:
@@ -29,6 +34,14 @@ jobs:
 
       - name: Run Python tests
         run: python -m pytest -q
+
+  nextflow-syntax:
+    name: Nextflow Syntax & Stub Run
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Set up Java
         uses: actions/setup-java@v6
@@ -50,6 +63,14 @@ jobs:
           NXF_APPTAINER_ENABLED: 'false'
         run: |
           nextflow run main.nf -profile standard,test --outdir ./ci_out -stub-run -ansi-log false
+
+  script-syntax:
+    name: Bash & R Script Syntax
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Check bash scripts
         run: |

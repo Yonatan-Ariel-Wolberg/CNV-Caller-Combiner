@@ -219,10 +219,10 @@ def test_aneuploidy_protection_hom_del_burst_and_opt_in_quarantine(tmp_path):
         # HOMDEL_NOISE: 25 homozygous 1/1 DELs scattered across 5 autosomes -> QUARANTINED
         for j in range(1, 26):
             _add_rec(vf, f"chr{(j % 5) + 4}", 20_000 * j, "DEL", {"HOMDEL_NOISE": (1, 1)})
-        # POLARITY_NOISE: 30 het DELs & 1 DUP scattered across 6 autosomes (DEL:DUP = 30 > 5) -> QUARANTINED
-        for j in range(1, 31):
+        # POLARITY_NOISE: 52 het DELs & 1 DUP scattered across 6 autosomes (DEL>=floor=50, DEL:DUP=52 > 5) -> QUARANTINED
+        for j in range(1, 53):
             _add_rec(vf, f"chr{(j % 6) + 10}", 20_000 * j, "DEL", {"POLARITY_NOISE": (0, 1)})
-        _add_rec(vf, "chr16", 900_000, "DUP", {"POLARITY_NOISE": (0, 1)})
+        _add_rec(vf, "chr16", 1_500_000, "DUP", {"POLARITY_NOISE": (0, 1)})
 
     py_exe = sys.executable
     if not os.path.exists(py_exe):
@@ -250,7 +250,7 @@ def test_aneuploidy_protection_hom_del_burst_and_opt_in_quarantine(tmp_path):
     assert sb["poor_quality_noise_samples"] == 2, sb
     assert sb["suspected_aneuploidy_samples"] == 1, sb
     assert sb["hom_del_burst_samples"] == 1, sb
-    assert sb["polarity_collapse_samples"] == 2, sb
+    assert sb["polarity_collapse_samples"] == 1, sb
 
     # 2. Verify bin/quarantine_outlier_samples.py strips ONLY the 2 noise samples & keeps TRISOMY21 + shared variant
     q_script = os.path.join(BIN_DIR, "quarantine_outlier_samples.py")

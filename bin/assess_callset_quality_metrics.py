@@ -53,10 +53,12 @@ try:
         __import__('sys').path.insert(0, _bin_dir)
     from lib.error_handling import log_suppressed_exception as _cnv_log_suppressed, run_with_diagnostics as _cnv_run_diag
     from lib.interval_utils import build_interval_index as _build_interval_index, count_overlaps as _count_overlaps
+    from lib.sample_burden_qc import classify_sample_burden_records as _classify_sample_burden_records
 except Exception:
     # Provide lightweight fallbacks when executed outside the repository tree
     _build_interval_index = None
     _count_overlaps = None
+    _classify_sample_burden_records = None
     def _cnv_log_suppressed(_ctx, _exc, *_a, **_kw):
         """Log suppressed exceptions to stderr when CNV_DEBUG is enabled."""
         if __import__('os').environ.get('CNV_DEBUG', '').lower() in ('1', 'true', 'yes'):
@@ -617,10 +619,21 @@ def classify_sample_burden_anomalies(
                     st = per_sample.setdefault(hs, {"total": 0, "del": 0, "dup": 0, "hom_del": 0, "chroms": {}})
                     st["hom_del"] += 1
 
-    # Polarity collapse only triggers when DEL burden is also non-trivially elevated.
-    polarity_min_del = max(10, int(0.5 * float(caller_floor)))
+    # Delegate to shared lib/sample_burden_qc.py so Stage 14 auditing and Stage 16 quarantine stay 100% aligned.
+    if _classify_sample_burden_records is not None:
+        return _classify_sample_burden_records(
+            per_sample=per_sample,
+            caller_floor=caller_floor,
+            outlier_cutoff=outlier_cutoff,
+            hom_del_cutoff=hom_del_cutoff,
+            del_dup_ratio_cutoff=del_dup_ratio_cutoff,
+            aneuploidy_chrom_frac=aneuploidy_chrom_frac,
+            min_scatter_chroms=min_scatter_chroms,
+            min_viable_depth=None,
+            mega_hom_del_bp=0,
+        )
 
-    # Collect per-sample classifications and summary lists for each anomaly failure mode.
+    # Collect per-sample classifications and summary lists for each anomaly failure mode (standalone fallback).
     classifications = []
     poor_quality_ids = []
     aneuploidy_ids = []
@@ -651,7 +664,7 @@ def classify_sample_burden_anomalies(
         if hom_dels > hom_del_cutoff:
             reasons.append(f"HOM_DEL_BURST({hom_dels}>{hom_del_cutoff})")
             hom_del_burst_ids.append(s)
-        if dels >= polarity_min_del and (dups == 0 or dd_ratio > del_dup_ratio_cutoff):
+        if (tot > outlier_cutoff or dels >= caller_floor) and (dups == 0 or dd_ratio > del_dup_ratio_cutoff):
             ratio_lbl = "inf" if dd_ratio == float("inf") else f"{dd_ratio:.1f}"
             reasons.append(f"POLARITY_COLLAPSE(DEL:DUP={ratio_lbl})")
             polarity_collapse_ids.append(s)

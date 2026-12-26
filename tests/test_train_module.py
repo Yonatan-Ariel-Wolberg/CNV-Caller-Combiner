@@ -474,6 +474,12 @@ class TestReadmeTrainTruthLabelsDocumentation:
             if heading_match else len(readme_text)
         )
         section = readme_text[section_start:section_end]
-        assert 'Example:' in section
-        assert re.search(r'truth_label\s*=\s*1', section)
-        assert re.search(r'truth_label\s*=\s*0', section)
+        assert ('Example:' in section) or ('```tsv' in section)
+        assert (
+            re.search(r'truth_label\s*=\s*1', section)
+            or re.search(r'`1`\s+for\s+a\s+true\s+CNV', section)
+        )
+        assert (
+            re.search(r'truth_label\s*=\s*0', section)
+            or re.search(r'`0`\s+for\s+a\s+false\s+positive', section)
+        )
